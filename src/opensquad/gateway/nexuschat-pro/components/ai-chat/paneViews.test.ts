@@ -249,7 +249,7 @@ describe('the panels themselves', () => {
     expect(launcher).toContain('terminal_session.read_terminal(');
   });
 
-  it('the browser keeps the user own view, and adds a READ-ONLY view of the agent session', () => {
+  it('personal and shared browsers stay distinct, with explicit control before input', () => {
     const browser = read('BrowserPanel.tsx');
     const main = fs.readFileSync(path.resolve(__dirname, '..', '..', 'electron', 'main.ts'), 'utf8');
 
@@ -265,18 +265,18 @@ describe('the panels themselves', () => {
     // area; in the browser build say why right there and offer the system browser.
     expect(browser).toContain('browser-iframe-hint-external');
 
-    // The agent's own session is visible here too — but only as a picture. Forwarding input is
-    // what b7df0c0 reverted: a click reached a window on this machine and trailed the 700 ms
-    // poll. So the second tab polls `frame` and never sends input back.
-    expect(browser).toContain("from '../../services/api'");
-    expect(browser).toContain('browserAPI.frame(');
+    const channel = read('useSharedBrowser.ts');
+    const surface = read('BrowserViewport.tsx');
+    expect(browser).toContain('<SharedBrowserView');
+    expect(channel).toContain('browserAPI.frame(');
+    expect(channel).toContain('browserAPI.control(');
+    expect(surface).toContain('data-testid="browser-agent-frame"');
     expect(browser).toContain('agentBrowserSessionId');
-    expect(browser).toContain('data-testid="browser-agent-frame"');
-    // `agent-<id>` is the id the agent's browser_* tools default to, so this is one browser.
     expect(browser).toContain('`agent-${String(agentId');
-    expect(browser).not.toContain('browserAPI.click(');
-    expect(browser).not.toContain('browserAPI.type(');
-    expect(browser).not.toContain('browserAPI.press(');
+    // The old unguarded endpoints must never be used by the panel.
+    for (const op of ['click', 'type', 'press']) {
+      expect(browser + channel + surface).not.toContain(`browserAPI.${op}(`);
+    }
 
     // …and the desktop shell stays hardened around webviews.
     expect(main).toContain('webviewTag:       true');

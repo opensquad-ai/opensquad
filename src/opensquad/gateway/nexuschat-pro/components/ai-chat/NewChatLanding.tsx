@@ -3,7 +3,7 @@
  */
 import React, { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Lightbulb } from 'lucide-react';
+import { WorkspaceLandscape } from '../WorkspaceLandscape';
 import { getDayPeriod, pickGreeting, pickTip } from '../../utils/newChatGreetings';
 
 export interface NewChatLandingProps {
@@ -25,13 +25,11 @@ export const NewChatLanding: React.FC<NewChatLandingProps> = ({ seedKey, classNa
       className={`os-new-chat-landing flex flex-col items-center text-center px-4 select-none ${className}`}
       aria-hidden={false}
     >
-      <p className="flex items-center justify-center gap-1.5 max-w-xl text-[12px] leading-relaxed text-textMuted/80 mb-4 sm:mb-5">
-        <Lightbulb size={13} className="shrink-0 opacity-70" strokeWidth={1.75} />
-        <span className="min-w-0">{tip}</span>
-      </p>
-      <h1 className="max-w-2xl text-[22px] sm:text-[26px] md:text-[28px] font-semibold tracking-tight text-textMain leading-snug">
+      <WorkspaceLandscape className="os-panorama text-primary" />
+      <h1 className="max-w-2xl font-semibold tracking-tight text-textMain leading-snug">
         {title}
       </h1>
+      <p className="max-w-xl text-[13px] leading-relaxed text-textMuted mt-2">{tip}</p>
     </div>
   );
 };

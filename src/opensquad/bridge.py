@@ -118,6 +118,11 @@ class ChatProBridge:
         # task instead of stacking a second one, otherwise the gateway delivers
         # every group message once per connection and the agent replies twice.
         self._ws_task: asyncio.Task | None = None
+        # Event loop that owns the live WS. `join_group_api` is also called from
+        # worker threads (asyncio.to_thread), where get_running_loop() raises —
+        # without this handle the live-subscribe was silently skipped and the
+        # gateway never pushed that group's messages to the agent.
+        self._ws_loop: asyncio.AbstractEventLoop | None = None
         # Dedup of inbound group messages (gateway broadcasts to every WS
         # connection of the user; stale extra connections must not double-fire).
         self._seen_msg_ids: deque[str] = deque(maxlen=200)
@@ -432,6 +437,13 @@ class ChatProBridge:
         an async subscribe message is scheduled so the Gateway starts delivering
         new_message events for this group immediately (without requiring a WS reconnect).
         """
+        group_id = str(group_id or "").strip()
+        if not group_id:
+            # An empty id becomes `/api/groups//join` → 404, which reads like
+            # "the group does not exist" rather than "no id given".
+            detail = "no group id given (the request URL would be '/api/groups//join')"
+            logger.error("[Bridge] %s", detail)
+            return {"ok": False, "detail": detail}
         try:
             if not self._ensure_token():
                 return {"ok": False, "detail": "Bridge not logged in and auto-login failed"}
@@ -474,6 +486,11 @@ class ChatProBridge:
 
     def leave_group_api(self, group_id: str) -> dict:
         """Leave a group. Returns {"ok": bool, "detail": str}."""
+        group_id = str(group_id or "").strip()
+        if not group_id:
+            detail = "no group id given (the request URL would be '/api/groups//leave')"
+            logger.error("[Bridge] %s", detail)
+            return {"ok": False, "detail": detail}
         try:
             if not self._ensure_token():
                 return {"ok": False, "detail": "Bridge not logged in and auto-login failed"}
@@ -516,11 +533,6 @@ class ChatProBridge:
         if not self._connected or self.ws is None:
             logger.debug(f"[Bridge] WS not connected, skipping live-subscribe for {group_id}")
             return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            logger.debug(f"[Bridge] No running event loop, skipping live-subscribe for {group_id}")
-            return
 
         async def _do_subscribe():
             try:
@@ -531,6 +543,22 @@ class ChatProBridge:
                 await self._refresh_group_cache()
             except Exception as exc:
                 logger.warning(f"[Bridge] Live-subscribe failed for {group_id}: {exc}")
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # Called from a worker thread (asyncio.to_thread) — hand the coroutine
+            # to the loop that owns the WS instead of dropping the subscription.
+            owner = self._ws_loop
+            if owner is None or owner.is_closed():
+                logger.debug(f"[Bridge] No WS loop available, skipping live-subscribe for {group_id}")
+                return
+            try:
+                asyncio.run_coroutine_threadsafe(_do_subscribe(), owner)
+                logger.info(f"[Bridge] Live-subscribe for group {group_id} scheduled on the WS loop")
+            except Exception as exc:
+                logger.warning(f"[Bridge] Could not schedule live-subscribe for {group_id}: {exc}")
+            return
 
         loop.create_task(_do_subscribe())
 
@@ -566,6 +594,7 @@ class ChatProBridge:
                 async with websockets.connect(url, proxy=None) as ws:
                     self.ws = ws
                     self._connected = True
+                    self._ws_loop = asyncio.get_running_loop()
                     _reconnect_attempts = 0  # reset backoff after a successful connect
                     logger.info("[Bridge] WebSocket connected")
 
@@ -648,6 +677,19 @@ class ChatProBridge:
 
         msg_type = data.get("type")
         logger.info(f"[Bridge] WS received type={msg_type}")
+
+        if msg_type == "unread_update":
+            # The gateway tells every member about unread counts but only pushes
+            # message frames to groups the client subscribed to. An agent that
+            # joined after its WS connected (join runs in a worker thread) can be
+            # connected, listed as online, and still see nothing but the counter —
+            # the @ mention never arrives. Subscribe the moment we hear about a
+            # group we are not subscribed to; the next message is then delivered.
+            unread_gid = str((data.get("data") or {}).get("group_id") or "")
+            if unread_gid and unread_gid not in self._subscriptions:
+                logger.info(f"[Bridge] unread_update for unsubscribed group {unread_gid} — subscribing now")
+                self._ws_subscribe_group(unread_gid)
+            return
 
         # Compatible with two message type labels
         if msg_type in ["new_message", "message"]:
@@ -1014,6 +1056,26 @@ class ChatProBridge:
         import time
 
         last_error = None
+        #: Why the last attempt failed, in operator terms. ``send_message`` only
+        #: returns a bool, so without this the caller could say nothing better
+        #: than "Max retries exceeded" — which is what the IM tool showed while
+        #: the gateway was restarting on 2026-10-31.
+        self._last_send_error = ""
+        connection_failures = 0
+
+        # Refuse an empty destination here as well: the URL would read
+        # ``/api/groups//messages``, the gateway answers 404, and the 404 looks
+        # like the group disappeared instead of "no target given". Callers
+        # (im.send_message) resolve it first; this is the last line of defence.
+        cleaned_target = str(target_id or "").strip()
+        if not cleaned_target:
+            self._last_sent_message_id = None
+            self._last_send_error = (
+                f"no target_id — refusing to send (the request URL would be '{self.base_url}/api/groups//messages')"
+            )
+            logger.error("[Bridge] %s", self._last_send_error)
+            return False
+        target_id = cleaned_target
 
         for attempt in range(retries):
             try:
@@ -1112,12 +1174,37 @@ class ChatProBridge:
             except Exception as e:
                 logger.error(f"[Bridge] Failed to send message (attempt {attempt + 1}): {e}")
                 last_error = e
-                # Exponential backoff: 1s, 2s, 4s...
+                # Connection-level failures mean the gateway itself is gone
+                # (restart, event-loop stall, tunnel replayed), not that the
+                # message was rejected. Those windows last tens of seconds —
+                # measured 72s on 2026-10-31 — so 1s/2s/4s gave up while the
+                # gateway was still coming back. Back off long enough to
+                # outlast a restart; a real 4xx/5xx keeps the short ladder.
+                if isinstance(
+                    e,
+                    (
+                        requests.exceptions.ConnectionError,
+                        requests.exceptions.Timeout,
+                        TimeoutError,
+                    ),
+                ):
+                    connection_failures += 1
+                    self._last_send_error = (
+                        f"gateway {self.base_url} unreachable ({e.__class__.__name__}: {e}) — "
+                        "it is probably restarting or stalled"
+                    )
+                    sleep_plan = (3.0, 10.0, 25.0)
+                else:
+                    self._last_send_error = f"{e.__class__.__name__}: {e}"
+                    sleep_plan = (1.0, 2.0, 4.0)
                 if attempt < retries - 1:
-                    sleep_time = 2**attempt
-                    time.sleep(sleep_time)
+                    time.sleep(sleep_plan[min(attempt, len(sleep_plan) - 1)])
 
         logger.error(f"[Bridge] Message sending failed after {retries} attempts. Last error: {last_error}")
+        if not self._last_send_error:
+            self._last_send_error = str(last_error) if last_error else "unknown error"
+        if connection_failures:
+            self._last_send_error += f" (all {retries} attempts hit a connection error)"
         self._last_sent_message_id = None
         return False
 
@@ -1125,8 +1212,20 @@ class ChatProBridge:
         """Message id from the most recent successful send_message (if API returned one)."""
         return getattr(self, "_last_sent_message_id", None)
 
+    def last_send_error(self) -> str:
+        """Operator-readable reason the most recent send_message failed.
+
+        Empty after a success, so callers can paste it straight into the tool
+        result instead of guessing at "Max retries exceeded".
+        """
+        return getattr(self, "_last_send_error", "")
+
     def get_group_history(self, group_id: str, limit: int = 10) -> list[dict]:
         """Fetch group history."""
+        group_id = str(group_id or "").strip()
+        if not group_id:
+            logger.error("[Bridge] no group id given (the request URL would be '/api/groups//messages')")
+            return []
         try:
             if not self._ensure_token():
                 return []

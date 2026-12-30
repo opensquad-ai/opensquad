@@ -156,6 +156,10 @@ jobs:
           npm test
           npm run build
 
+      - name: TypeScript type check
+        working-directory: src/opensquad/gateway/nexuschat-pro
+        run: npx tsc --noEmit
+
   secrets-scan:
     name: secrets scan (gitleaks)
     runs-on: ubuntu-latest
@@ -182,6 +186,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          enable-cache: true
+
       - name: Set up Python 3.11
         uses: actions/setup-python@v5
         with:
@@ -190,12 +199,13 @@ jobs:
       - name: Install pip-audit
         run: pip install pip-audit
 
+      - name: Export locked runtime dependencies
+        # Audit uv.lock, not the scanner environment or the unpublished local project.
+        run: uv export --frozen --no-dev --no-emit-project --format requirements-txt --output-file requirements-audit.txt
+
       - name: Run pip-audit
-        # CI base Python ships setuptools 79.0.1 (PYSEC-2026-3447); upgrade
-        # before auditing so the scan is not poisoned by the runner image.
-        # Same invocation as the `sca` job in ci.yml, so one scanner does not
-        # carry two different sensitivity settings.
-        run: pip install -U setuptools && pip-audit --strict --progress-spinner=off --desc on
+        # The export includes transitive pins and hashes; do not resolve newer versions.
+        run: pip-audit -r requirements-audit.txt --no-deps --require-hashes --strict --progress-spinner=off --desc on
 
   version-sync:
     name: version sync check

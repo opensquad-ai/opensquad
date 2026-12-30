@@ -149,6 +149,26 @@ describe('L1 — 装不满视口的一页：按钮取下一页，并把更早的
   });
 });
 
+describe('same-frame paging', () => {
+  it('does not fetch or count the same page twice on two clicks in one tick', async () => {
+    getSessionHistoryPaged
+      .mockResolvedValueOnce(page([msg('m3', 'user', 'third')], true, 3))
+      .mockResolvedValueOnce(page([msg('m2', 'user', 'second')], true, 3))
+      .mockResolvedValueOnce(page([msg('m1', 'user', 'first')], false, 3));
+    await mount();
+    await act(async () => {
+      const button = entry()!;
+      button.click();
+      button.click();
+    });
+    expect(getSessionHistoryPaged).toHaveBeenCalledTimes(2);
+    await act(async () => { entry()!.click(); });
+    const call = getSessionHistoryPaged.mock.calls[2];
+    expect([call[2], call[4]]).toEqual([2, 'm2']);
+    expect(entry()).toBeNull();
+  });
+});
+
 describe('L2/L3 — 没有更早的了就不该给入口', () => {
   it('第一页 has_more=false：不渲染按钮', async () => {
     getSessionHistoryPaged.mockResolvedValueOnce(page([msg('m1', 'user', '唯一一轮')], false, 1));

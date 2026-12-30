@@ -287,9 +287,9 @@ them with a short text explanation so the answer stands on its own.
 """
 
 
-def mode_prompt_section(mode: str) -> str:
+def mode_prompt_section(mode: str, *, visual: bool = True, followups: bool = True) -> str:
     base = _PROMPT_PLAN if normalize_mode(mode) == MODE_PLAN else _PROMPT_BUILD
-    return base + _PROMPT_VISUALIZE + _PROMPT_FOLLOWUP
+    return base + (_PROMPT_VISUALIZE if visual else "") + (_PROMPT_FOLLOWUP if followups else "")
 
 
 def plan_block_message(tool_name: str) -> str:

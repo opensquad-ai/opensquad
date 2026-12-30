@@ -74,11 +74,31 @@ Eng**lish version: [CONTRIBUTING.m**d](CONTRIBUTING.md)
 
 推荐使用 [uv](https://github.com/astral-sh/uv)：
 
+前端测试建议使用与 CI 一致的 Node.js 22.22.2。以下命令从仓库根目录运行。
+
 ```bash
-uv sync
-cd src/opensquad/gateway/nexuschat-pro && npm install && cd ../../../..
-uv run pytest tests/
+uv sync --locked --extra dev --extra websearch --extra telegram --extra google
+uv run --no-sync pytest tests/
+cd src/opensquad/gateway/nexuschat-pro
+npm install --no-package-lock
+npm test
+npx tsc --noEmit
+npm run build
+cd ../../../..
 ```
+
+### 会话并发压测
+
+在仓库根目录执行以下命令。脚本用临时目录生成会话，运行实际的并发调度和 SQLite 查询，不调用模型。
+
+```bash
+uv run --no-sync python scripts/benchmark_sessions.py --agents 4 --sessions 200 --turns 20 --concurrency 4
+```
+
+会话数、轮数和并发上限都按单个智能体计算，示例共执行 80 轮。
+输出分别统计排队、执行和端到端耗时的中位数与 P95。运行结束后，各智能体的
+`busy` 和 `reserved` 均应为 0。可额外传入 `--memory` 记录 Python 分配峰值，
+启用后需单独比较耗时。
 
 ### 安装目录 vs 工作区
 

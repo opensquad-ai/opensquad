@@ -275,7 +275,7 @@ class ToolExecutor:
             res_str = str(result)
 
         tool_name_lower = (name or "").lower()
-        is_skill_read = "read_skill" in tool_name_lower
+        is_skill_read = "read_skill" in tool_name_lower or "activate_skill" in tool_name_lower
         is_skill_related = is_skill_read or "skill" in tool_name_lower
 
         if is_skill_read:

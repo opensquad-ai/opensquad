@@ -341,15 +341,13 @@ class FilesystemMixin:
     # tab drive ONE page: what the agent clicks is what the user sees. Both sides reach it over
     # these endpoints; nothing keeps a browser of its own.
 
-    def _browser_reply(self, result: dict):
-        return self._send_json(result, 200 if result.get("ok") else 400)
+    def _browser_reply(self, result: dict, *, panel: bool = False):
+        return self._send_json(result, 200 if panel or result.get("ok") else 400)
 
     def _handle_browser_open(self, name: str, body: dict):
         from opensquad import browser_session
 
-        # No `headless` in the body means "prefer a real window on this machine, fall back to
-        # headless" — the browser_use tools and the panel both leave it unset, because a browser
-        # the user can actually use is the point. A remote caller can ask for headless frames.
+        # The shared panel and agent request headless explicitly.
         requested = body.get("headless")
         return self._browser_reply(
             browser_session.open_session(
@@ -361,9 +359,12 @@ class FilesystemMixin:
     def _handle_browser_navigate(self, name: str, body: dict):
         from opensquad import browser_session
 
-        return self._browser_reply(
-            browser_session.navigate(str(body.get("session_id") or ""), str(body.get("url") or ""))
-        )
+        sid = str(body.get("session_id") or "")
+        if sid == f"agent-{name}":
+            opened = browser_session.open_session(session_id=sid, headless=True)
+            if not opened.get("ok"):
+                return self._browser_reply(opened)
+        return self._browser_reply(browser_session.navigate(sid, str(body.get("url") or "")))
 
     def _handle_browser_back(self, name: str, body: dict):
         from opensquad import browser_session
@@ -379,6 +380,7 @@ class FilesystemMixin:
             browser_session.click(
                 str(body.get("session_id") or ""),
                 selector=str(body.get("selector") or ""),
+                ref=str(body.get("ref") or ""),
                 x=None if x is None else float(x),
                 y=None if y is None else float(y),
             )
@@ -393,6 +395,7 @@ class FilesystemMixin:
                 str(body.get("selector") or ""),
                 str(body.get("text") or ""),
                 submit=bool(body.get("submit", False)),
+                ref=str(body.get("ref") or ""),
             )
         )
 
@@ -400,13 +403,17 @@ class FilesystemMixin:
         from opensquad import browser_session
 
         return self._browser_reply(
-            browser_session.press(str(body.get("session_id") or ""), str(body.get("key") or "Enter"))
+            browser_session.press(
+                str(body.get("session_id") or ""), str(body.get("key") or "Enter"), ref=str(body.get("ref") or "")
+            )
         )
 
     def _handle_browser_snapshot(self, name: str, body: dict):
         from opensquad import browser_session
 
-        return self._browser_reply(browser_session.snapshot(str(body.get("session_id") or "")))
+        return self._browser_reply(
+            browser_session.snapshot(str(body.get("session_id") or ""), str(body.get("query") or ""))
+        )
 
     def _handle_browser_screenshot(self, name: str, body: dict):
         from opensquad import browser_session
@@ -420,7 +427,41 @@ class FilesystemMixin:
         cache alone would freeze on a page the Playwright MCP is driving over CDP."""
         from opensquad import browser_session
 
-        return self._browser_reply(browser_session.frame(str(body.get("session_id") or "")))
+        return self._browser_reply(
+            browser_session.frame(
+                str(body.get("session_id") or ""), str(body.get("frame_id") or ""), str(body.get("owner") or "")
+            )
+        )
+
+    def _handle_browser_action(self, name: str, op: str, body: dict):
+        from opensquad import browser_session
+
+        sid = str(body.get("session_id") or "")
+        if op in {"control", "input", "plugin"} and sid != f"agent-{name}":
+            return self._browser_reply({"ok": False, "error": "Invalid shared browser session"})
+        # Panel responses include machine-readable ownership / navigation errors.
+        if op == "control":
+            return self._browser_reply(
+                browser_session.panel_control(sid, str(body.get("op") or ""), str(body.get("owner") or "")), panel=True
+            )
+        if op == "input":
+            return self._browser_reply(browser_session.panel_input(sid, body), panel=True)
+        if op == "plugin":
+            return self._browser_reply(browser_session.plugin(sid, body))
+        ref = str(body.get("ref") or "")
+        if op == "scroll":
+            result = browser_session.scroll(sid, body.get("dy", 600), body.get("dx", 0), ref)
+        elif op == "wait":
+            result = browser_session.wait(
+                sid, str(body.get("text") or ""), str(body.get("selector") or ""), body.get("timeout_ms", 5000)
+            )
+        elif op == "select":
+            result = browser_session.select(sid, ref, str(body.get("label") or ""))
+        elif op == "tabs":
+            result = browser_session.tabs(sid, str(body.get("action") or "list"), str(body.get("tab") or ""))
+        else:
+            result = {"ok": False, "error": "Unknown browser action"}
+        return self._browser_reply(result)
 
     def _handle_browser_close(self, name: str, body: dict):
         from opensquad import browser_session

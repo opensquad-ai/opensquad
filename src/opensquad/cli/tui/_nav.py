@@ -2,15 +2,15 @@
 
 from __future__ import annotations
 
-import time
 from typing import Any
 
+from rich.text import Text
 from textual import work
 from textual.widgets import Static
 
 from opensquad.cli.tui._host import TuiHost
 from opensquad.cli.tui.i18n import get_locale, normalize_locale, set_locale, t
-from opensquad.cli.tui.redact import redact_secrets
+from opensquad.cli.tui.redact import redact_secrets, redact_tool_text
 from opensquad.cli.tui.selectable_rich_log import SelectableRichLog as RichLog
 from opensquad.cli.tui.themes import (
     list_theme_names,
@@ -119,6 +119,7 @@ class NavMixin(TuiHost):
             return
         self._locale = set_locale(code, persist=True)
         self._refresh_chrome()
+        self._rewrite_detail_blocks()
         if self._nav_active:
             self._hide_nav()
         if getattr(self, "_decision", None):
@@ -183,31 +184,35 @@ class NavMixin(TuiHost):
             self._open_live_side()
 
     def _on_side_chunk(self, key: str, kind: str, title: str, text: str, *, fresh: bool = False) -> None:
+        previous = self._side_hub.get(key)
+        new_stream = previous is None or not previous.active
         self._side_hub.append(key, text, kind=kind, title=title, fresh=fresh)
-        self._live_side_key = key
-        self._refresh_chrome()
-        if not getattr(self, "_live_side_open", False):
-            return
-        # Throttle full repaint while tokens stream (avoid flicker / CPU spin)
-        now = time.monotonic()
-        if now - getattr(self, "_side_paint_at", 0.0) < 0.08 and not fresh:
-            return
-        self._side_paint_at = now
-        self._paint_live_side()
+        if not self._live_side_open or not self._side_hub.get(self._live_side_key):
+            self._live_side_key = key
+        if new_stream:
+            self._refresh_chrome()
+        if self._live_side_open and (key == self._live_side_key or new_stream) and not self._side_paint_timer:
+            # Coalesce a burst but always display its last chunk, even if a
+            # long-running command then goes quiet without a job_status frame.
+            self._side_paint_timer = self.set_timer(0.08, self._flush_side_output)
+
+    def _flush_side_output(self) -> None:
+        self._side_paint_timer = None
+        if self._live_side_open:
+            self._paint_live_side(preserve_scroll=True)
 
     def _on_side_done(self, key: str) -> None:
         self._side_hub.mark_done(key)
         self._refresh_chrome()
-        if getattr(self, "_live_side_open", False):
-            self._side_paint_at = 0.0
-            self._paint_live_side()
+        if self._live_side_open:
+            self._paint_live_side(preserve_scroll=True)
 
     def _open_live_side(self) -> None:
         stream = self._side_hub.get(self._live_side_key) or self._side_hub.get()
         if stream is None:
             keys = self._side_hub.list_keys()
             if not keys:
-                self.log_line("No live sub-agent/shell stream yet", style="system")
+                self.notify(t("side_empty"), timeout=2)
                 return
             self._live_side_key = keys[0]
             stream = self._side_hub.get(self._live_side_key)
@@ -220,7 +225,6 @@ class NavMixin(TuiHost):
         except Exception:
             pass
         self._paint_live_side()
-        self.log_line("[dim]Live view — Ctrl+X or Esc to return[/]", style="system")
         self._focus_input()
 
     def _close_live_side(self) -> None:
@@ -234,21 +238,31 @@ class NavMixin(TuiHost):
             pass
         self._focus_input()
 
-    def _paint_live_side(self) -> None:
+    def _paint_live_side(self, *, preserve_scroll: bool = False) -> None:
         stream = self._side_hub.get(self._live_side_key) or self._side_hub.get()
         if stream is None:
             return
         try:
             side = self.query_one("#live-side", RichLog)
+            self._live_side_key = stream.key
+            follow = not preserve_scroll or side.is_vertical_scroll_end
+            scroll_y = side.scroll_y
             side.clear()
-            side.write(
-                f"[bold]Live · {self._escape_markup(stream.kind)} · "
-                f"{self._escape_markup(stream.title)}[/]  [dim]Ctrl+X back[/]",
-                scroll_end=True,
-                animate=False,
-            )
-            side.write(stream.dump() or "[dim](waiting for output…)[/]", scroll_end=True, animate=False)
-            side.scroll_end(animate=False)
+            keys = self._side_hub.list_keys()
+            index = keys.index(stream.key) + 1 if stream.key in keys else 1
+            state = t("side_live") if stream.active else t("side_ended")
+            header = Text(f"{state} · {redact_tool_text(stream.title)}", style="bold")
+            if len(keys) > 1:
+                header.append(f"  ↑↓ {index}/{len(keys)}", style="dim")
+            header.append(f"  {t('side_back')}", style="dim")
+            width = max(4, self.size.width - 5)
+            side.write(header, width=width, scroll_end=False, animate=False)
+            body = redact_tool_text(stream.dump())
+            side.write(Text(body or t("side_wait")), width=width, scroll_end=follow, animate=False)
+            if follow:
+                side.scroll_end(animate=False)
+            else:
+                side.scroll_to(y=scroll_y, animate=False)
         except Exception:
             pass
 
@@ -275,6 +289,7 @@ class NavMixin(TuiHost):
             return
         self._hide_nav()
         self._await_api_key = {"provider": provider}
+        self._set_input_password(True)
         self.log_line(
             f"Paste API key for {provider.get('label') or provider.get('id')} then Enter",
             style="system",

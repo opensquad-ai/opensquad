@@ -66,6 +66,7 @@ LEAK_NAMES = (".env", ".env.local", ".env.production", ".DS_Store", "id_rsa", "c
 # Paths the wheel must contain for `pip install opensquad` to seed a workspace
 # and serve the UI.
 WHEEL_REQUIRED = (
+    "opensquad/cli/tui/styles.tcss",  # opensquad code loads this file at startup.
     "opensquad/gateway/config.json",
     "opensquad/gateway/nexuschat-pro/dist/index.html",
     "opensquad/launcher/pkg_import_map.json",
@@ -152,8 +153,8 @@ def _manifest_selection() -> set[str] | None:
                 if line and not line.startswith("#"):
                     try:
                         filelist.process_template_line(line)
-                    except Exception:  # noqa: BLE001 - a broken directive is the build's problem
-                        continue
+                    except Exception as exc:
+                        raise ValueError(f"Invalid MANIFEST.in directive {line!r}: {exc}") from exc
     return {path.replace(os.sep, "/") for path in filelist.files}
 
 
@@ -161,9 +162,14 @@ def _tree_errors(tracked: set[str] | None) -> list[str]:
     """Pre-build check: what would a build sweep in that git does not track?"""
     if tracked is None:
         return []
-    selection = _manifest_selection()
+    try:
+        selection = _manifest_selection()
+    except (OSError, ValueError) as exc:
+        return [f"[tree] cannot read packaging rules: {exc}"]
     if selection is None:
-        return []
+        return [
+            "[tree] incomplete check: MANIFEST.in and setuptools are required. Run from the repository root with build dependencies installed."
+        ]
     return [
         f"[tree] a build would package this untracked file: {path}"
         for path in sorted(selection)
@@ -227,7 +233,7 @@ def main() -> int:
         tracked = _tracked_files()
         if tracked is None:
             print("verify --tree: not a git checkout - nothing to compare against", file=sys.stderr)
-            return 0
+            return 2
         errors = _tree_errors(tracked)
         if errors:
             print(f"verify --tree: FAILED with {len(errors)} problem(s):", file=sys.stderr)
@@ -235,9 +241,10 @@ def main() -> int:
                 print(f"  {err}", file=sys.stderr)
             if len(errors) > 40:
                 print(f"  ... and {len(errors) - 40} more", file=sys.stderr)
-            print(
-                "\nEither track the file, delete it, or add it to the never-ship block in MANIFEST.in.", file=sys.stderr
-            )
+            if any("untracked file" in err for err in errors):
+                print(
+                    "\nReview the untracked files before including or excluding them from the release.", file=sys.stderr
+                )
             return 1
         print("verify --tree: OK - a build would only package tracked files")
         return 0

@@ -13,7 +13,7 @@ module.exports = {
   theme: {
     extend: {
       fontFamily: {
-        sans: ['"DM Sans"', '"Noto Sans SC"', 'system-ui', 'sans-serif'],
+        sans: ['"DM Sans"', '"Noto Sans SC"', '"PingFang SC"', '"Microsoft YaHei UI"', 'system-ui', 'sans-serif'],
         chat: ['var(--font-chat)'],
         mono: ['ui-monospace', 'SFMono-Regular', 'Menlo', 'Consolas', 'monospace'],
       },

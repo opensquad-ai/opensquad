@@ -1,13 +1,8 @@
 """
-Bootstrap for `opensquad code` / chat: ensure Gateway + Launcher are up,
-auth is valid, and a default agent is ready — then hand off to TUI.
+Start Gateway and Launcher, authenticate, and select a configured agent.
 
-Services stay running after the TUI exits (next `opensquad code` is instant).
-
-Startup strategy (Claude Code–style):
-  - ``prepare_code_session_fast`` — instant TUI (local cache only)
-  - ``run_tui_preflight`` — background services / auth / agent connect
-  - ``prepare_code_session`` — blocking path for ``-m`` / legacy
+The interactive terminal connects in its worker while the composer is
+available. Legacy and one-shot commands need a ready agent before sending.
 """
 
 from __future__ import annotations
@@ -20,6 +15,7 @@ import sys
 import time
 from argparse import Namespace
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -132,6 +128,10 @@ def _frozen_backend_exe() -> str | None:
     if os.environ.get("OPENSQUAD_SOURCE_MODE", "0").strip().lower() in ("1", "true", "yes", "on"):
         return None
     root = _repo_root()
+    # Only a source checkout owns a sibling build/ directory. A wheel can
+    # live under any site-packages path, including another project's venv.
+    if _norm_exe(os.path.join(root, "src", "opensquad", "cli", "runtime_boot.py")) != _norm_exe(__file__):
+        return None
     for rel in (
         os.path.join("build", "backend-win", "run", "run.exe"),
         os.path.join("build", "backend-win", "run", "run"),
@@ -142,6 +142,31 @@ def _frozen_backend_exe() -> str | None:
         if os.path.isfile(path):
             return path
     return None
+
+
+def _select_backend(*, terminal: bool) -> str | None:
+    """Prefer this checkout over a stale desktop build for the terminal protocol."""
+    frozen = _frozen_backend_exe()
+    if not terminal or not frozen or os.environ.get("OPENSQUAD_SOURCE_MODE", "").strip():
+        return frozen
+    from opensquad.cli.commands.start_cmd import _package_dir
+
+    package = _package_dir()
+    try:
+        built = os.path.getmtime(frozen)
+        # A stale launcher/gateway cannot acknowledge the CLI session or
+        # enforce browser handoff. Both children must use the same version.
+        for script in (
+            __file__,
+            os.path.join(package, "gateway_adapter.py"),
+            os.path.join(package, "gateway", "backend", "app", "ai_web", "websocket.py"),
+            os.path.join(package, "browser_session.py"),
+        ):
+            if os.path.getmtime(script) > built + 2:
+                return None
+    except OSError:
+        return None
+    return frozen
 
 
 def _norm_exe(path: str) -> str:
@@ -230,23 +255,33 @@ def ident_is_source_script(ident: dict[str, Any], script_name: str) -> bool:
     return script_name.replace("\\", "/").lower() in cmd
 
 
-def _stack_mismatch_reason(gateway_port: int, launcher_port: int) -> str | None:
-    """None when the listening stack matches SOURCE_MODE / latest frozen bundle."""
-    frozen = _frozen_backend_exe()
-    gw_pid = _pid_on_port(gateway_port)
-    la_pid = _pid_on_port(launcher_port)
-    gw = _proc_ident(gw_pid) if gw_pid else None
-    la = _proc_ident(la_pid) if la_pid else None
-    if frozen:
-        if not gw or not ident_matches_frozen(gw, frozen):
-            return f"gateway is not the latest frozen backend ({frozen})"
-        if not la or not ident_matches_frozen(la, frozen):
-            return f"launcher is not the latest frozen backend ({frozen})"
-        return None
-    if not gw or not ident_is_source_script(gw, "run.py"):
-        return "gateway is not source run.py (OPENSQUAD_SOURCE_MODE=1)"
-    if not la or not ident_is_source_script(la, "launcher_main.py"):
-        return "launcher is not source launcher_main.py (OPENSQUAD_SOURCE_MODE=1)"
+def _stack_mismatch_reason(
+    gateway_port: int,
+    launcher_port: int,
+    *,
+    frozen: str | None,
+    gateway_running: bool = True,
+    launcher_running: bool = True,
+    terminal: bool = False,
+) -> str | None:
+    """Identify the occupied ports. A matching half-stack can start its missing peer."""
+    from opensquad.cli.commands.start_cmd import _package_dir
+
+    for name, port, running, script in (
+        ("gateway", gateway_port, gateway_running, os.path.join("gateway", "backend", "run.py")),
+        ("launcher", launcher_port, launcher_running, "launcher_main.py"),
+    ):
+        if not running:
+            continue
+        pid = _pid_on_port(port)
+        ident = _proc_ident(pid) if pid else None
+        if frozen:
+            if not ident or not ident_matches_frozen(ident, frozen):
+                return f"{name} on port {port} does not match {frozen}"
+        else:
+            expected = os.path.join(_package_dir(), script) if terminal else os.path.basename(script)
+            if not ident or not ident_is_source_script(ident, expected):
+                return f"{name} on port {port} does not match {expected}"
     return None
 
 
@@ -268,21 +303,22 @@ def _recycle_running_stack(gateway_port: int, launcher_port: int, registry_port:
         time.sleep(0.15)
 
 
-def _service_command(component: str, *, launcher_port: int, python_exe: str, root: str) -> list[str]:
+def _service_command(
+    component: str, *, launcher_port: int, python_exe: str, root: str, frozen: str | None
+) -> list[str]:
     """Prefer frozen ``run.exe --service …`` when available; else Python scripts."""
-    frozen = _frozen_backend_exe()
     if frozen:
         if component == "gateway":
             return [frozen, "--service", "gateway"]
         if component == "launcher":
             return [frozen, "--service", "launcher", "--mgmt-port", str(launcher_port)]
     if component == "gateway":
-        gateway_cwd = os.path.join(root, "src", "opensquad", "gateway", "backend")
+        gateway_cwd = os.path.join(root, "opensquad", "gateway", "backend")
         return [python_exe, os.path.join(gateway_cwd, "run.py")]
     if component == "launcher":
         return [
             python_exe,
-            os.path.join(root, "src", "opensquad", "launcher_main.py"),
+            os.path.join(root, "opensquad", "launcher_main.py"),
             "--mgmt-port",
             str(launcher_port),
         ]
@@ -291,16 +327,16 @@ def _service_command(component: str, *, launcher_port: int, python_exe: str, roo
 
 def _service_cwd(component: str, root: str) -> str:
     if component == "gateway":
-        return os.path.join(root, "src", "opensquad", "gateway", "backend")
+        return os.path.join(root, "opensquad", "gateway", "backend")
     return root
 
 
-def ensure_services(*, quiet: bool = False, skip_registry: bool = False) -> bool:
+def ensure_services(*, quiet: bool = False, skip_registry: bool = False, terminal: bool = False) -> bool:
     """
     If Gateway/Launcher are down, start them detached.
     Skips frontend (TUI does not need Vite). Returns True if core ports ready.
     """
-    from opensquad.cli.commands.start_cmd import _find_python, _setup_local_mode
+    from opensquad.cli.commands.start_cmd import _builtin_root, _find_python, _setup_local_mode
     from opensquad.system_config import syscfg
     from opensquad.workspace_utils import bootstrap_workspace
 
@@ -311,22 +347,32 @@ def ensure_services(*, quiet: bool = False, skip_registry: bool = False) -> bool
     gw_ok = _port_open("127.0.0.1", gateway_port)
     la_ok = _port_open("127.0.0.1", launcher_port)
 
+    frozen = _select_backend(terminal=terminal)
     if gw_ok or la_ok:
-        mismatch = _stack_mismatch_reason(gateway_port, launcher_port)
+        mismatch = _stack_mismatch_reason(
+            gateway_port, launcher_port, frozen=frozen, gateway_running=gw_ok, launcher_running=la_ok, terminal=terminal
+        )
         if mismatch:
+            if terminal:
+                print(
+                    f"[code] {mismatch}. Existing services were left running. "
+                    "Use --no-start to connect to an existing OpenSquad gateway, or check opensquad status.",
+                    file=sys.stderr,
+                )
+                return False
             if not quiet:
                 print(f"[code] Running stack is not the desired backend ({mismatch})")
             _recycle_running_stack(gateway_port, launcher_port, registry_port, quiet=quiet)
             gw_ok = False
             la_ok = False
         elif gw_ok and la_ok:
-            frozen = _frozen_backend_exe()
-            if not quiet:
+            if not quiet and not terminal:
                 kind = f"frozen {frozen}" if frozen else "source"
                 print(f"[code] Services already up (gateway:{gateway_port} launcher:{launcher_port}, {kind})")
             return True
 
-    root = _repo_root()
+    # Match opensquad start in both editable and wheel installs.
+    root = _builtin_root()
     if root not in sys.path:
         sys.path.insert(0, root)
 
@@ -334,14 +380,12 @@ def ensure_services(*, quiet: bool = False, skip_registry: bool = False) -> bool
     syscfg.set_workspace(workspace)
     os.environ["OPENSQUAD_WORKSPACE"] = workspace
     os.environ["OPENSQUAD_USER_DATA"] = workspace
-    python_path = os.path.join(root, "src")
-    if "PYTHONPATH" in os.environ:
-        if python_path not in os.environ["PYTHONPATH"]:
-            os.environ["PYTHONPATH"] = python_path + os.pathsep + os.environ["PYTHONPATH"]
-    else:
-        os.environ["PYTHONPATH"] = python_path
+    os.environ["PYTHONUTF8"] = "1"
+    paths = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p and _norm_exe(p) != _norm_exe(root)]
+    os.environ["PYTHONPATH"] = os.pathsep.join([root, *paths])
 
-    _setup_local_mode(root)
+    if not terminal:
+        _setup_local_mode(root)
     python_exe = _find_python()
     popts = _detach_popen_kwargs()
     vite_port = int(syscfg.port("frontend") or 5173)
@@ -357,6 +401,7 @@ def ensure_services(*, quiet: bool = False, skip_registry: bool = False) -> bool
         gateway_cwd = _service_cwd("gateway", root)
         env = {
             **os.environ,
+            "OPENSQUAD_PORT": str(gateway_port),
             "VITE_DEV_PORT": str(vite_port),
             "NO_PROXY": "127.0.0.1,localhost",
             "HTTP_PROXY": "",
@@ -365,7 +410,9 @@ def ensure_services(*, quiet: bool = False, skip_registry: bool = False) -> bool
         }
         try:
             gw_proc = subprocess.Popen(
-                _service_command("gateway", launcher_port=launcher_port, python_exe=python_exe, root=root),
+                _service_command(
+                    "gateway", launcher_port=launcher_port, python_exe=python_exe, root=root, frozen=frozen
+                ),
                 cwd=gateway_cwd,
                 env=env,
                 **popts,
@@ -384,7 +431,7 @@ def ensure_services(*, quiet: bool = False, skip_registry: bool = False) -> bool
             return False
 
     if not skip_registry and not _port_open("127.0.0.1", registry_port):
-        registry_cwd = os.path.join(root, "src", "opensquad", "gateway", "plugin_registry")
+        registry_cwd = os.path.join(root, "opensquad", "gateway", "plugin_registry")
         registry_script = os.path.join(registry_cwd, "main.py")
         if os.path.isfile(registry_script):
             try:
@@ -400,7 +447,9 @@ def ensure_services(*, quiet: bool = False, skip_registry: bool = False) -> bool
     if not la_ok:
         try:
             la_proc = subprocess.Popen(
-                _service_command("launcher", launcher_port=launcher_port, python_exe=python_exe, root=root),
+                _service_command(
+                    "launcher", launcher_port=launcher_port, python_exe=python_exe, root=root, frozen=frozen
+                ),
                 cwd=_service_cwd("launcher", root),
                 **popts,
             )
@@ -437,7 +486,6 @@ def ensure_services(*, quiet: bool = False, skip_registry: bool = False) -> bool
             return False
 
     if not quiet:
-        frozen = _frozen_backend_exe()
         kind = f"frozen {frozen}" if frozen else "source"
         print(f"[code] Gateway + Launcher ready ({kind})")
     return True
@@ -448,7 +496,7 @@ def ensure_auth(client: Any, *, interactive: bool = True) -> bool:
     Validate saved JWT; optionally register (first web account) or login via
     env or one-shot prompt. Returns True if client.token is usable.
     """
-    from opensquad.cli.api_client import ApiError, load_credentials
+    from opensquad.cli.api_client import ApiError, credentials_for_gateway
 
     if client.token:
         try:
@@ -465,7 +513,7 @@ def ensure_auth(client: Any, *, interactive: bool = True) -> bool:
 
     email = (os.environ.get("OPENSQUAD_EMAIL") or "").strip()
     password = os.environ.get("OPENSQUAD_PASSWORD") or ""
-    creds = load_credentials()
+    creds = credentials_for_gateway(client.gateway_url)
     if not email:
         email = (creds.get("email") or "").strip()
 
@@ -602,16 +650,14 @@ def ensure_agent(client: Any, preferred: str | None = None, *, timeout: float = 
         return None
 
     assert target
+    target = hit.get("dir_name") or target
     if hit.get("ready"):
         return target
 
     try:
-        if hit.get("process_status") == "running" and not hit.get("ready"):
-            print(f"[code] {target} running but registry offline — restarting…")
-            client.admin_post(f"agents/{target}/restart")
-        else:
+        if hit.get("process_status") != "running":
             print(f"[code] Starting agent {target}…")
-            client.admin_post(f"agents/{target}/start")
+            client.admin_post(f"agents/{hit.get('dir_name') or target}/start")
     except ApiError as e:
         print(f"[code] agent start: {e}", file=sys.stderr)
     except Exception as e:
@@ -661,21 +707,37 @@ def prepare_code_session_fast(
     return client, chosen
 
 
+def _uses_local_services(gateway: str | None) -> bool:
+    """A remote gateway or a different local instance manages its own services."""
+    from opensquad.cli.api_client import resolve_gateway_url
+    from opensquad.system_config import syscfg
+
+    try:
+        endpoint = urlsplit(resolve_gateway_url(gateway))
+        return (
+            endpoint.scheme == "http"
+            and endpoint.hostname in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+            and (endpoint.port or 80) == int(syscfg.port("gateway") or 9555)
+            and not endpoint.path.rstrip("/")
+        )
+    except ValueError:
+        return False
+
+
 def prepare_code_session(
     *,
     gateway: str | None = None,
     agent: str | None = None,
     no_start: bool = False,
     skip_login: bool = False,
+    interactive: bool = True,
+    wait_for_agent: bool = True,
 ) -> tuple[Any, str | None]:
-    """
-    Blocking preflight for ``-m`` / legacy shell.
-    Returns (GatewayClient, agent_name_or_None).
-    """
+    """Authenticate and resolve the selected agent once before opening a terminal."""
     from opensquad.cli.api_client import GatewayClient, remember_agent
 
-    if not no_start:
-        if not ensure_services():
+    if not no_start and _uses_local_services(gateway):
+        if not ensure_services(terminal=True):
             raise SystemExit(1)
 
     client = GatewayClient(gateway_url=gateway)
@@ -683,19 +745,19 @@ def prepare_code_session(
     try:
         with httpx.Client(timeout=5.0) as h:
             h.get(f"{client.gateway_url}/api/auth/me")
-    except httpx.ConnectError:
+    except (httpx.HTTPError, httpx.InvalidURL):
         print(
-            f"[code] Cannot reach Gateway at {client.gateway_url}\n"
-            f"  Hint: opensquad doctor   or   opensquad stop then opensquad code",
+            "[code] Cannot reach Gateway. Check --gateway, OPENSQUAD_GATEWAY_URL or opensquad doctor.",
             file=sys.stderr,
         )
         raise SystemExit(1)
 
-    if not skip_login:
-        if not ensure_auth(client, interactive=True):
-            print("[code] Continuing without auth — use /login inside TUI")
+    if not skip_login and not ensure_auth(client, interactive=interactive) and interactive:
+        print("[code] Continuing without auth — use /login inside TUI")
 
     chosen = pick_agent_name(client, agent)
+    if not wait_for_agent:
+        return client, chosen
     if client.token and chosen:
         chosen = ensure_agent(client, preferred=chosen)
         if chosen:
@@ -720,14 +782,14 @@ def run_tui_preflight(
     Returns ``(ok, agent_name, needs_new_session)``.
     Agent start/connect happens once in the TUI worker via ``_ensure_agent_connected``.
     """
-    if not no_start:
-        if not ensure_services(quiet=True, skip_registry=True):
+    if not no_start and _uses_local_services(client.gateway_url):
+        if not ensure_services(quiet=True, skip_registry=True, terminal=True):
             return False, agent, False
 
     try:
         with httpx.Client(timeout=3.0) as h:
             h.get(f"{client.gateway_url}/api/auth/me")
-    except httpx.ConnectError:
+    except (httpx.HTTPError, httpx.InvalidURL):
         return False, agent, False
 
     if client.token:
@@ -739,13 +801,37 @@ def run_tui_preflight(
 
 
 def run_code(args: Namespace) -> None:
-    """Entry for `opensquad code` — start services, wait agent ready, then TUI.
+    """Keep startup diagnostics separate from piped single-message output."""
+    message = getattr(args, "message", None)
+    if message is not None and not message.strip():
+        print("[code] -m requires a non-empty message.", file=sys.stderr)
+        raise SystemExit(2)
+    with contextlib.redirect_stdout(sys.stderr) if message else contextlib.nullcontext():
+        client, agent = _prepare_code(args)
+    if message:
+        if not client.token or not agent:
+            print("[code] login + agent required for -m", file=sys.stderr)
+            raise SystemExit(1)
+        from opensquad.cli.commands.chat_cmd import _oneshot
 
-    Users only need ``opensquad code``. Gateway/Launcher are started automatically.
-    Agent is brought online in the terminal (with progress) before the TUI opens,
-    so the UI is not entered while still offline. Pass ``--no-start`` only for
-    advanced use.
-    """
+        _oneshot(client, agent, message, isolated=True)
+        return
+
+    if getattr(args, "legacy", False):
+        from opensquad.cli.commands.chat_cmd import InteractiveShell
+
+        try:
+            InteractiveShell(client, agent).run()
+        except KeyboardInterrupt:
+            print("\nbye")
+        return
+
+    from opensquad.cli.tui import run_tui
+
+    run_tui(gateway=client.gateway_url, agent=agent, no_start=True, client=client)
+
+
+def _prepare_code(args: Namespace) -> tuple[Any, str | None]:
     gateway = getattr(args, "gateway", None)
     agent = getattr(args, "agent", None)
     no_start = bool(getattr(args, "no_start", False))
@@ -760,47 +846,10 @@ def run_code(args: Namespace) -> None:
         except Exception:
             pass
 
-    # Bring up Gateway + Launcher before any HTTP / TUI (unless --no-start).
-    if not no_start:
-        from opensquad.system_config import syscfg
-
-        gw_port = int(syscfg.port("gateway") or 9555)
-        la_port = int(syscfg.port("launcher") or 9600)
-        already = _port_open("127.0.0.1", gw_port) and _port_open("127.0.0.1", la_port)
-        if not ensure_services(quiet=already):
-            print(
-                "[code] Could not start Gateway/Launcher. Try: opensquad doctor",
-                file=sys.stderr,
-            )
-            raise SystemExit(1)
-
-    # Blocking: auth + pick agent + wait ready (progress printed to terminal).
-    client, agent = prepare_code_session(
+    return prepare_code_session(
         gateway=gateway,
         agent=agent,
-        no_start=True,  # services already ensured (or user passed --no-start)
+        no_start=no_start,
+        interactive=not message,
+        wait_for_agent=bool(message or legacy),
     )
-
-    if message:
-        if not client.token or not agent:
-            print("[code] login + agent required for -m", file=sys.stderr)
-            raise SystemExit(1)
-        from opensquad.cli.commands.chat_cmd import _oneshot
-
-        _oneshot(client, agent, message)
-        return
-
-    if legacy:
-        from opensquad.cli.commands.chat_cmd import InteractiveShell
-
-        try:
-            InteractiveShell(client, agent).run()
-        except KeyboardInterrupt:
-            print("\nbye")
-        return
-
-    from opensquad.cli.tui import run_tui
-
-    # Agent should already be ready; TUI only opens WS + new_session.
-    print("[code] Opening TUI…", flush=True)
-    run_tui(gateway=client.gateway_url, agent=agent, no_start=True)

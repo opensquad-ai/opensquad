@@ -2,6 +2,7 @@ import asyncio
 import base64
 import json
 import logging
+import mimetypes
 import threading
 import uuid
 from collections import OrderedDict
@@ -24,6 +25,32 @@ from .utils import CharPrinter, blocking_io
 _openai_client = None
 _async_openai_client = None  # NEW
 _tiktoken_mod = None
+
+
+def _image_data_uri(path: str, data: bytes) -> str:
+    """Build a data URI whose media type matches the actual image bytes.
+
+    Some providers (e.g. DoubaoWork2API) reject a payload when the declared
+    media type does not match the bytes.  Prefer the filename extension, then
+    fall back to a small magic-number sniff for extension-less temp files.
+    """
+    mime = mimetypes.guess_type(path)[0] or ""
+    if not mime.startswith("image/"):
+        if data.startswith(b"\x89PNG\r\n\x1a\n"):
+            mime = "image/png"
+        elif data.startswith(b"\xff\xd8\xff"):
+            mime = "image/jpeg"
+        elif data.startswith(b"GIF8"):
+            mime = "image/gif"
+        elif data.startswith(b"BM"):
+            mime = "image/bmp"
+        elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+            mime = "image/webp"
+        else:
+            mime = "image/jpeg"
+    if mime == "image/jpg":
+        mime = "image/jpeg"
+    return f"data:{mime};base64,{base64.b64encode(data).decode('utf-8')}"
 
 
 def _get_openai():
@@ -294,6 +321,7 @@ class ChatAPI(ProviderAPIBase):
         # Building the client here costs several seconds per agent boot.
         self.client = None
         self._client_lock = threading.Lock()
+        self._model_changed = asyncio.Event()
         self._encoding = None
         self.token_max = config.token_max
         self.reduction_strategy = config.reduction_strategy
@@ -414,6 +442,47 @@ class ChatAPI(ProviderAPIBase):
             )
             self.invalidate_token_cache()
 
+    def rebuild_req_from_session(self, messages: list[dict]) -> int:
+        """Replace the in-memory request with a compressed transcript.
+
+        Compression rewrites the session on disk and refreshes the UI, but the
+        ChatAPI kept its OWN copy of the request — including every base64 image
+        it had encoded. The next turn therefore shipped the old, oversized body
+        and the upstream answered ``413 request_too_large`` even though the
+        operator had just compressed (measured 2026-10-31: the session file
+        shrank 8.28 MB → 17 KB, the request did not).
+
+        ``messages`` should come from
+        ``SessionManager.get_messages_for_chat_api`` — it already drops the
+        UI-only fields (images, attachments, timestamps) and repairs orphaned
+        tool_calls, both of which would make the provider reject the request.
+
+        Returns the new request length.
+        """
+        system = (
+            self.req[0]
+            if self.req and isinstance(self.req[0], dict) and self.req[0].get("role") == "system"
+            else self.prompt_message
+        )
+        rebuilt: list[dict] = [system]
+        for m in messages or []:
+            if not isinstance(m, dict):
+                continue
+            role = str(m.get("role") or "").strip()
+            if role not in ("user", "assistant", "system", "tool"):
+                continue
+            if "content" not in m and "tool_calls" not in m:
+                continue
+            rebuilt.append(dict(m))
+        self.req = rebuilt
+        self.invalidate_token_cache()
+        logger.info(
+            "[ChatAPI] Request rebuilt from the compressed transcript: %d → %d messages",
+            len(self.req),
+            len(rebuilt),
+        )
+        return len(rebuilt)
+
     async def reload_model(self, model_cfg: dict):
         """Hot-reload model parameters without losing conversation history.
 
@@ -463,6 +532,11 @@ class ChatAPI(ProviderAPIBase):
         # sits on "Switching…" even though credentials are already updated.
         old_client = self.client
         self.client = self._build_client()
+        self._stream_options_rejected = False
+        changed = getattr(self, "_model_changed", None)
+        self._model_changed = asyncio.Event()
+        if changed is not None:
+            changed.set()
 
         async def _close_old() -> None:
             with contextlib.suppress(Exception):
@@ -479,6 +553,7 @@ class ChatAPI(ProviderAPIBase):
         logger.info(f"[ChatAPI] Model hot-reloaded: {old_model} -> {self.model}")
 
     def update_system_prompt(self, new_prompt: str):
+        self.invalidate_token_cache()
         if self.req and self.req[0]["role"] == "system":
             self.req[0]["content"] = new_prompt
         else:
@@ -692,8 +767,8 @@ class ChatAPI(ProviderAPIBase):
             for img in image_path:
                 try:
                     with open(img, "rb") as f:
-                        encoded = base64.b64encode(f.read()).decode("utf-8")
-                        content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}})
+                        data = f.read()
+                    content.append({"type": "image_url", "image_url": {"url": _image_data_uri(img, data)}})
                 except Exception as e:
                     logger.error(f"Failed to encode image {img}: {e}")
 
@@ -1216,6 +1291,78 @@ class ChatAPI(ProviderAPIBase):
             "timed_out": False,
         }
 
+    async def _retry_pause(self, client, seconds: float) -> None:
+        """Wake a backed-off request when the user selects a new model."""
+        if self.client is not client:
+            return
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._model_changed.wait(), timeout=seconds)
+
+    def _stream_request_params(self, messages, tools, tool_choice) -> dict:
+        """Build all endpoint-specific parameters together, including on a hot switch."""
+        # Build API request parameters
+        request_params = {"model": self.model, "messages": messages, "stream": True, "temperature": self.temperature}
+
+        # Streaming usage: without this OpenAI-compatible endpoints send NO
+        # `usage` object at all (verified against Ark: 66 chunks, usage=None),
+        # so the counters below silently degrade to a local tokenizer estimate
+        # and `total_cache_read_tokens` can never leave 0.  The field is
+        # standard on every OpenAI-compatible backend; endpoints that reject it
+        # are handled by dropping the parameter and retrying (see the
+        # `_stream_options_rejected` branch in the retry loop).
+        if not self._stream_options_rejected:
+            request_params["stream_options"] = {"include_usage": True}
+
+        from opensquad.reasoning_effort import apply_openai_compat_thinking_params
+
+        apply_openai_compat_thinking_params(
+            request_params,
+            is_think=bool(getattr(self, "is_think", False)),
+            effort=getattr(self, "reasoning_effort", "high"),
+            model=self.model or "",
+            base_url=self.base_url or "",
+        )
+
+        extra_headers = {}
+        sid = self._sid_provider() if self._sid_provider else None
+        uid = self._user_id_provider() if self._user_id_provider else None
+        if sid:
+            extra_headers["X-Session-Id"] = sid
+        if uid:
+            extra_headers["X-User-Id"] = uid
+        if extra_headers:
+            request_params["extra_headers"] = extra_headers
+        if self.frequency_penalty != 0.0:
+            request_params["frequency_penalty"] = self.frequency_penalty
+        if self.presence_penalty != 0.0:
+            request_params["presence_penalty"] = self.presence_penalty
+
+        # Prompt caching (OpenAI-compat): DeepSeek-compatible endpoints opt in
+        # via chat_template_kwargs.cache.use; OpenAI/other providers cache the
+        # stable system prefix automatically, so nothing is injected there.
+        apply_deepseek_prompt_cache(
+            request_params,
+            prompt_cache=self._enable_prompt_cache,
+            base_url=self.base_url or "",
+            model=self.model or "",
+        )
+
+        # Add tools parameter if provided (for Native Function Calling)
+        if tools:
+            request_params["tools"] = tools
+            request_params["tool_choice"] = tool_choice
+            logger.debug(f"[ChatAPI] Using Native Function Calling with {len(tools)} tools")
+
+        # Audio output modality
+        if self.is_audio_output and not self._force_text_only_modalities():
+            request_params["modalities"] = ["text", "audio"]
+            request_params["audio"] = {"voice": self.audio_output_voice, "format": "wav"}
+            logger.debug(f"[ChatAPI] Audio output enabled, voice={self.audio_output_voice}")
+        elif self._force_text_only_modalities():
+            request_params["modalities"] = ["text"]
+            logger.debug("[ChatAPI] Forcing modalities=['text'] for text-only audio chat model")
+        return request_params
+
     async def chat(
         self,
         user_message: str,
@@ -1255,13 +1402,10 @@ class ChatAPI(ProviderAPIBase):
                         img_content = []
                         for img in image_path:
                             try:
-                                import base64 as _b64
-
                                 # User-sized image: read it off the event loop.
                                 data = await blocking_io.read_bytes(img)
-                                encoded = _b64.b64encode(data).decode("utf-8")
                                 img_content.append(
-                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{encoded}"}}
+                                    {"type": "image_url", "image_url": {"url": _image_data_uri(img, data)}}
                                 )
                             except Exception as e:
                                 logger.error(f"[ChatAPI] Failed to encode image {img}: {e}")
@@ -1294,6 +1438,8 @@ class ChatAPI(ProviderAPIBase):
         # session_manager._repair_orphan_tool_calls 负责补齐占位 tool 响应
         # （返回新列表，不改 self.req 与落盘数据）。
         messages = _session_module.SessionManager._repair_orphan_tool_calls(messages)
+        if skip_add_user and image_b64_list and self.is_img_model:
+            messages = self._with_tool_images(messages, image_b64_list, openai_format=True)
 
         # DeepSeek V4 thinking mode: reasoning_content must be passed back on
         # the turn FOLLOWING a tool-call turn — i.e. the most recent assistant
@@ -1358,74 +1504,19 @@ class ChatAPI(ProviderAPIBase):
             for i, m in enumerate(messages):
                 role = m.get("role", "?")
                 content = m.get("content", "")
-                content_preview = (content[:200] + "...") if content and len(content) > 200 else (content or "(None)")
+                if isinstance(content, list):
+                    content_preview = f"({len(content)} content blocks)"
+                else:
+                    content_preview = (
+                        (content[:200] + "...") if content and len(content) > 200 else (content or "(None)")
+                    )
                 has_tool_calls = "tool_calls" in m
                 has_reasoning = "reasoning_content" in m
                 logger.debug(
                     f"[ChatAPI]   [{i}] role={role}, content_len={len(content) if content else 0}, tool_calls={has_tool_calls}, reasoning_content={has_reasoning}, content_preview={content_preview}"
                 )
 
-        # Build API request parameters
-        request_params = {"model": self.model, "messages": messages, "stream": True, "temperature": self.temperature}
-
-        # Streaming usage: without this OpenAI-compatible endpoints send NO
-        # `usage` object at all (verified against Ark: 66 chunks, usage=None),
-        # so the counters below silently degrade to a local tokenizer estimate
-        # and `total_cache_read_tokens` can never leave 0.  The field is
-        # standard on every OpenAI-compatible backend; endpoints that reject it
-        # are handled by dropping the parameter and retrying (see the
-        # `_stream_options_rejected` branch in the retry loop).
-        if not self._stream_options_rejected:
-            request_params["stream_options"] = {"include_usage": True}
-
-        from opensquad.reasoning_effort import apply_openai_compat_thinking_params
-
-        apply_openai_compat_thinking_params(
-            request_params,
-            is_think=bool(getattr(self, "is_think", False)),
-            effort=getattr(self, "reasoning_effort", "high"),
-            model=self.model or "",
-            base_url=self.base_url or "",
-        )
-
-        extra_headers = {}
-        sid = self._sid_provider() if self._sid_provider else None
-        uid = self._user_id_provider() if self._user_id_provider else None
-        if sid:
-            extra_headers["X-Session-Id"] = sid
-        if uid:
-            extra_headers["X-User-Id"] = uid
-        if extra_headers:
-            request_params["extra_headers"] = extra_headers
-        if self.frequency_penalty != 0.0:
-            request_params["frequency_penalty"] = self.frequency_penalty
-        if self.presence_penalty != 0.0:
-            request_params["presence_penalty"] = self.presence_penalty
-
-        # Prompt caching (OpenAI-compat): DeepSeek-compatible endpoints opt in
-        # via chat_template_kwargs.cache.use; OpenAI/other providers cache the
-        # stable system prefix automatically, so nothing is injected there.
-        apply_deepseek_prompt_cache(
-            request_params,
-            prompt_cache=self._enable_prompt_cache,
-            base_url=self.base_url or "",
-            model=self.model or "",
-        )
-
-        # Add tools parameter if provided (for Native Function Calling)
-        if tools:
-            request_params["tools"] = tools
-            request_params["tool_choice"] = tool_choice
-            logger.debug(f"[ChatAPI] Using Native Function Calling with {len(tools)} tools")
-
-        # Audio output modality
-        if self.is_audio_output and not self._force_text_only_modalities():
-            request_params["modalities"] = ["text", "audio"]
-            request_params["audio"] = {"voice": self.audio_output_voice, "format": "wav"}
-            logger.debug(f"[ChatAPI] Audio output enabled, voice={self.audio_output_voice}")
-        elif self._force_text_only_modalities():
-            request_params["modalities"] = ["text"]
-            logger.debug("[ChatAPI] Forcing modalities=['text'] for text-only audio chat model")
+        request_params = self._stream_request_params(messages, tools, tool_choice)
 
         full_response = []
         collected_reasoning = []
@@ -1459,6 +1550,14 @@ class ChatAPI(ProviderAPIBase):
                 or ("quota" in msg)
                 or ("coding_plan_cluster_rate_limited" in msg)
                 or ("high demand" in msg)
+                # DoubaoWork gateway: a single-account pool reports these while
+                # another request holds the account or the account is cooling.
+                # They are transient; back off and retry instead of failing the turn.
+                or ("no usable doubao account" in msg)
+                or ("no_available_account" in msg)
+                or ("all usable doubao accounts are busy" in msg)
+                or ("account_cooling_down" in msg)
+                or ("cooling down" in msg)
             )
 
         def _is_connection_error(exc: Exception) -> bool:
@@ -1570,6 +1669,14 @@ class ChatAPI(ProviderAPIBase):
         # (timeout 6 + rate limit 6 + connection 10) plus one final error pass.
         for attempt in range(max_stream_retries * 2 + max_connection_retries + 1):
             got_any_chunk = False
+            if attempt:
+                active = self._ensure_client()
+                if active is not client:
+                    # A closed connection pool and stale model parameters belong to the old card.
+                    # Keep the turn and tool chain, but regenerate options for the new endpoint.
+                    client = active
+                    request_params = self._stream_request_params(request_params["messages"], tools, tool_choice)
+                    timeout_retries = conn_retries = rate_retries = 0
             try:
                 stream = await client.chat.completions.create(**request_params)
 
@@ -1716,7 +1823,7 @@ class ChatAPI(ProviderAPIBase):
                 is_stream_options_error = _is_stream_options_unsupported_error(e)
                 is_auth_error = _is_auth_error(e)
                 can_retry_timeout = is_timeout and (timeout_retries < max_stream_retries) and (not got_any_chunk)
-                can_retry_rate_limit = is_rate_limit and (rate_retries < max_stream_retries)
+                can_retry_rate_limit = is_rate_limit and rate_retries < max_stream_retries and not got_any_chunk
                 can_retry_connection = is_connection and (conn_retries < max_connection_retries) and (not got_any_chunk)
                 can_retry_image = is_image_error and (not _images_stripped)
 
@@ -1777,7 +1884,7 @@ class ChatAPI(ProviderAPIBase):
                     logger.warning(
                         f"[ChatAPI] Stream timeout before first chunk, retrying ({timeout_retries}/{max_stream_retries}) after {wait_s:.1f}s: {e}"
                     )
-                    await asyncio.sleep(wait_s)
+                    await self._retry_pause(client, wait_s)
                     continue
 
                 if can_retry_rate_limit:
@@ -1788,7 +1895,7 @@ class ChatAPI(ProviderAPIBase):
                     logger.warning(
                         f"[ChatAPI] Rate limit / quota exceeded, retrying ({rate_retries}/{max_stream_retries}) after {wait_s:.0f}s: {e}"
                     )
-                    await asyncio.sleep(wait_s)
+                    await self._retry_pause(client, wait_s)
                     continue
 
                 if can_retry_connection:
@@ -1800,7 +1907,7 @@ class ChatAPI(ProviderAPIBase):
                     logger.warning(
                         f"[ChatAPI] Connection error, retrying ({conn_retries}/{max_connection_retries}) after {wait_s:.0f}s: {e}"
                     )
-                    await asyncio.sleep(wait_s)
+                    await self._retry_pause(client, wait_s)
                     continue
 
                 stream_error = True

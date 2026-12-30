@@ -266,10 +266,17 @@ def main():
     # ── code (daily TUI — auto-starts services) ──
     p_code = sub.add_parser(
         "code",
-        help="Terminal TUI (auto-starts services; just run this)",
+        help="Terminal chat with automatic service startup",
+        description="Start an independent terminal conversation. Use /session to open an existing one.",
+        epilog=(
+            "Enter sends, Ctrl+J inserts a newline, Ctrl+O toggles tool details, "
+            "and Ctrl+X shows live output. Type /language zh for Chinese or /help for commands."
+        ),
     )
     _add_gateway_flag(p_code)
-    p_code.add_argument("agent", nargs="?", default=None, help="Agent dir_name (default: last / first ready)")
+    p_code.add_argument(
+        "agent", nargs="?", default=None, help="Agent name or ID (default: configured auto-start agent)"
+    )
     p_code.add_argument("-m", "--message", default=None, help="One-shot message (non-interactive)")
     p_code.add_argument(
         "--no-start",
@@ -366,9 +373,9 @@ def main():
     args = parser.parse_args()
 
     if getattr(args, "version", False):
-        from opensquad import __version__
+        from opensquad.utils.version_channel import running_version
 
-        print(f"opensquad v{__version__}")
+        print(f"opensquad v{running_version()}")
         sys.exit(0)
 
     if not args.command:

@@ -10,6 +10,7 @@ import json
 import logging
 import time
 import uuid
+from collections import OrderedDict
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, WebSocket, WebSocketDisconnect
@@ -40,6 +41,15 @@ _agent_current_session_id: dict[str, str] = {}
 #       dropped into the `Unknown message from agent` warning.
 #
 # tests/test_ws_event_contract.py fails if either list is re-inlined.
+
+
+def _belongs_to_focused_history(agent_id: str, sid: str) -> bool:
+    """The reconnect fallback has one slot per user/agent, not one per pane.
+
+    Unscoped legacy frames go to the focused conversation. A scoped frame
+    needs a known match. Other panes have their own persisted disk history.
+    """
+    return not sid or sid == _agent_current_session_id.get(agent_id)
 
 
 def _resolve_registered_agent_id(agent_id: str) -> str:
@@ -262,22 +272,52 @@ class AgentWebSocketHandler:
 
             logger.info(f"Agent {agent_id} registered successfully")
 
-            # Enter message loop
+            # The SDK must receive its registration acknowledgement before any chat frames.
+            await self._resume_collaboration(agent_id, websocket)
             await self._agent_message_loop(agent_id, websocket)
 
         except WebSocketDisconnect:
             logger.info(f"Agent {agent_id} disconnected")
             if agent_id:
-                await self._unregister_agent(agent_id)
+                await self._unregister_agent(agent_id, websocket)
         except Exception as e:
             logger.error(f"Agent register error: {e}")
             if agent_id:
-                await self._unregister_agent(agent_id)
+                await self._unregister_agent(agent_id, websocket)
             with contextlib.suppress(Exception):
                 await websocket.close()
 
-    async def _unregister_agent(self, agent_id: str) -> None:
-        """Drop the agent and tell UIs to seal any in-flight turns."""
+    async def _resume_collaboration(self, agent_id: str, websocket) -> None:
+        """Retry missed approvals and pending assignments after an agent reconnects."""
+        try:
+            from opensquad.collab_board import acknowledge_wake, pending_collaboration_wakes
+
+            for event in await asyncio.to_thread(pending_collaboration_wakes, agent_id):
+                if registry.connections.get(agent_id) is not websocket:
+                    break
+                sent = await registry.send_to_agent(
+                    agent_id,
+                    {
+                        "type": "chat",
+                        "channel": "task",
+                        "collab_id": event["collab_id"],
+                        "content": event["content"],
+                        "wake": True,
+                        "mentions": [agent_id],
+                        "sender_name": "OpenSquad",
+                        "user_id": "system",
+                    },
+                )
+                if not sent:
+                    break
+                await asyncio.to_thread(acknowledge_wake, collab_id=event["collab_id"], item_id=event["item_id"])
+        except Exception:
+            logger.warning("[WS] Could not recover collaboration for %s", agent_id, exc_info=True)
+
+    async def _unregister_agent(self, agent_id: str, websocket=None) -> None:
+        """A replaced connection must never unregister its successor or cancel its work."""
+        if websocket is not None and registry.connections.get(agent_id) is not websocket:
+            return
         # Fail any /api/tasks RPC still waiting on this agent instead of letting
         # each caller sit until its own timeout.
         cancelled = task_rpc_bridge.cancel_agent(agent_id)
@@ -288,6 +328,9 @@ class AgentWebSocketHandler:
                 agent_id,
             )
         busy = list(registry.get_busy_sessions(agent_id) or [])
+        # Remove the old route before yielding to UI broadcasts. A reconnect can register
+        # during any await below and must keep its new route.
+        registry.unregister(agent_id)
         for sid in busy:
             try:
                 await user_handler.broadcast_to_agent(
@@ -309,7 +352,6 @@ class AgentWebSocketHandler:
                     sid,
                     exc_info=True,
                 )
-        registry.unregister(agent_id)
 
     async def _agent_message_loop(self, agent_id: str, websocket: WebSocket):
         """Agent message loop"""
@@ -387,6 +429,13 @@ class AgentWebSocketHandler:
                         # and tests/test_ws_event_contract.py.
                         # Agent's response message, forward to user
                         user_id = message.get("user_id")
+                        # An individual command receipt shares the info wire
+                        # type with events normally broadcast to every account.
+                        info = message.get("content")
+                        if msg_type == "info" and isinstance(info, dict) and info.get("event") == "cli_session_opened":
+                            if user_id:
+                                await user_handler.forward_to_user(user_id, agent_id, message)
+                            continue
                         # Capture the disk session_id for a scheduled-task execution
                         # from ANY event the Agent streams back (stream / state /
                         # thought / current_session / message ...). Every forwarded
@@ -559,7 +608,12 @@ class AgentWebSocketHandler:
                         # Streaming chunks (stream/thought/tool_*) are NOT saved here.
                         if user_id and msg_type in ("message", "response", "to_user_end_task"):
                             content = message.get("content", "")
-                            if isinstance(content, str) and content.strip():
+                            sid = str(message.get("sid") or message.get("session_id") or "").strip()
+                            if (
+                                isinstance(content, str)
+                                and content.strip()
+                                and _belongs_to_focused_history(agent_id, sid)
+                            ):
                                 await gateway_session_cache.async_add_message(
                                     user_id,
                                     agent_id,
@@ -612,7 +666,7 @@ class AgentWebSocketHandler:
                                 )
 
                     else:
-                        logger.warning(f"Unknown message from agent {agent_id}: {message}")
+                        logger.warning("Unknown message from agent %s", agent_id)
                 except WebSocketDisconnect:
                     raise
                 except Exception as e:
@@ -621,10 +675,10 @@ class AgentWebSocketHandler:
 
         except WebSocketDisconnect:
             logger.info(f"Agent {agent_id} disconnected")
-            await self._unregister_agent(agent_id)
+            await self._unregister_agent(agent_id, websocket)
         except Exception as e:
             logger.error(f"Agent message loop error: {e}")
-            await self._unregister_agent(agent_id)
+            await self._unregister_agent(agent_id, websocket)
 
 
 class UserWebSocketHandler:
@@ -639,6 +693,29 @@ class UserWebSocketHandler:
         # Store user connections: "user_id:agent_id" -> list[WebSocket]
         self.user_connections: dict[str, list[WebSocket]] = {}
         self._kv_lock = asyncio.Lock()
+        # Bounded, process-local receipts. A reconnect may repeat a send after the
+        # agent socket accepted it but before the browser received its acknowledgement.
+        self._accepted: OrderedDict[tuple[str, str, str, str], float] = OrderedDict()
+        self._delivery_locks = [asyncio.Lock() for _ in range(64)]
+
+    async def _forward_chat_once(self, registry, agent_id: str, payload: dict) -> tuple[bool, bool]:
+        """Return (forwarded, duplicate). Do not cache unsuccessful attempts."""
+        cid = str(payload.get("client_id") or "").strip()
+        if not cid or len(cid) > 128:
+            return await registry.send_to_agent(agent_id, payload), False
+        key = (payload["user_id"], agent_id, str(payload.get("session_id") or ""), cid)
+        async with self._delivery_locks[hash(key) % len(self._delivery_locks)]:
+            now = time.monotonic()
+            while self._accepted and next(iter(self._accepted.values())) <= now:
+                self._accepted.popitem(last=False)
+            if key in self._accepted:
+                return True, True
+            if not await registry.send_to_agent(agent_id, payload):
+                return False, False
+            self._accepted[key] = time.monotonic() + 1800
+            if len(self._accepted) > 8192:
+                self._accepted.popitem(last=False)
+            return True, False
 
     async def handle_user_chat(
         self,
@@ -862,18 +939,20 @@ class UserWebSocketHandler:
                     continue
 
                 if msg_type == "chat":
-                    content = (message.get("content") or "").strip()
+                    content = message.get("content") or ""
+                    if "\n" not in content:
+                        content = content.strip()
                     images = message.get("images", [])
                     attachments = message.get("attachments", [])
                     logger.info(
                         f"[AI-WS][chat-in] user={user_id} agent={agent_id} "
-                        f"content_head={(content or '')[:120]!r} images={len(images) if isinstance(images, list) else -1} "
+                        f"chars={len(content)} images={len(images) if isinstance(images, list) else -1} "
                         f"attachments={len(attachments) if isinstance(attachments, list) else -1}"
                     )
                     has_media = (isinstance(images, list) and len(images) > 0) or (
                         isinstance(attachments, list) and len(attachments) > 0
                     )
-                    if not content and not has_media:
+                    if not content.strip() and not has_media:
                         continue
 
                     # Check if Agent is online
@@ -882,22 +961,7 @@ class UserWebSocketHandler:
                         await user_ws.send_json({"type": "error", "message": "Agent is offline"})
                         continue
 
-                    # Save user message (preserve structured media metadata for history replay)
-                    images = message.get("images", [])
-                    attachments = message.get("attachments", [])
-                    await gateway_session_cache.async_add_message(
-                        user_id,
-                        agent_id,
-                        "user",
-                        content,
-                        images=images if isinstance(images, list) else [],
-                        attachments=attachments if isinstance(attachments, list) else [],
-                        extra={
-                            "images": images if isinstance(images, list) else [],
-                            "attachments": attachments if isinstance(attachments, list) else [],
-                        },
-                    )
-
+                    _sid = str(message.get("session_id") or "").strip()
                     # Forward to Agent
                     # NOTE: no `history` field here — the agent maintains its own
                     # authoritative disk session and never reads gateway history
@@ -911,7 +975,6 @@ class UserWebSocketHandler:
                         "channel": message.get("channel", "web"),
                     }
                     # Pass through session_id for parallel multi-session routing
-                    _sid = str(message.get("session_id") or "").strip()
                     if _sid:
                         message_to_agent["session_id"] = _sid
                     # Pane-selected model card — turn bind uses this even if switch_model was dropped
@@ -930,27 +993,55 @@ class UserWebSocketHandler:
                     attachments = message.get("attachments", [])
                     if attachments:
                         message_to_agent["attachments"] = attachments
-                    logger.info(f"Sending to agent {agent_id}: {message_to_agent}")
-                    success = await registry.send_to_agent(agent_id, message_to_agent)
-
-                    if success:
-                        logger.info(f"Successfully forwarded message from {user_id} to agent {agent_id}")
-                        # Increment today's chat count
-                        registry.increment_today_chats(agent_id)
-                        # Set Agent/session busy
+                    success, duplicate = await self._forward_chat_once(registry, agent_id, message_to_agent)
+                    client_id = message_to_agent.get("client_id")
+                    if success and not duplicate:
                         if _sid:
                             registry.set_session_busy(agent_id, _sid, True)
                         else:
                             registry.set_busy(agent_id, True)
+                    if client_id and message.get("receipt"):
+                        with contextlib.suppress(Exception):
+                            await user_ws.send_json(
+                                {
+                                    "type": "chat_receipt",
+                                    "session_id": _sid,
+                                    "client_id": client_id,
+                                    "accepted": bool(success),
+                                }
+                            )
+                    if duplicate:
+                        continue
+                    if success:
+                        with contextlib.suppress(Exception):
+                            if _belongs_to_focused_history(agent_id, _sid):
+                                # Save user message (preserve structured media metadata for history replay)
+                                images = message.get("images", [])
+                                attachments = message.get("attachments", [])
+                                await gateway_session_cache.async_add_message(
+                                    user_id,
+                                    agent_id,
+                                    "user",
+                                    content,
+                                    images=images if isinstance(images, list) else [],
+                                    attachments=attachments if isinstance(attachments, list) else [],
+                                    extra={
+                                        "images": images if isinstance(images, list) else [],
+                                        "attachments": attachments if isinstance(attachments, list) else [],
+                                    },
+                                )
 
-                        # Broadcast user message to other connected devices (multi-device sync)
+                        logger.info(f"Successfully forwarded message from {user_id} to agent {agent_id}")
+                        # Increment today's chat count
+                        registry.increment_today_chats(agent_id)
+                        # Set Agent/session busy
                         broadcast_msg = {
                             "type": "message",
                             "role": "user",
                             "content": content,
                             "images": images if isinstance(images, list) else [],
                             "attachments": attachments if isinstance(attachments, list) else [],
-                            "message_id": f"user_{int(time.time() * 1000)}_{user_id[:8]}",
+                            "message_id": client_id or f"user_{int(time.time() * 1000)}_{user_id[:8]}",
                             "timestamp": datetime.now(timezone.utc).isoformat() + "Z",
                         }
                         if _sid:

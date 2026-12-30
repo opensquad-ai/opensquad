@@ -4,17 +4,20 @@ Responsible for building the system prompt and dynamic context prefix
 for each conversation turn. This was previously part of AgentRunner._setup_prompt(),
 which was ~200 lines and made the runner class too large.
 
-The builder is stateless (per-turn): all mutable state is passed in and returned.
+The stable prompt belongs to the chat API. Runtime state and tool hints belong to the current turn.
 """
 
 import asyncio
 import logging
 import os
+import re
 from typing import Any
 
 from opensquad.context_base import inject_standard
 from opensquad.prompt_includes import is_scheduled_task_turn, load_prompt_part
+from opensquad.prompt_tools import PromptWindow, select_tools, tool_directory, tool_signatures
 from opensquad.skill_loader import build_skills_prompt, get_loaded_skills
+from opensquad.tool_call_strategy import XMLToolCallStrategy
 
 logger = logging.getLogger(__name__)
 
@@ -122,21 +125,14 @@ def build_dynamic_mcp_state(mcp_adapter) -> str:
 class ContextBuilder:
     """Builds system prompt and dynamic context for each turn.
 
-    Stateless: create a new instance per turn, or reuse with fresh `build()` calls.
+    A session keeps one immutable system prompt until context compression.
     """
 
-    # Anti-repetition reminder appended to every system prompt.
-    # Shell routing lives in the shared prompt (§2.4.1); keep this short so the
-    # cached system prefix does not grow by another copy of those rules.
     _REPETITION_REMINDER = (
         "\n\n[STRICT OPERATIONAL RULES]\n"
-        "Do NOT repeat previous sentences or conversational filler. "
-        "In a task loop, call a tool or take a new action — do not restate "
-        "'I will now execute…'. Long-running servers/background jobs must use "
-        "`system.start_job` (not a blocking shell). "
-        "When calling shell/command tools (run_session_job / start_job), ALWAYS "
-        "pass `description` — one short line stating the purpose of THIS command "
-        '(what it is for, e.g. "查看目录结构以定位配置文件"); it is shown to the user.'
+        "Do NOT repeat previous sentences or conversational filler. Respect the current mode. "
+        "Only when execution is permitted, use system.start_job for background work and "
+        "pass a short description to run_session_job and start_job."
     )
 
     def __init__(
@@ -192,35 +188,36 @@ class ContextBuilder:
             is_changed: Whether the system prompt changed vs previous turn
         """
         api = chat_api if chat_api is not None else self.chat_api
-        # Start from template
+        sid = self._state_sid(api)
+        summary = getattr(api, "_latest_summary", "") or ""
+        window = getattr(api, "_prompt_window", None)
+        if not isinstance(window, PromptWindow) or (window.sid, window.summary) != (sid, summary):
+            window = PromptWindow(sid, summary)
+            api._prompt_window = window
+
         base = api.get_template()
+        selective = "{{TASK_TOOLS}}" in base
+        xml = isinstance(self.tool_call_strategy, XMLToolCallStrategy)
         dynamic_parts: dict[str, Any] = {}
+        # Always refresh the live registry. The static prompt is assembled only on a cache miss.
+        llm_params = self.tool_call_strategy.prepare_llm_call(
+            "" if window.prompt else base.replace("{{TASK_TOOLS}}", "")
+        )
+        final = window.prompt or llm_params["system_prompt"]
+        if not window.prompt:
+            preload = None
+            if self.config_path and os.path.isfile(self.config_path):
+                try:
+                    from opensquad.json_cache import load_json_cached
 
-        # Layer 1: Engine built-in injection (tool call strategy)
-        llm_params = self.tool_call_strategy.prepare_llm_call(base)
-        final = llm_params["system_prompt"]
+                    preload = (load_json_cached(self.config_path) or {}).get("prompt_preload")
+                except Exception as exc:
+                    logger.debug("[ContextBuilder] Cannot load skill settings: %s", exc)
+            if "{{SKILLS_INSTRUCTIONS}}" in final:
+                final = final.replace("{{SKILLS_INSTRUCTIONS}}", build_skills_prompt(get_loaded_skills(), preload))
+            final = final.replace("{{TASK_STATE}}", "").replace("{{MCP_CURRENT_STATE}}", "")
 
-        # Skills injection (uses json_cache to avoid re-reading unchanged config)
-        _prompt_preload_cfg = None
-        if self.config_path and os.path.isfile(self.config_path):
-            try:
-                from opensquad.json_cache import load_json_cached
-
-                _agent_cfg = load_json_cached(self.config_path)
-                _prompt_preload_cfg = _agent_cfg.get("prompt_preload") if _agent_cfg else None
-            except Exception:
-                pass
-        skills_prompt = build_skills_prompt(get_loaded_skills(), _prompt_preload_cfg)
-        final = final.replace("{{SKILLS_INSTRUCTIONS}}", skills_prompt)
-        final = final.replace("{{TASK_STATE}}", "")
-
-        # MCP two-stage injection: MCP state ALWAYS rides the dynamic prefix
-        # (prepended to the user message), never the system prompt. Keeping the
-        # ~60KB system prompt byte-identical across turns — and across sessions
-        # of the same agent — lets provider-side prefix caches actually hit;
-        # the MCP block is the only per-turn variable chunk and must not
-        # perturb that stable prefix. ({{MCP_CURRENT_STATE}} placeholder is
-        # already blanked out of the base template.)
+        # Server status and mode-specific guides never invalidate the system prefix.
         try:
             from opensquad.tools.mcp_adapter import get_mcp_adapter
 
@@ -230,8 +227,6 @@ class ContextBuilder:
             logger.debug(f"[ContextBuilder] Failed to get MCP state: {e}")
             mcp_state = ""
 
-        if "{{MCP_CURRENT_STATE}}" in final:
-            final = final.replace("{{MCP_CURRENT_STATE}}", "")
         if mcp_state:
             dynamic_parts["MCP_CURRENT_STATE"] = mcp_state
 
@@ -242,9 +237,43 @@ class ContextBuilder:
             _state_module.state_manager.get_state(),
             _state_module.state_manager.get_wake_mode(),
         )
+        from opensquad.agent_mode import apply_plan_gate_to_llm_params, get_current_mode
+        from opensquad.goal_mode import get_goal, goal_prompt_section
 
+        mode = get_current_mode()
+        try:
+            goal_section = goal_prompt_section(get_goal())
+        except Exception as exc:
+            logger.warning("[ContextBuilder] goal_mode injection error: %s", exc)
+            goal_section = ""
+        scheduled = is_scheduled_task_turn(last_user_input)
+        if selective and xml:
+            # An unsupported native provider can fall back to XML after boot.
+            if not window.prompt and "<tool_call>" not in final:
+                final += "\n" + load_prompt_part("parts/tool_xml_2.1_tool_call_format.md")
+            llm_params["tools"] = self.tool_call_strategy.tool_registry.generate_openai_tools(
+                tool_filter=self.tool_call_strategy.tool_filter
+            )
+        # The selector and help-based expansion can only see tools allowed by the mode.
+        apply_plan_gate_to_llm_params(llm_params, mode)
+        if selective:
+            window.xml = xml
+            selected = select_tools(
+                window,
+                llm_params.get("tools") or [],
+                last_user_input or "",
+                channel=current_channel or current_input_source or "",
+                goal=bool(goal_section),
+                scheduled=scheduled,
+            )
+            dynamic_parts["TOOL_DIRECTORY"] = tool_directory(window)
+            if xml:
+                dynamic_parts["TOOL_SIGNATURES"] = tool_signatures(selected, xml=True)
+            llm_params["tools"] = None if xml else selected
         context = {
             "query": last_user_input,
+            "compact_workspace": selective,
+            "include_collab_cards": not selective or "collaboration" in window.active,
             "source": current_input_source,
             "channel": current_channel,
             "chat_api": api,
@@ -260,10 +289,15 @@ class ContextBuilder:
             system_vars, standard_dynamic_vars = inject_standard(context)
             for key, value in system_vars.items():
                 placeholder = "{{" + key + "}}"
-                if placeholder in final:
-                    final = final.replace(placeholder, str(value))
-                else:
-                    final += f"\n\n## {key}\n{value}"
+                if key in ("AGENT_WORKSPACE", "TEAM_COLLAB_CARDS"):
+                    dynamic_parts[key] = value
+                    if not window.prompt:
+                        final = final.replace(placeholder, "")
+                elif not window.prompt:
+                    if placeholder in final:
+                        final = final.replace(placeholder, str(value))
+                    else:
+                        final += f"\n\n## {key}\n{value}"
             dynamic_parts.update(standard_dynamic_vars)
         except Exception as e:
             logger.error(f"[ContextBuilder] Standard context injection error: {e}")
@@ -279,15 +313,14 @@ class ContextBuilder:
                 if isinstance(custom_vars, dict):
                     for key, value in custom_vars.items():
                         placeholder = "{{" + key + "}}"
-                        if placeholder in final:
-                            final = final.replace(placeholder, str(value))
-                        else:
-                            dynamic_parts[key] = value
+                        if not window.prompt and placeholder in final:
+                            final = final.replace(placeholder, f"(See {key} in current turn context.)")
+                        dynamic_parts[key] = value
             except Exception as e:
                 logger.error(f"[ContextBuilder] before_input hook error: {e}")
 
         # Plugin hook: on_before_prompt
-        if self.plugin_manager:
+        if self.plugin_manager and not window.prompt:
             try:
                 _hook_ctx = await self.plugin_manager.run_hook(
                     "on_before_prompt",
@@ -301,26 +334,27 @@ class ContextBuilder:
                 logger.warning(f"[ContextBuilder] on_before_prompt hook error: {e}")
 
         # Agent Plan/Build mode instructions + tool schema gate
-        mode = ""
         try:
-            from opensquad.agent_mode import (
-                MODE_PLAN,
-                apply_plan_gate_to_llm_params,
-                get_current_mode,
-                mode_prompt_section,
-            )
+            from opensquad.agent_mode import MODE_PLAN, mode_prompt_section
 
-            mode = get_current_mode()
-            mode_section = mode_prompt_section(mode)
+            mode_section = mode_prompt_section(
+                mode,
+                visual=not selective or "visualization" in window.active,
+                followups=not selective
+                or any(t.get("function", {}).get("name") == "followup_tools__suggest_followups" for t in selected),
+            )
+            if window.text_only:
+                dynamic_parts["ANSWER_ONLY"] = (
+                    "Answer only. Do not inspect or change anything. Use IM only to deliver a group or DM reply."
+                )
             if mode_section:
                 dynamic_parts["AGENT_MODE"] = mode_section
-            apply_plan_gate_to_llm_params(llm_params, mode)
 
             # Plan-mode execution-intent nudge: when the user's request contains
             # execution verbs but the agent is still in Plan (read-only), push it
             # to request a switch to Build instead of probing files forever.
             # (Fix for the observed 172-round identical read-only loop.)
-            if mode == MODE_PLAN:
+            if mode == MODE_PLAN and not window.text_only:
                 _query = str(last_user_input or "").strip()
                 _EXEC_HINTS = (
                     "启动",
@@ -349,50 +383,35 @@ class ContextBuilder:
         except Exception as e:
             logger.warning(f"[ContextBuilder] agent_mode injection error: {e}")
 
-        # Active /goal section (session-level completion contract)
-        # 目标状态每轮注入 user 消息前缀，进度/暂停等更新不再触发 system prompt 重建。
-        goal_active = False
-        try:
-            from opensquad.goal_mode import get_goal, goal_prompt_section
-
-            goal_state = get_goal()
-            goal_section = goal_prompt_section(goal_state)
-            if goal_section:
-                dynamic_parts["ACTIVE_GOAL"] = goal_section
-                goal_active = True
-        except Exception as e:
-            logger.warning(f"[ContextBuilder] goal_mode injection error: {e}")
-
+        if goal_section:
+            dynamic_parts["ACTIVE_GOAL"] = goal_section
         try:
             dynamic_parts.update(
                 collect_on_demand_prompt_parts(
                     mode=mode,
-                    goal_active=goal_active,
-                    scheduled_turn=is_scheduled_task_turn(last_user_input),
-                    mcp_connected=bool(str(mcp_state or "").strip()),
+                    goal_active=bool(goal_section),
+                    scheduled_turn=scheduled,
+                    mcp_connected=bool(mcp_state) and (not selective or "mcp_query" in window.active),
                 )
             )
+            if selective and not window.text_only:
+                if "visualization" in window.active or re.search(
+                    r"表单|交互窗口|窗口卡片|选项卡片|\bform\b", last_user_input or "", re.I
+                ):
+                    dynamic_parts["INTERACTIVE_UI"] = load_prompt_part(
+                        "parts/common_2.26_agent_web_interactive_html.md"
+                    )
+                if re.search(
+                    r"发[送给].*文件|分发|传[送输].*文件|send file|file transfer", last_user_input or "", re.I
+                ):
+                    dynamic_parts["FILE_TRANSFER"] = load_prompt_part("parts/common_2.12_file_transfer_distribution.md")
         except Exception as e:
             logger.debug(f"[ContextBuilder] on-demand prompt parts error: {e}")
 
-        # Anti-repetition reminder (skip shell guidance in Plan mode)
-        try:
-            from opensquad.agent_mode import MODE_PLAN, get_current_mode
-
-            in_plan = get_current_mode() == MODE_PLAN
-        except Exception:
-            in_plan = False
-        if not in_plan and not final.endswith(self._REPETITION_REMINDER):
-            final += self._REPETITION_REMINDER
-        elif in_plan:
-            plan_reminder = (
-                "\n\n[STRICT OPERATIONAL RULES]\n"
-                "1. ANTI-REPETITION: Do NOT repeat previous sentences.\n"
-                "2. PLAN MODE: Do not attempt file edits or shell commands; tools are blocked.\n"
-            )
-            if not final.endswith(plan_reminder):
-                final += plan_reminder
-
+        if not window.prompt:
+            if not selective and not final.endswith(self._REPETITION_REMINDER):
+                final += self._REPETITION_REMINDER
+            window.prompt = final
         # Change detection
         prev_prompt = api.get_system_prompt()
         is_changed = final != prev_prompt

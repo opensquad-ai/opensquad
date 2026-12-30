@@ -123,8 +123,62 @@ describe('空草稿判定 —— 只有所有证据都指向"空"才能复用旧
     expect(body.slice(guard, nextSend)).toMatch(/return;/);
   });
 
-  it('the cache helpers used by the gate return what the gate assumes', () => {
-    // Guard against a signature drift that would silently pass undefined.
+  it('R7 — an empty draft is rotated away, never "reused" into a dead button', () => {
+    // `start_new_session` on the agent reuses an empty draft and hands back the
+    // same sid, so 「新建」 repainted nothing — reported as
+    // "移动端点新建会话没反应". `abandon_current_draft` always mints a fresh sid.
+    const at = PAGE.indexOf('const handleNewSession');
+    expect(at).toBeGreaterThan(-1);
+    const body = PAGE.slice(at, at + 4200);
+    expect(body, 'the empty-draft rotation decision is gone').toContain('const rotateByAbandon');
+    expect(body, 'the new-session path no longer abandons an empty draft').toMatch(
+      /if \(rotateByAbandon\) \{\s*\n\s*wsServiceRef\.current\?\.abandonCurrent\(\);/,
+    );
+    expect(body, 'the ordinary rotation is gone').toContain('wsServiceRef.current?.newSession();');
+  });
+
+  it('R8 — every lifecycle line stays invisible to the empty-draft check', () => {
+    // The runner emits these into a session whose transcript is semantically
+    // empty. Any one of them counting as "content" makes the next 「新建」 take
+    // the no-op rotation (dead button) and keeps the composer docked on a blank
+    // chat. Built by hand: the live fold keeps the frame's plain-string content,
+    // which is what `isLifecycleInfoText` has to recognise.
+    const LIFECYCLE = [
+      'New session started',
+      'Workflow started',
+      'Current session abandoned',
+      'Turn withdrawn',
+      'Session loaded: 20261030_123456_abcd',
+    ];
+    for (const line of LIFECYCLE) {
+      const fold = [{
+        kind: 'workflow',
+        data: {
+          events: [{ type: 'info', content: line, timestamp: Date.now() }],
+          status: null,
+          completed: true,
+        },
+        _uid: `lifecycle-${line}`,
+      }] as never;
+      expect(isEmptySessionDraft({ liveEntries: fold }), `${line} reads as content`).toBe(true);
+    }
+    // …while a real reply still counts as content.
+    expect(isEmptySessionDraft({ liveEntries: realConversation })).toBe(false);
+  });
+
+  it('R9 — one lifecycle list, not one per component', () => {
+    // AIChatPage used to inline its own copy of these regexes; the copies drifted
+    // (that is how "Current session abandoned" stayed invisible in one place and
+    // visible in the other). The page must call the shared helper.
+    expect(PAGE, 'the agent-name guard stopped using the shared lifecycle check').toContain(
+      'return !!s && !isLifecycleInfoText(s);',
+    );
+    expect(PAGE, 'the lifecycle regexes are inlined again').not.toContain(
+      '^New session started$',
+    );
+  });
+
+  it('the cache helpers used by the gate return what the gate assumes', () => {    // Guard against a signature drift that would silently pass undefined.
     putCachedSessionTimeline('agentX', 'sidX', realConversation, {
       complete: false,
       messageCount: 2,

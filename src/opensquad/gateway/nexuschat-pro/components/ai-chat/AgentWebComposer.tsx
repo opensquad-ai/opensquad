@@ -13,10 +13,11 @@ import React, {
   useState,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import { FileIcon, FileText, Mic, Send, Square, TextQuote, X } from 'lucide-react';
+import { FileIcon, FileText, FolderSearch, ListChecks, Mic, ScanSearch, Send, Square, TextQuote, X } from 'lucide-react';
 import { agentSessionAPI, type ModelCardInfo, type SkillInfo } from '../../services/api';
 import { blobToWavFile } from '../../utils/mediaDevices';
 import { CHAT_DOCUMENT_COLUMN_CLASS } from '../../utils/chatLayout';
+import { useIsCompactAgentWeb } from '../../hooks/useMatchMedia';
 import { ModePicker, type AgentMode } from './ModePicker';
 import { ModSlotHost } from './ModSlotHost';
 import { MobileComposerMenu } from './MobileComposerMenu';
@@ -155,7 +156,7 @@ export interface AgentWebComposerProps {
   draftText?: string;
   /** 输入内容变化时写回外部草稿存储（按 sessionId 隔离）。 */
   onDraftChange?: (text: string) => void;
-  onSend: (payload: ComposerSendPayload) => void | Promise<void>;
+  onSend: (payload: ComposerSendPayload) => void | Promise<void | boolean>;
   onStop?: () => void;
   onActivate?: () => void;
   /** Extra status line (e.g. multi-pane queue hint) */
@@ -241,6 +242,14 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
   ref,
 ) {
   const { t } = useTranslation();
+  // Touch has no hover. The staged-item "remove ×" was `opacity-0 group-hover`
+  // only, so on a phone a wrongly attached image/quote/file could not be
+  // removed at all — while the invisible button still occupied its slot and
+  // swallowed taps. Compact keeps it visible; desktop keeps the hover reveal.
+  const compactChrome = useIsCompactAgentWeb();
+  const removeBtnClass = compactChrome
+    ? 'w-4 h-4 bg-red-500 rounded-full flex items-center justify-center flex-shrink-0'
+    : 'w-4 h-4 bg-red-500 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 flex-shrink-0';
   const [inputText, setInputText] = useState<string>(() => draftText ?? '');
   // 草稿双向同步：内部输入 → onDraftChange 写回外部（按 session 隔离）；
   // 外部 draftText 变化（如切回会话后的恢复/外部 refill）→ 同步回内部。
@@ -571,7 +580,7 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
       onActivate?.();
       setSending(true);
       try {
-        await onSend({
+        const accepted = await onSend({
           text: `<user_plan>${topic}</user_plan>`,
           images: [...images],
           attachments: attachments.map((a) => ({ ...a })),
@@ -579,7 +588,7 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
           skillDir: pendingSkill?.dir,
           skillName: pendingSkill?.name,
         });
-        clearComposer();
+        if (accepted !== false) clearComposer();
       } finally {
         setSending(false);
       }
@@ -607,7 +616,7 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
       onActivate?.();
       setSending(true);
       try {
-        await onSend({
+        const accepted = await onSend({
           text: `<user_goal>${objective}</user_goal>`,
           images: [...images],
           attachments: attachments.map((a) => ({ ...a })),
@@ -615,7 +624,7 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
           skillDir: pendingSkill?.dir,
           skillName: pendingSkill?.name,
         });
-        clearComposer();
+        if (accepted !== false) clearComposer();
       } finally {
         setSending(false);
       }
@@ -630,7 +639,7 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
     onActivate?.();
     setSending(true);
     try {
-      await onSend({
+      const accepted = await onSend({
         text,
         images: [...images],
         attachments: attachments.map((a) => ({ ...a })),
@@ -638,7 +647,7 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
         skillDir: pendingSkill?.dir,
         skillName: pendingSkill?.name,
       });
-      clearComposer();
+      if (accepted !== false) clearComposer();
     } finally {
       setSending(false);
     }
@@ -847,10 +856,10 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
             />
 
             <div
-              className={`os-composer-input-layer w-full flex flex-col rounded-[22px] border border-boundary focus-within:ring-1 focus-within:ring-primary/40 relative transition-shadow duration-[420ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
+              className={`os-composer-input-layer w-full flex flex-col rounded-2xl border border-boundary focus-within:ring-1 focus-within:ring-primary/40 relative transition-shadow duration-[420ms] ease-[cubic-bezier(0.22,1,0.36,1)] ${
                 landing
-                  ? 'shadow-[0_8px_32px_rgba(0,0,0,0.07)]'
-                  : 'shadow-[0_4px_24px_rgba(0,0,0,0.06)]'
+                  ? 'shadow-[0_4px_18px_rgba(20,40,30,0.06)]'
+                  : 'shadow-[0_2px_12px_rgba(20,40,30,0.05)]'
               } ${disabled ? 'bg-border/40' : 'bg-panel'}`}
             >
             {slashMode?.kind === 'commands' ? (
@@ -940,7 +949,7 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
                     <button
                       type="button"
                       onClick={() => setQuotes((prev) => prev.filter((_, idx) => idx !== i))}
-                      className="w-4 h-4 bg-red-500 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 flex-shrink-0"
+                      className={removeBtnClass}
                       title={t('common.remove', { defaultValue: 'Remove' })}
                     >
                       <X size={10} className="text-white" />
@@ -961,7 +970,7 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
                     <button
                       type="button"
                       onClick={() => setImages((prev) => prev.filter((_, idx) => idx !== i))}
-                      className="absolute -top-1 -right-1 w-4 h-4 bg-red-500 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100"
+                      className={`absolute -top-1 -right-1 w-4 h-4 bg-red-500 rounded-full flex items-center justify-center${compactChrome ? '' : ' opacity-0 group-hover:opacity-100'}`}
                     >
                       <X size={10} className="text-white" />
                     </button>
@@ -983,7 +992,7 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
                     <button
                       type="button"
                       onClick={() => setAttachments((prev) => prev.filter((_, idx) => idx !== i))}
-                      className="w-4 h-4 bg-red-500 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 flex-shrink-0"
+                      className={removeBtnClass}
                     >
                       <X size={10} className="text-white" />
                     </button>
@@ -1028,13 +1037,9 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
                 onKeyDown={onKeyDown}
                 onPaste={onPaste}
                 onFocus={onActivate}
-                placeholder={
-                  pendingSkill
-                    ? 'Add details for this skill…'
-                    : landing
-                      ? '帮我把这个想法变成一个技术方案…（输入 / 召唤指令）'
-                      : '输入消息... (输入 / 召唤指令)'
-                }
+                placeholder={t(pendingSkill ? 'aiChat.skillPlaceholder'
+                  : landing ? 'aiChat.draftPlaceholder' : 'aiChat.messagePlaceholder')}
+                aria-label={t('aiChat.messagePlaceholder')}
                 disabled={disabled}
                 className={`flex-1 min-w-0 border-0 px-3.5 pt-3.5 pb-2 text-[15px] text-textMain placeholder-textMuted resize-none focus:outline-none min-h-[72px] max-h-[200px] bg-transparent leading-6 max-md:px-2.5 max-md:pt-1.5 max-md:pb-1.5 max-md:text-[14px] max-md:leading-5 max-md:min-h-[36px] max-md:max-h-[120px] ${
                   disabled ? 'text-textMuted cursor-not-allowed' : ''
@@ -1228,6 +1233,26 @@ export const AgentWebComposer = forwardRef<AgentWebComposerHandle, AgentWebCompo
             compressDisabled={compressDisabled}
             onExportContext={onExportContext}
           />
+          {landing && (
+            <div className="os-starters" data-testid="composer-starters"
+              style={inputText || pendingSkill || disabled ? { visibility: 'hidden' } : undefined}>
+              {([
+                ['Explore', FolderSearch],
+                ['Review', ScanSearch],
+                ['Plan', ListChecks],
+              ] as const).map(([name, Icon]) => (
+                <button key={name} type="button" data-testid={`starter-${name.toLowerCase()}`}
+                  title={t(`aiChat.starter${name}Text`)}
+                  disabled={!!inputText || !!pendingSkill || disabled}
+                  onClick={() => {
+                    setTextAndFocus(t(`aiChat.starter${name}Text`));
+                  }}>
+                  <Icon size={15} strokeWidth={1.75} />
+                  {t(`aiChat.starter${name}`)}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </div>
 

@@ -596,50 +596,9 @@ async def get_stats(current_user: User = Depends(get_current_user_dep)):
 
 
 def _get_current_version() -> str:
-    """Read the running version from the canonical source.
+    from opensquad.utils.version_channel import running_version
 
-    Priority order, deliberately defensive so the /version endpoint never
-    crashes the gateway:
-
-    1. ``importlib.metadata.version("opensquad")`` — the PEP 517 standard.
-       Reads the version field from the installed package's metadata,
-       which is generated from ``pyproject.toml`` at ``pip install`` time.
-       This is the version the package itself reports to other tools, so
-       it can never drift from ``pyproject.toml`` after a real install.
-    2. ``opensquad.__version__`` — a fast fallback for source-tree
-       invocations (e.g. running tests directly from a checkout) where
-       no installed metadata is available. Note: the module-level
-       ``__version__`` is hand-maintained and CAN drift from
-       ``pyproject.toml`` — that drift was the original bug this
-       function used to expose.
-    3. ``"unknown"`` — last-resort sentinel so callers can render
-       a placeholder rather than crashing.
-
-    Mirror of the helper in :mod:`app.ai_web.routes`; kept here so
-    the legacy ``_main`` router keeps its own copy and stays a
-    drop-in replacement.
-    """
-    # 1. importlib.metadata — canonical, post-install source of truth.
-    try:
-        from importlib.metadata import version as _pkg_version
-
-        v = _pkg_version("opensquad")
-        if v and v != "0.0.0":
-            return v
-    except Exception:
-        pass
-
-    # 2. opensquad.__version__ — dev / source-tree fallback.
-    try:
-        from opensquad import __version__ as v
-
-        if v and v != "unknown":
-            return v
-    except Exception:
-        pass
-
-    # 3. Last resort.
-    return "unknown"
+    return running_version()
 
 
 def _detect_channel(version: str) -> str:
@@ -2496,3 +2455,79 @@ async def list_nodes(current_user: User = Depends(get_current_user_dep)):
             }
         )
     return {"nodes": nodes}
+
+
+# ── Notes (operator scratchpad, scoped by agent / group) ────────────────────
+# The drawer in the contact rail writes here; the agent reads the same file
+# through the `notes` tool namespace, so a note is never "only in the UI".
+
+
+@router.get("/notes")
+async def notes_list(
+    scope: str = Query("", description="user | agent:<id> | group:<id>; empty = all"),
+    q: str = Query("", description="keyword filter"),
+    limit: int = Query(50, ge=1, le=200),
+    include_done: bool = Query(True),
+    current_user: User = Depends(get_current_user_dep),
+):
+    from opensquad.tools import notes as notes_mod
+
+    if (q or "").strip():
+        return notes_mod.search_notes(query=q, scope=scope, limit=limit)
+    return notes_mod.list_notes(scope=scope, limit=limit, include_done=include_done)
+
+
+@router.post("/notes")
+async def notes_create(
+    request: Request,
+    current_user: User = Depends(get_current_user_dep),
+):
+    from opensquad.tools import notes as notes_mod
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be a JSON object")
+    return notes_mod.create_note(
+        content=str(body.get("content") or ""),
+        scope=str(body.get("scope") or "user"),
+        tags=body.get("tags"),
+        images=body.get("images"),
+    )
+
+
+@router.post("/notes/{note_id}/update")
+async def notes_update(
+    note_id: str,
+    request: Request,
+    current_user: User = Depends(get_current_user_dep),
+):
+    from opensquad.tools import notes as notes_mod
+
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        raise HTTPException(400, "body must be a JSON object")
+    content = body.get("content")
+    done = body.get("done")
+    return notes_mod.update_note(
+        note_id=note_id,
+        content=None if content is None else str(content),
+        done=None if done is None else bool(done),
+        tags=body.get("tags"),
+        images=body.get("images"),
+    )
+
+
+@router.delete("/notes/{note_id}")
+async def notes_delete(
+    note_id: str,
+    current_user: User = Depends(get_current_user_dep),
+):
+    from opensquad.tools import notes as notes_mod
+
+    return notes_mod.delete_note(note_id)

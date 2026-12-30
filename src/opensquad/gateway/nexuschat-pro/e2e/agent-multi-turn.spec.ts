@@ -1,8 +1,8 @@
 import { expect, test, type Page } from '@playwright/test';
 import { clearSession, loginAsSmokeUser } from './helpers';
 
-const AGENT_ID = process.env.E2E_AGENT_ID || 'agent305-001';
-const AGENT_NAME = process.env.E2E_AGENT_NAME || 'Agent305';
+const AGENT_ID = process.env.E2E_AGENT_ID;
+const AGENT_NAME = process.env.E2E_AGENT_NAME;
 const TURNS = Number(process.env.E2E_TURNS || '2');
 const MESSAGES = (
   process.env.E2E_MESSAGES ||
@@ -51,7 +51,7 @@ async function waitForNewFinal(frameBaseline: number, frames: WsFrame[], timeout
   throw new Error(`No new final message after ${timeoutMs}ms (baseline=${frameBaseline})`);
 }
 
-test('Agent305 new session + multi-turn chat', async ({ page }) => {
+test('Agent new session + multi-turn chat', async ({ page }) => {
   test.setTimeout(300_000);
   const wsFrames: WsFrame[] = [];
   const timeline: Array<{ event: string; ms: number; detail?: string }> = [];
@@ -66,43 +66,36 @@ test('Agent305 new session + multi-turn chat', async ({ page }) => {
   await loginAsSmokeUser(page);
   mark('login_done');
 
-  const shortcut = page.getByTitle(AGENT_NAME).first();
+  const agents = page.getByTestId('contacts-rail-agent-row');
+  const shortcut = AGENT_ID
+    ? page.locator('[data-testid="contacts-rail-agent-row"][data-agent-id=' + JSON.stringify(AGENT_ID) + ']').first()
+    : (AGENT_NAME ? agents.filter({ hasText: AGENT_NAME }) : agents).first();
   await expect(shortcut).toBeVisible({ timeout: 30_000 });
   mark('agent_shortcut_visible');
   await shortcut.click();
 
-  let composer = page.getByPlaceholder(/输入消息/).first();
-  await expect(composer).toBeVisible({ timeout: 60_000 });
-  mark('ai_chat_ready');
-
-  const newSession = page.getByText('新建对话', { exact: true }).first();
-  if (await newSession.isVisible().catch(() => false)) {
-    await newSession.click();
-    mark('new_session_clicked');
-    // New session is confirmed only after the Agent rotates to a fresh sid and
-    // the composer lands on the empty-session prompt. Sending before this can
-    // race with the rotation and route the message to the previous session.
-    const landing = page.getByPlaceholder(/帮我把这个想法/).first();
-    await expect(landing).toBeVisible({ timeout: 20_000 });
-    composer = landing;
-  } else {
-    mark('new_session_skipped');
-  }
+  const code = page.getByText('Code', { exact: true }).filter({ visible: true }).first();
+  if (await code.isVisible()) await code.click();
+  const newSession = page.getByText(/^(新建对话|New conversation|New chat)$/i).filter({ visible: true }).first();
+  await expect(newSession).toBeVisible({timeout: 30_000});
+  await newSession.click();
+  mark('new_session_clicked');
+  const composer = page.locator('textarea:visible').first();
+  await expect(composer).toBeVisible({timeout: 30_000});
 
   await expect(composer).toBeEnabled({ timeout: 30_000 });
 
   for (let i = 0; i < Math.min(TURNS, MESSAGES.length); i++) {
     const message = MESSAGES[i];
     const frameBaseline = wsFrames.filter((f) => f.type === 'message' && f.content).length;
-    mark(`turn_${i + 1}_send_start`, message.slice(0, 30));
-    composer = page.getByPlaceholder(/输入消息|帮我把这个想法/).first();
+    mark(`turn_${i + 1}_send_start`);
     await expect(composer).toBeVisible({ timeout: 30_000 });
     await expect(composer).toBeEnabled({ timeout: 30_000 });
     await composer.fill(message);
-    await page.getByTitle('Send').first().click();
+    await composer.press('Enter');
 
     const finalFrame = await waitForNewFinal(frameBaseline, wsFrames);
-    mark(`turn_${i + 1}_final_received`, finalFrame.content?.slice(0, 60) || '');
+    mark(`turn_${i + 1}_final_received`);
 
     const sendStart = timeline[timeline.length - 2].ms;
     const latency = finalFrame.ts - sendStart;

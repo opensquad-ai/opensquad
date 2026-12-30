@@ -6,7 +6,7 @@ import json
 import os
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -203,6 +203,51 @@ def resolve_gateway_url(explicit: str | None = None) -> str:
         return "http://127.0.0.1:9555"
 
 
+def _gateway_key(url: str) -> tuple[str, str, int, str] | None:
+    """Credential scope includes reverse-proxy mounts. Ambiguous targets never match."""
+    try:
+        target = urlsplit(url)
+        if (
+            target.scheme not in {"http", "https"}
+            or not target.hostname
+            or target.username is not None
+            or target.query
+            or target.fragment
+            or "\\" in url
+        ):
+            return None
+        port = target.port if target.port is not None else (443 if target.scheme == "https" else 80)
+        return target.scheme, target.hostname, port, target.path.rstrip("/")
+    except ValueError:
+        return None
+
+
+def credentials_for_gateway(gateway_url: str) -> dict[str, Any]:
+    data = load_credentials()
+    key = _gateway_key(gateway_url)
+    return data if key and key == _gateway_key(str(data.get("gateway_url") or "")) else {}
+
+
+def bind_launch_directory(client: GatewayClient, agent: str, sid: str, cwd: str) -> str | None:
+    """Local sessions need an acknowledged project before the first tool can run."""
+    key = _gateway_key(client.gateway_url)
+    if not key or key[1] not in {"localhost", "127.0.0.1", "0.0.0.0", "::1"}:
+        return None  # A remote agent owns its own filesystem.
+    if not agent or not sid or not cwd or not os.path.isdir(cwd):
+        raise ValueError("Missing session or invalid project directory")
+    cwd = os.path.abspath(cwd)
+    reply = client.admin_put(
+        f"agents/{quote(agent, safe='')}/working-directory",
+        {"path": cwd, "session_id": sid},
+    )
+    actual = reply.get("path") if isinstance(reply, dict) else None
+    if not actual or reply.get("status") != "success" or reply.get("session_id", sid) != sid:
+        raise ValueError("Gateway did not confirm the session working directory")
+    if not os.path.isabs(actual) or not os.path.samefile(cwd, actual):
+        raise ValueError(f"Gateway confirmed a different directory: {actual}")
+    return actual
+
+
 def resolve_ws_base(gateway_url: str | None = None) -> str:
     base = resolve_gateway_url(gateway_url)
     if base.startswith("https://"):
@@ -222,8 +267,8 @@ class GatewayClient:
         timeout: float = DEFAULT_TIMEOUT,
     ):
         self.gateway_url = resolve_gateway_url(gateway_url)
-        creds = load_credentials()
-        self.token = token or creds.get("token") or ""
+        creds = credentials_for_gateway(self.gateway_url)
+        self.token = token if token is not None else str(creds.get("token") or "")
         self.timeout = timeout
 
     @property

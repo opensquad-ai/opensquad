@@ -257,6 +257,14 @@ describe('accent colour stays distinguishable from the page', () => {
    */
   const ACCENT_FLOOR = 2.0;
 
+  it('keeps the active tab and button text readable in the default dark workspace', () => {
+    const pal = effectivePalette('ink-green', 'dark');
+    for (const surface of [pal.rail, pal.panel]) {
+      expect(contrastRatioHex(pal.primary, surface)).toBeGreaterThanOrEqual(4.5);
+    }
+    expect(contrastRatioHex(pal.onPrimary, pal.primary)).toBeGreaterThanOrEqual(4.5);
+  });
+
   it.each(APPEARANCES)('%s — every preset accent clears its bg and panel', (appearance) => {
     for (const meta of PRESET_METAS) {
       const pal = effectivePalette(meta.id, appearance);

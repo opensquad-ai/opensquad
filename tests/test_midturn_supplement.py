@@ -261,17 +261,14 @@ def test_turn_loop_drain_prefers_turnlocal_sid_over_shared_attr():
 def test_scheduler_wakes_waiters_on_finish_and_reap():
     sched_src = (APP_ROOT / "session_parallel.py").read_text(encoding="utf-8")
     assert "_signal_idle(sid)" in sched_src
-    # reap() (finished-task reaping) must signal, ...
-    reap_block = sched_src[sched_src.index("def reap(") : sched_src.index("async def wait_session_free")]
-    assert "_signal_idle" in reap_block
-    # ... finish() must signal, ...
-    finish_block = sched_src[sched_src.index("def finish(") :]  # finish is the last method
-    assert "_signal_idle" in finish_block
-    # ... and the natural-completion wrapper in start() must signal too (a turn
-    # that just returns runs neither finish() nor reap() before the waiter
-    # would otherwise linger until its timeout).
-    start_block = sched_src[sched_src.index("def start(") : sched_src.index("def request_stop_session")]
-    assert "_signal_idle" in start_block
+    # All three paths share the same release primitive. The done callback must
+    # pass the task identity so stale completions cannot wake a new owner.
+    reap = inspect.getsource(ParallelTurnScheduler.reap)
+    start = inspect.getsource(ParallelTurnScheduler.start)
+    assert "self.finish(sid)" in reap
+    assert "self.finish(sid, owner=finished)" in start
+    assert "task.add_done_callback(on_done)" in start
+    assert "self._signal_idle(sid)" in inspect.getsource(ParallelTurnScheduler.finish)
     # And wait_session_free must exist with a bounded timeout.
     assert "async def wait_session_free" in sched_src
     sig = inspect.signature(ParallelTurnScheduler.wait_session_free)

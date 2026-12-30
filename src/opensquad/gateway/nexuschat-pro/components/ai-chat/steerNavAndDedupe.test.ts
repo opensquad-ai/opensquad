@@ -124,10 +124,11 @@ describe('queue guards (source fences)', () => {
     'utf-8',
   );
 
-  it('R4 — a consumed steer is never restored or persisted as a queue item', () => {
-    const steeredFilters = aiChat.match(/&&\s*!m\.steered/g) ?? [];
-    expect(steeredFilters.length).toBeGreaterThanOrEqual(2); // stored key + legacy migration
-    expect(aiChat).toMatch(/pendingMessages\.filter\(\(m\) => !m\.steered\)/);
+  it('R4 — a consumed steer is never restored as a queue item', async () => {
+    const { restorePending } = await import('./usePendingQueue');
+    const item = { id: 'm', sessionId: 'a', text: 'hold', images: [], attachments: [], fileAtts: [] };
+    expect(restorePending(JSON.stringify([{ ...item, steered: true }]))).toEqual([]);
+    expect(restorePending(JSON.stringify([item, item]))).toEqual([item]);
   });
 
   it('R4b — an identical submission already queued is not queued twice', () => {

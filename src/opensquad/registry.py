@@ -376,15 +376,15 @@ class ToolRegistry:
         ns = (namespace or "").strip()
         if not ns:
             with self._lock:
-                names = list(self._tools.keys())
+                names = [name for name, info in self._tools.items() if info["level"] != "hidden"]
             listed = ", ".join(names) if names else "(none)"
             return f"Available tool namespaces: {listed}. Call help.get_tool_help(namespace='<name>') for details."
         with self._lock:
-            if namespace in self._tools:
-                info = self._tools[namespace]
+            if ns in self._tools and self._tools[ns]["level"] != "hidden":
+                info = self._tools[ns]
                 module = self._ensure_module(info)
                 if module is not None:
-                    return self._generate_single_tool_desc(namespace, module, detail=True)
+                    return self._generate_single_tool_desc(ns, module, detail=True)
 
         if namespace.startswith("mcp__") and self._mcp_adapter:
             return self._generate_mcp_desc(detail=True, filter_server=namespace)
@@ -456,6 +456,8 @@ class ToolRegistry:
         # are curated out to keep the per-request schema lean.
         HIGH_FREQ_NAMESPACES = {
             "filesystem",
+            "ctx",
+            "notes",
             "system",
             "websearch",
             "bocha_search",
@@ -497,6 +499,11 @@ class ToolRegistry:
             # routes form submissions back to the agent — without this the
             # namespace is missing from the default "high" schema entirely.
             "visualization",
+            # Same trap for the screen-capture tool: "high" is a whitelist, so a
+            # namespace missing from this set is registered but never reaches the
+            # model's schema — the tool looks present in the UI and is uncallable.
+            "screenshot",
+            "browser",  # Shared Agent Web Chromium (distinct from the API browser).
         }
 
         # Determine which namespaces to include
@@ -547,6 +554,10 @@ class ToolRegistry:
                 )
 
                 for name, func in members:
+                    # The built-in help provider is this registry, not a toolbox
+                    # of callable registration and configuration methods.
+                    if module is self and name != "get_tool_help":
+                        continue
                     # Skip private methods and already-seen function objects
                     if name.startswith("_"):
                         continue

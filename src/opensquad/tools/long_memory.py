@@ -17,6 +17,11 @@ from typing import Any
 # Global MemoryManager instance, injected by boot.py after initialization
 _memory_manager = None
 
+# Injected once at boot (and only after a background init). The built-in tool
+# hot-reload (opensquad.agent_boot_phases) must carry it across, or every memory
+# tool after a config change answers "not initialized" until a restart.
+__reload_preserve__ = ("_memory_manager",)
+
 
 def init_memory_tools(memory_manager):
     """

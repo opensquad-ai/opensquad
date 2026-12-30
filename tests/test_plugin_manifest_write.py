@@ -45,3 +45,23 @@ def test_write_updates_when_generated_changes(tmp_path: Path):
     assert status == "updated"
     written = json.loads(path.read_text(encoding="utf-8"))
     assert written["version"] == "2"
+
+
+def test_generated_empty_setup_leaves_older_manifest_untouched(tmp_path: Path):
+    path = tmp_path / "plugin.json"
+    original = b'{"name":"demo"}\r\n'
+    path.write_bytes(original)
+    modified = path.stat().st_mtime_ns
+    generated = {"name": "demo", "setup": {}}
+    assert write_plugin_manifest_if_changed(str(path), generated) == "unchanged"
+    assert path.stat().st_mtime_ns == modified
+    assert path.read_bytes() == original
+    assert generated["setup"] == {}
+
+
+def test_generated_setup_is_added_when_present(tmp_path: Path):
+    path = tmp_path / "plugin.json"
+    path.write_text('{"name":"demo"}', encoding="utf-8")
+    recipe = {"steps": [{"id": "connect"}]}
+    assert write_plugin_manifest_if_changed(str(path), {"setup": recipe}) == "updated"
+    assert json.loads(path.read_text(encoding="utf-8"))["setup"] == recipe

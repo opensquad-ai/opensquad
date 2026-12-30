@@ -1,8 +1,8 @@
-import React, { useState, useEffect, useCallback, useRef, forwardRef, useImperativeHandle, Suspense } from 'react';
+import React, { useState, useEffect, useCallback, useRef, Suspense } from 'react';
 import {
-  X, Save, RefreshCw, ToggleLeft, ToggleRight, Plus, FolderOpen, ExternalLink,
+  X, Save, RefreshCw, Plus, FolderOpen, ExternalLink, Search, ArrowLeft, Menu,
   CheckCircle, AlertCircle, Palette, Info, SlidersHorizontal, Cable, Settings2,
-  ChevronDown, Check,
+  Check, Sun, Moon, Monitor,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { systemConfigAPI, versionAPI } from '../services/api';
@@ -27,6 +27,8 @@ import {
   writeWorkflowExpandLevel,
 } from '../utils/workflowExpandPref';
 import { setLanguage } from '../i18n';
+import { loadThemePrefs, updateThemePrefs } from '../utils/themeStore';
+import './systemConfig.css';
 import { SETTINGS_APP_NAV_ITEMS, visibleAppNavItems } from '../utils/appNavItems';
 import { usePluginNavItems } from '../utils/usePluginNavItems';
 import { usePluginEnabled } from '../utils/usePluginEnabled';
@@ -89,25 +91,13 @@ function readSavedTab(): TabKey {
 
 // ---------- small reusable bits ----------
 
-const Toggle: React.FC<{ value: boolean; onChange: (v: boolean) => void }> = ({ value, onChange }) => {
-  const { t } = useTranslation();
-  return (
-    <button
-      type="button"
-      onClick={() => onChange(!value)}
-      className={`transition-colors ${value ? 'text-primary' : 'text-textMuted'}`}
-      title={value ? t('common.enabled') : t('common.disabled')}
-    >
-      {value ? <ToggleRight size={28} /> : <ToggleLeft size={28} />}
-    </button>
-  );
-};
+const Toggle: React.FC<{ label: string; value: boolean; onChange: (v: boolean) => void }> = ({ label, value, onChange }) => (
+  <button type="button" className="os-pref-switch" role="switch" aria-checked={value}
+    aria-label={label} onClick={() => onChange(!value)}><span /></button>
+);
 
 const FieldRow: React.FC<{ label: string; children: React.ReactNode }> = ({ label, children }) => (
-  <div className="flex flex-col gap-1 py-2 border-b border-border last:border-0 md:flex-row md:items-center md:gap-3">
-    <span className="text-xs text-textMuted md:w-40 md:shrink-0">{label}</span>
-    <div className="flex-1">{children}</div>
-  </div>
+  <label className="os-pref-field"><span>{label}</span><div>{children}</div></label>
 );
 
 const TextInput: React.FC<{
@@ -131,21 +121,37 @@ const WORKFLOW_EXPAND_OPTIONS: {
   id: WorkflowExpandLevel;
   titleKey: string;
   descKey: string;
+  /** defaultValue fallback so a new level works before locale files catch up. */
+  title: string;
+  desc: string;
 }[] = [
   {
     id: 'collapsed',
     titleKey: 'systemConfig.general.workflowExpand.collapsed',
     descKey: 'systemConfig.general.workflowExpand.collapsedDesc',
+    title: '精简',
+    desc: '折叠思考与工具流',
   },
   {
     id: 'thoughts',
     titleKey: 'systemConfig.general.workflowExpand.thoughts',
     descKey: 'systemConfig.general.workflowExpand.thoughtsDesc',
+    title: '思考',
+    desc: '展开深度思考',
+  },
+  {
+    id: 'tools',
+    titleKey: 'systemConfig.general.workflowExpand.tools',
+    descKey: 'systemConfig.general.workflowExpand.toolsDesc',
+    title: '工具调用',
+    desc: '展开工具名称与输入，隐藏返回结果',
   },
   {
     id: 'full',
     titleKey: 'systemConfig.general.workflowExpand.full',
     descKey: 'systemConfig.general.workflowExpand.fullDesc',
+    title: '完整',
+    desc: '展开全部，含工具返回结果',
   },
 ];
 
@@ -154,114 +160,52 @@ const GeneralTab: React.FC<{
   onChange: (level: WorkflowExpandLevel) => void;
 }> = ({ level, onChange }) => {
   const { t, i18n } = useTranslation();
-  const isZh = i18n.language === 'zh' || i18n.language.startsWith('zh');
-  const [wfOpen, setWfOpen] = useState(false);
-  const wfWrapRef = useRef<HTMLDivElement>(null);
-
-  // Click-outside to close the workflow-level dropdown.
-  useEffect(() => {
-    if (!wfOpen) return;
-    const onDoc = (e: MouseEvent) => {
-      if (wfWrapRef.current && !wfWrapRef.current.contains(e.target as Node)) {
-        setWfOpen(false);
-      }
-    };
-    document.addEventListener('mousedown', onDoc);
-    return () => document.removeEventListener('mousedown', onDoc);
-  }, [wfOpen]);
-
+  const [mode, setMode] = useState(() => loadThemePrefs().mode);
+  const activeLang = i18n.language.startsWith('zh') ? 'zh' : 'en';
   return (
-    <div className="space-y-6">
-      <section>
-        <h4 className="text-sm font-semibold text-textMain">
-          {t('systemConfig.general.language.title')}
-        </h4>
-        <p className="mt-1 text-xs leading-relaxed text-textMuted">
-          {t('systemConfig.general.language.hint')}
-        </p>
-        <div
-          className="mt-3 inline-flex rounded-xl bg-black/[0.055] p-[3px] dark:bg-white/[0.08]"
-          role="group"
-          aria-label={t('systemConfig.general.language.title')}
-        >
-          <button
-            type="button"
-            onClick={() => setLanguage('zh')}
-            className={`min-w-[72px] rounded-[9px] px-3 py-[6px] text-[12px] font-medium transition-all duration-150 ${
-              isZh
-                ? 'bg-white text-textMain shadow-[0_1px_2px_rgba(0,0,0,0.08)] dark:bg-panel dark:shadow-[0_1px_2px_rgba(0,0,0,0.35)]'
-                : 'text-textMuted hover:text-textMain'
-            }`}
-          >
-            {t('lang.zh')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setLanguage('en')}
-            className={`min-w-[72px] rounded-[9px] px-3 py-[6px] text-[12px] font-medium transition-all duration-150 ${
-              !isZh
-                ? 'bg-white text-textMain shadow-[0_1px_2px_rgba(0,0,0,0.08)] dark:bg-panel dark:shadow-[0_1px_2px_rgba(0,0,0,0.35)]'
-                : 'text-textMuted hover:text-textMain'
-            }`}
-          >
-            {t('lang.en')}
-          </button>
-        </div>
-      </section>
-
-      <section className="flex items-center justify-between gap-4">
-        <div className="min-w-0">
-          <h4 className="text-sm font-semibold text-textMain">
-            {t('systemConfig.general.workflowExpand.title')}
-          </h4>
-          <p className="mt-1 text-xs leading-relaxed text-textMuted">
-            {t('systemConfig.general.workflowExpand.hint')}
-          </p>
-        </div>
-        <div ref={wfWrapRef} className="relative shrink-0">
-          <button
-            type="button"
-            onClick={() => setWfOpen(o => !o)}
-            aria-label={t('systemConfig.general.workflowExpand.title')}
-            aria-expanded={wfOpen}
-            className="flex w-32 items-center justify-between gap-2 rounded-xl border border-border bg-bgLight px-3 py-1.5 text-xs text-textMain transition-colors hover:border-primary/40"
-          >
-            <span className="truncate">
-              {t(WORKFLOW_EXPAND_OPTIONS.find(o => o.id === level)?.titleKey ?? '')}
+    <div className="os-pref-general">
+      <h3>{t('systemConfig.interfaceHeading')}</h3>
+      <div className="os-pref-box">
+        <section className="os-pref-row">
+          <div>
+            <h4>{t('systemConfig.general.language.title')}</h4>
+            <p>{t('systemConfig.general.language.hint')}</p>
+          </div>
+          <select value={activeLang} aria-label={t('systemConfig.general.language.title')}
+            onChange={e => setLanguage(e.target.value === 'en' ? 'en' : 'zh')}>
+            <option value="zh">简体中文</option>
+            <option value="en">English</option>
+          </select>
+        </section>
+        <section className="os-pref-row">
+          <div>
+            <h4>{t('themeSettings.appearanceMode')}</h4>
+            <p>{t('systemConfig.modeHint')}</p>
+          </div>
+          <div className="os-pref-segments" role="group" aria-label={t('themeSettings.appearanceMode')}>
+            {([['light', Sun], ['dark', Moon], ['system', Monitor]] as const).map(([id, Icon]) => (
+              <button key={id} type="button" aria-pressed={mode === id}
+                onClick={() => setMode(updateThemePrefs({ mode: id }).mode)}>
+                <Icon size={15} />{t(`themeSettings.mode.${id}`)}
+              </button>
+            ))}
+          </div>
+        </section>
+      </div>
+      <h3>{t('systemConfig.workflowHeading')}</h3>
+      <fieldset className="os-pref-box os-pref-options">
+        <legend className="sr-only">{t('systemConfig.general.workflowExpand.title')}</legend>
+        {WORKFLOW_EXPAND_OPTIONS.map(opt => (
+          <label key={opt.id} data-picked={level === opt.id}>
+            <input type="radio" name="workflow-display" value={opt.id} checked={level === opt.id}
+              onChange={() => onChange(opt.id)} />
+            <span>
+              <strong>{t(opt.titleKey, { defaultValue: opt.title })}</strong>
+              <span>{t(opt.descKey, { defaultValue: opt.desc })}</span>
             </span>
-            <ChevronDown
-              size={13}
-              className={`shrink-0 text-textMuted transition-transform duration-soft ${wfOpen ? 'rotate-180' : ''}`}
-            />
-          </button>
-          {wfOpen ? (
-            <div className="absolute right-0 top-[calc(100%+4px)] z-20 w-36 overflow-hidden rounded-2xl border border-border bg-panel py-1 shadow-lg">
-              {WORKFLOW_EXPAND_OPTIONS.map((opt) => {
-                const active = level === opt.id;
-                return (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      onChange(opt.id);
-                      setWfOpen(false);
-                    }}
-                    className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs transition-colors duration-soft ease-soft ${
-                      active
-                        ? 'bg-primary/5 text-textMain'
-                        : 'text-textMuted hover:bg-primary/10 hover:text-textMain'
-                    }`}
-                  >
-                    <Check size={13} className={`shrink-0 text-primary ${active ? '' : 'opacity-0'}`} />
-                    <span className="truncate">{t(opt.titleKey)}</span>
-                  </button>
-                );
-              })}
-            </div>
-          ) : null}
-        </div>
-      </section>
-
+          </label>
+        ))}
+      </fieldset>
       {/* Desktop only: this is the switch that makes "reboot → agents come back and carry
           on" work, so it lives where the language switch is. Hidden (not faked) outside
           Electron, and it shows the OS's own answer rather than the stored preference. */}
@@ -302,14 +246,14 @@ const StartupToggle: React.FC = () => {
 
   if (!prefs) return null;
   return (
-    <section>
+    <section className="os-pref-box os-pref-startup">
       <h4 className="text-sm font-semibold text-textMain">{t('systemConfig.general.openAtLogin.title')}</h4>
       <p className="mt-1 text-xs leading-relaxed text-textMuted">
         {t('systemConfig.general.openAtLogin.hint')}
       </p>
       <div className="mt-3 flex items-center justify-between gap-3">
         <p className="text-sm text-textMain">{t('systemConfig.general.openAtLogin.label')}</p>
-        <Toggle
+        <Toggle label={t('systemConfig.general.openAtLogin.label')}
           value={prefs.openAtLogin}
           onChange={(value) => {
             const env = window.electronEnv;
@@ -341,33 +285,25 @@ const PortsTab: React.FC<{
   const allKeys = Array.from(new Set([...Object.keys(ports), ...Object.keys(hosts)]))
     .filter(k => !PLUGIN_PORT_KEYS.has(k));
   return (
-    <div className="space-y-1">
+    <div className="os-pref-box os-pref-ports">
       {allKeys.map(key => (
-        <div key={key} className="px-4 py-3 rounded-xl bg-bgLight border border-border">
-          <p className="text-sm font-semibold text-textMain mb-2 capitalize">{key}</p>
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-            {ports[key] !== undefined && (
-              <div>
-                <label className="text-xs text-textMuted mb-1 block">{t('systemConfig.port')}</label>
-                <TextInput
-                  type="number"
-                  value={ports[key]}
-                  onChange={v => onChange({ ...ports, [key]: Number(v) }, hosts)}
-                />
-              </div>
-            )}
-            {hosts[key] !== undefined && (
-              <div>
-                <label className="text-xs text-textMuted mb-1 block">{t('systemConfig.bindAddress')}</label>
-                <TextInput
-                  value={hosts[key]}
-                  onChange={v => onChange(ports, { ...hosts, [key]: v })}
-                  placeholder="0.0.0.0"
-                />
-              </div>
-            )}
-          </div>
-        </div>
+        <section key={key}>
+          <h4 className="capitalize">{key}</h4>
+          {ports[key] !== undefined && (
+            <label>
+              {t('systemConfig.port')}
+              <TextInput type="number" value={ports[key]}
+                onChange={v => onChange({ ...ports, [key]: Number(v) }, hosts)} />
+            </label>
+          )}
+          {hosts[key] !== undefined && (
+            <label>
+              {t('systemConfig.bindAddress')}
+              <TextInput value={hosts[key]} placeholder="0.0.0.0"
+                onChange={v => onChange(ports, { ...hosts, [key]: v })} />
+            </label>
+          )}
+        </section>
       ))}
     </div>
   );
@@ -375,19 +311,16 @@ const PortsTab: React.FC<{
 
 // ---------- Tab: Advanced ----------
 
-interface AdvancedTabHandle {
-  flush: () => void;
-}
-
-const AdvancedTab = forwardRef<AdvancedTabHandle, {
+const AdvancedTab: React.FC<{
   config: Record<string, any>;
   onChange: (patch: Record<string, any>) => void;
-}>(({ config, onChange }, ref) => {
+  newDir: string;
+  setNewDir: (path: string) => void;
+}> = ({ config, onChange, newDir, setNewDir }) => {
   const { t } = useTranslation();
   const logging = config.logging || {};
   const filesystem = config.filesystem || {};
   const workspaceDirs: string[] = filesystem.workspace_dirs || [];
-  const [newDir, setNewDir] = useState('');
 
   const addDir = () => {
     const trimmed = newDir.trim();
@@ -396,12 +329,6 @@ const AdvancedTab = forwardRef<AdvancedTabHandle, {
     setNewDir('');
   };
 
-  useImperativeHandle(ref, () => ({
-    flush: () => {
-      if (newDir.trim()) addDir();
-    },
-  }), [newDir, addDir]);
-
   const removeDir = (idx: number) => {
     onChange({ filesystem: { ...filesystem, workspace_dirs: workspaceDirs.filter((_, i) => i !== idx) } });
   };
@@ -409,8 +336,8 @@ const AdvancedTab = forwardRef<AdvancedTabHandle, {
   return (
     <div className="space-y-6">
       {/* Logging */}
-      <div className="rounded-xl border border-border bg-bgLight px-4 pt-3 pb-1">
-        <p className="text-xs font-bold text-textMuted uppercase mb-2">{t('systemConfig.advanced.logging')}</p>
+      <div className="os-pref-box os-pref-advanced">
+        <h3>{t('systemConfig.advanced.logging')}</h3>
         <FieldRow label={t('systemConfig.advanced.logDir')}>
           <TextInput value={logging.log_dir ?? ''} placeholder={t('systemConfig.advanced.logDirPlaceholder')} onChange={v => onChange({ logging: { ...logging, log_dir: v } })} />
         </FieldRow>
@@ -436,14 +363,15 @@ const AdvancedTab = forwardRef<AdvancedTabHandle, {
             <span className="text-xs text-green-600 whitespace-nowrap">{t('systemConfig.advanced.instantEffect')}</span>
           </div>
         </FieldRow>
-        <FieldRow label="Tool Call Debug">
-          <Toggle value={!!logging.tool_call_debug} onChange={v => onChange({ logging: { ...logging, tool_call_debug: v } })} />
+        <FieldRow label={t('systemConfig.toolDebug')}>
+          <Toggle label={t('systemConfig.toolDebug')} value={!!logging.tool_call_debug}
+            onChange={v => onChange({ logging: { ...logging, tool_call_debug: v } })} />
         </FieldRow>
       </div>
 
       {/* Filesystem global workspace whitelist */}
-      <div className="rounded-xl border border-border bg-bgLight px-4 pt-3 pb-4">
-        <p className="text-xs font-bold text-textMuted uppercase mb-1">{t('systemConfig.advanced.fsWhitelist')}</p>
+      <div className="os-pref-box os-pref-advanced">
+        <h3>{t('systemConfig.advanced.fsWhitelist')}</h3>
         <p className="text-xs text-textMuted mb-3 leading-relaxed">
           {t('systemConfig.advanced.fsWhitelistDesc')}
         </p>
@@ -458,7 +386,8 @@ const AdvancedTab = forwardRef<AdvancedTabHandle, {
               <button
                 type="button"
                 onClick={() => removeDir(idx)}
-                className="opacity-0 group-hover:opacity-100 text-textMuted hover:text-red-500 transition-all shrink-0"
+                aria-label={`${t('common.delete')} ${dir}`}
+                className="p-1.5 text-textMuted hover:text-red-500 transition-all shrink-0"
               >
                 <X size={14} />
               </button>
@@ -469,12 +398,14 @@ const AdvancedTab = forwardRef<AdvancedTabHandle, {
           <input
             value={newDir}
             onChange={e => setNewDir(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') addDir(); }}
+            aria-label={t('systemConfig.advanced.addDirPlaceholder')}
+            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) addDir(); }}
             placeholder={t('systemConfig.advanced.addDirPlaceholder')}
             className="flex-1 px-3 py-1.5 bg-bgLight border border-border rounded-lg text-sm font-mono focus:outline-none focus:ring-2 focus:ring-primary/40"
           />
           <button
             type="button"
+            aria-label={t('systemConfig.addFolder')}
             onClick={addDir}
             disabled={!newDir.trim()}
             className="px-3 py-1.5 bg-primary/10 text-primary rounded-lg hover:bg-primary/20 transition-colors disabled:opacity-40 flex items-center gap-1"
@@ -485,7 +416,7 @@ const AdvancedTab = forwardRef<AdvancedTabHandle, {
       </div>
     </div>
   );
-});
+};
 
 // ---------- Tab: About ----------
 
@@ -707,7 +638,7 @@ const AboutTab: React.FC = () => {
                 <p className="text-sm text-textMain">{t('systemConfig.about.updatePrefsAutoDownload')}</p>
                 <p className="text-xs text-textMuted">{t('systemConfig.about.updatePrefsAutoDownloadHint')}</p>
               </div>
-              <Toggle
+              <Toggle label={t('systemConfig.about.updatePrefsAutoDownload')}
                 value={updatePrefs.autoDownload}
                 onChange={(v) => { void saveUpdatePrefs({ autoDownload: v }); }}
               />
@@ -717,7 +648,7 @@ const AboutTab: React.FC = () => {
                 <p className="text-sm text-textMain">{t('systemConfig.about.updatePrefsInstallOnQuit')}</p>
                 <p className="text-xs text-textMuted">{t('systemConfig.about.updatePrefsInstallOnQuitHint')}</p>
               </div>
-              <Toggle
+              <Toggle label={t('systemConfig.about.updatePrefsInstallOnQuit')}
                 value={updatePrefs.installOnQuit}
                 onChange={(v) => { void saveUpdatePrefs({ installOnQuit: v }); }}
               />
@@ -727,7 +658,7 @@ const AboutTab: React.FC = () => {
                 <p className="text-sm text-textMain">{t('systemConfig.about.updatePrefsAutoInstallIdle')}</p>
                 <p className="text-xs text-textMuted">{t('systemConfig.about.updatePrefsAutoInstallIdleHint')}</p>
               </div>
-              <Toggle
+              <Toggle label={t('systemConfig.about.updatePrefsAutoInstallIdle')}
                 value={updatePrefs.autoInstallWhenIdle}
                 onChange={(v) => { void saveUpdatePrefs({ autoInstallWhenIdle: v }); }}
               />
@@ -863,123 +794,124 @@ export const SystemConfigPage: React.FC<SystemConfigPageProps> = ({
   const pluginNavItems = usePluginNavItems();
   const pluginEnabled = usePluginEnabled();
 
-  const selectConfigTab = (key: TabKey) => {
-    setActiveAppView(null);
-    setActiveTab(key);
-  };
-
-  const selectAppView = (view: string) => {
-    setActiveAppView(view);
-  };
-
-  const backFromApp = () => {
-    setActiveAppView(null);
-  };
-
-  const [config, setConfig] = useState<Record<string, any> | null>(() => peekSystemConfig());
-
+  const [query, setQuery] = useState('');
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [config, setConfig] = useState<Record<string, any> | null>(peekSystemConfig);
+  const [newDir, setNewDir] = useState('');
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
-  const advancedTabRef = useRef<AdvancedTabHandle>(null);
-  // Workflow-detail draft: picked on the General tab but written (and applied
-  // live) only on 完成 — a bare click must not save. Held here, not in the
-  // tab, so switching tabs keeps it; reopening the dialog re-reads the pref.
-  const [generalLevel, setGeneralLevel] = useState<WorkflowExpandLevel>(
-    () => readWorkflowExpandLevel(),
-  );
+  const [generalLevel, setGeneralLevel] = useState<WorkflowExpandLevel>(readWorkflowExpandLevel);
+  const [initialLevel, setInitialLevel] = useState(generalLevel);
+  const [changed, setChanged] = useState(false);
+  const sequence = useRef(0);
+  const content = useRef<HTMLDivElement>(null);
+  const navigation = useRef<HTMLInputElement>(null);
+  const showingApp = !!activeAppView;
+  const serverPage = !showingApp && (activeTab === 'ports' || activeTab === 'advanced');
+  const dirtyConfig = changed || !!newDir.trim();
+  const dirty = dirtyConfig || generalLevel !== initialLevel;
+  const selectConfigTab = (tab: TabKey) => { setActiveAppView(null); setActiveTab(tab); };
+  const selectAppView = setActiveAppView;
+  const backFromApp = () => setActiveAppView(null);
 
-  const load = useCallback(async (opts?: { silent?: boolean; force?: boolean }) => {
-    if (!opts?.silent) setLoading(true);
+  const load = useCallback(async (force: boolean) => {
+    const request = ++sequence.current;
+    setLoading(true);
     setError(null);
     try {
-      const sysConfig = await getSystemConfigCached(opts?.force);
-      setConfig(sysConfig);
+      const response = await getSystemConfigCached(force);
+      if (sequence.current !== request) return;
+      setConfig(response);
+      setNewDir('');
+      setChanged(false);
+      setSaved(false);
     } catch (e: any) {
-      setError(e?.message || t('systemConfig.loadFailed'));
+      if (sequence.current === request) setError(e?.message || '');
     } finally {
-      if (!opts?.silent) setLoading(false);
+      if (sequence.current === request) setLoading(false);
     }
-  }, [t]);
+  }, []);
 
   useEffect(() => {
-    if (!isOpen) {
-      setActiveAppView(null);
-      return;
-    }
-    if (initialAppView) {
-      setActiveAppView(initialAppView);
-    } else {
-      setActiveAppView(null);
-      if (initialTab && VALID_TABS.has(initialTab)) {
-        setActiveTab(initialTab);
-      }
-    }
+    if (!isOpen) return;
+    setActiveAppView(initialAppView);
+    if (initialTab && VALID_TABS.has(initialTab)) setActiveTab(initialTab);
+    const current = readWorkflowExpandLevel();
+    setInitialLevel(current);
+    setGeneralLevel(current);
+    setNewDir('');
+    setChanged(false);
+    setSaved(false);
+    setQuery('');
+    setMenuOpen(false);
     const cached = peekSystemConfig();
-    if (cached) {
-      setConfig(cached);
-      void load({ silent: true, force: true });
-      return;
-    }
-    void load();
-  }, [isOpen, initialTab, initialAppView, load]);
+    setConfig(cached);
+    void load(!!cached);
+    return () => { sequence.current++; };
+  }, [isOpen, initialAppView, initialTab, load]);
 
   useEffect(() => {
-    try {
-      localStorage.setItem(SETTINGS_TAB_KEY, activeTab);
-    } catch {}
-  }, [activeTab]);
+    try { localStorage.setItem(SETTINGS_TAB_KEY, activeTab); } catch {}
+    if (content.current) content.current.scrollTop = 0;
+  }, [activeTab, activeAppView]);
 
-  // Every open starts from the persisted level, so a discarded pick is gone.
   useEffect(() => {
-    if (isOpen) setGeneralLevel(readWorkflowExpandLevel());
-  }, [isOpen]);
-
-  const commitGeneralLevel = () => {
-    if (generalLevel !== readWorkflowExpandLevel()) writeWorkflowExpandLevel(generalLevel);
-  };
+    if (menuOpen) navigation.current?.focus();
+  }, [menuOpen]);
 
   const patch = (updates: Record<string, any>) => {
+    // A delayed background refresh must never replace edits to the cached values.
+    sequence.current++;
+    setLoading(false);
     setConfig(prev => prev ? { ...prev, ...updates } : prev);
+    setChanged(true);
+    setSaved(false);
+    setError(null);
+  };
+
+  const close = () => {
+    if (!saving && (!dirty || window.confirm(t('systemConfig.discard')))) onClose();
   };
 
   const handleSave = async () => {
-    advancedTabRef.current?.flush();
+    if (saving) return;
     setSaving(true);
     setError(null);
     try {
-      if (config) {
-        await systemConfigAPI.update(config);
-        setSystemConfigCache(config);
+      if (dirtyConfig && config) {
+        const filesystem = config.filesystem || {};
+        const dirs = filesystem.workspace_dirs || [];
+        const dir = newDir.trim();
+        // Use the same snapshot for persistence, the cache and the editor.
+        const next = dir && !dirs.includes(dir)
+          ? { ...config, filesystem: { ...filesystem, workspace_dirs: [...dirs, dir] } }
+          : config;
+        await systemConfigAPI.update(next);
+        setSystemConfigCache(next);
+        setConfig(next);
+        setNewDir('');
+        setChanged(false);
+        setSaved(true);
       }
-      setSaved(true);
-      setTimeout(() => setSaved(false), 2000);
+      if (generalLevel !== initialLevel) {
+        writeWorkflowExpandLevel(generalLevel);
+        setInitialLevel(generalLevel);
+      }
+      if (!serverPage && !dirtyConfig) onClose();
     } catch (e: any) {
       setError(e?.message || t('systemConfig.saveFailed'));
     } finally {
       setSaving(false);
     }
   };
-
-  const showingApp = !!activeAppView;
-  const needsServerConfig = !showingApp && (activeTab === 'workspace' || activeTab === 'ports' || activeTab === 'advanced');
-  const showSave = needsServerConfig;
-
   const appFallback = (
     <div className="flex h-full min-h-[12rem] items-center justify-center text-textMuted">
       <OpenSquadLoader size={22} />
     </div>
   );
 
-  // One shell size for all settings sections (General / About / Apps, …).
-  // Match the former "应用" (embedded app panel) footprint so switching tabs
-  // does not resize the modal. Mobile (<md): true full-screen sheet.
-  const settingsShellClass =
-    'h-full max-h-full w-full shrink-0 md:h-[calc((100vh-0.75rem)*0.8)] md:max-h-[calc((100vh-0.75rem)*0.8)] md:w-[min(76.8rem,calc((100vw-0.75rem)*0.8))]';
-
-  // Shared nav models — vertical sidebar on desktop, horizontal scrolling
-  // tab strip on mobile.
   const configNavItems = NAV_ITEMS.map((item) => ({
     key: item.key,
     label: t(item.i18nKey),
@@ -1010,226 +942,174 @@ export const SystemConfigPage: React.FC<SystemConfigPageProps> = ({
       onSelect: () => selectAppView(item.view),
     })),
   ];
-  const sidebarBtnClass = (active: boolean) =>
-    `flex items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm transition-all duration-soft ease-soft ${
-      active
-        ? 'bg-panel text-textMain shadow-soft'
-        : 'text-textMuted hover:bg-panel/70 hover:text-textMain'
-    }`;
-  const tabBtnClass = (active: boolean) =>
-    `flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-medium transition-all duration-soft ease-soft ${
-      active
-        ? 'bg-panel text-textMain shadow-soft'
-        : 'text-textMuted hover:bg-panel/70 hover:text-textMain'
-    }`;
-
+  const all = [...configNavItems, ...appNavItems];
+  const keyword = query.trim().toLocaleLowerCase();
+  const terms: Record<string, string> = {
+    general: [t('systemConfig.general.language.title'), t('systemConfig.workflowHeading'), t('systemConfig.general.openAtLogin.title'), 'language workflow 语言 工具调用 思考'].join(' '),
+    theme: [t('systemConfig.themeIntro'), 'theme dark 颜色 深色 浅色 外观 缩放'].join(' '),
+    ports: [t('systemConfig.portsIntro'), 'gateway launcher registry host'].join(' '),
+    advanced: [t('systemConfig.advancedIntro'), t('systemConfig.advanced.fsWhitelist'), 'logging debug'].join(' '),
+    workspace: t('systemConfig.workspaceIntro'), about: t('systemConfig.aboutIntro'),
+  };
+  const matches = (item: typeof all[number]) =>
+    [item.label, item.key, terms[item.key]].some(text => text?.toLocaleLowerCase().includes(keyword));
+  const runtime = ['services', 'ports', 'logs', 'advanced', 'about'];
+  const groups = [
+    { title: t('systemConfig.prefs'), items: configNavItems.filter(i => !runtime.includes(i.key)) },
+    { title: t('systemConfig.agents'), items: appNavItems.filter(i => !runtime.includes(i.key)) },
+    { title: t('systemConfig.runtime'), items: runtime.flatMap(k => all.filter(i => i.key === k)) },
+  ].map(group => ({ ...group, items: group.items.filter(matches) })).filter(group => group.items.length);
+  const select = (item: typeof all[number]) => {
+    item.onSelect();
+    setQuery('');
+    setMenuOpen(false);
+  };
+  const title = all.find(item => item.active)?.label || t('systemConfig.title');
+  const invalidPort = !!config?.ports && Object.entries(config.ports as Record<string, number>)
+    .some(([key, port]) => !PLUGIN_PORT_KEYS.has(key) && (!Number.isInteger(port) || port < 1 || port > 65535));
+  const prompt = newDir.trim() ? t('systemConfig.addedOnSave')
+    : dirtyConfig ? t('systemConfig.unsaved') : saved && serverPage ? t('systemConfig.saved')
+    : serverPage ? t('systemConfig.restartHint')
+    : activeTab === 'theme' ? t('systemConfig.liveHint') : t('systemConfig.workflowHint');
   return (
-    <SoftOverlay
-      open={isOpen}
-      onBackdrop={onClose}
-      zClass="z-[100]"
-      className="backdrop-blur-[2px] !p-0 md:!p-2 lg:!p-3"
-      panelClassName={settingsShellClass}
-    >
-      <div
-        className="os-modal-shell flex h-full w-full flex-col overflow-hidden !rounded-none !border-0 md:!rounded-[1rem] md:!border"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="settings-title"
-      >
-        {/* Title row */}
-        <div className="os-modal-header shrink-0 rounded-t-none md:rounded-t-[1rem]">
-          <h3 id="settings-title" className="text-base font-semibold tracking-tight text-textMain">
-            {t('systemConfig.title')}
-          </h3>
-          <button type="button" onClick={onClose} className="os-icon-btn" aria-label={t('common.close')}>
-            <X size={18} />
+    <SoftOverlay open={isOpen} onBackdrop={close} zClass="z-[100]" className="!p-0"
+      panelClassName="w-full h-full">
+      <div className="os-modal-shell mobile-safe-shell !rounded-none !border-0 os-preferences"
+        data-menu-open={menuOpen} role="dialog" aria-modal="true" aria-label={t('systemConfig.title')}
+        onKeyDown={e => {
+          if (e.key !== 'Escape' || e.defaultPrevented || e.nativeEvent.isComposing) return;
+          if (menuOpen) { e.stopPropagation(); setMenuOpen(false); }
+          else if (!showingApp && !(e.target instanceof HTMLSelectElement)) close();
+        }}>
+        <aside className="os-pref-rail">
+          <button type="button" className="os-pref-back" onClick={close}>
+            <ArrowLeft size={17} />{t('systemConfig.backToApp')}
           </button>
-        </div>
-
-        {/* Mobile: horizontal scrolling tab strip (replaces the sidebar) */}
-        <div className="flex shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-bgLight/70 px-2 py-2 md:hidden [&::-webkit-scrollbar]:hidden">
-          {configNavItems.map((item) => (
-            <button key={item.key} type="button" onClick={item.onSelect} className={tabBtnClass(item.active)}>
-              <span className={item.active ? 'text-primary' : ''}>{item.icon}</span>
-              <span>{item.label}</span>
-            </button>
-          ))}
-          <span className="mx-1 h-4 w-px shrink-0 bg-border/70" />
-          {appNavItems.map((item) => (
-            <button key={item.key} type="button" onClick={item.onSelect} className={tabBtnClass(item.active)}>
-              <span className={item.active ? 'text-primary' : ''}>{item.icon}</span>
-              <span>{item.label}</span>
-            </button>
-          ))}
-        </div>
-
-        {/* Body: left nav (desktop only) + right content */}
-        <div className="flex min-h-0 flex-1">
-          <nav className="hidden w-[168px] shrink-0 flex-col gap-0.5 overflow-y-auto border-r border-border bg-bgLight/70 p-2 md:flex">
-            {configNavItems.map((item) => (
-              <button key={item.key} type="button" onClick={item.onSelect} className={sidebarBtnClass(item.active)}>
-                <span className={item.active ? 'text-primary' : ''}>{item.icon}</span>
-                <span className="truncate font-medium">{item.label}</span>
-              </button>
-            ))}
-
-            <div className="my-1.5 px-2">
-              <div className="h-px bg-border/70" />
-              <p className="mt-2 mb-1 px-1 text-[10px] font-semibold uppercase tracking-wide text-textMuted/70">
-                {t('systemConfig.navGroup.app')}
-              </p>
-            </div>
-
-            {appNavItems.map((item) => (
-              <button key={item.key} type="button" onClick={item.onSelect} className={sidebarBtnClass(item.active)} title={item.label}>
-                <span className={`shrink-0 ${item.active ? 'text-primary' : ''}`}>{item.icon}</span>
-                <span className="truncate font-medium">{item.label}</span>
-              </button>
-            ))}
-          </nav>
-
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-            {showingApp ? (
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bgLight">
-                <Suspense fallback={appFallback}>
-                  <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-                    {activeAppView === 'plugins' ? (
-                      <PluginManagerPage onBack={backFromApp} />
-                    ) : null}
-                    {activeAppView === 'mods' ? (
-                      <ModsManagerPage onBack={backFromApp} />
-                    ) : null}
-                    {activeAppView === 'services' ? (
-                      <ServiceManagerPage onBack={backFromApp} />
-                    ) : null}
-                    {activeAppView === 'mcp' ? (
-                      <McpManagerPage onBack={backFromApp} />
-                    ) : null}
-                    {activeAppView === 'skills' ? (
-                      <SkillManagerPage onBack={backFromApp} />
-                    ) : null}
-                    {activeAppView === 'roles' ? (
-                      <RolesPage onBack={backFromApp} />
-                    ) : null}
-                    {activeAppView === 'models' ? (
-                      <ModelsPage onBack={backFromApp} />
-                    ) : null}
-                    {activeAppView === 'logs' ? (
-                      <LogsManagerPage onBack={backFromApp} />
-                    ) : null}
-                    {activeAppView === 'market' ? (
-                      <MarketHubPage onBack={backFromApp} />
-                    ) : null}
-                    {activeAppView && activeAppView.includes(':') ? (
-                      <PluginViewContainer viewKey={activeAppView} onBack={backFromApp} />
-                    ) : null}
-                  </div>
-                </Suspense>
-              </div>
-            ) : (
-              <>
-                <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-5 [&::-webkit-scrollbar]:w-1.5 [&::-webkit-scrollbar-thumb]:rounded-full [&::-webkit-scrollbar-thumb]:bg-border">
-                  {error && (
-                    <div className="mb-3 rounded-lg border border-red-200 bg-red-50 px-4 py-2 text-sm text-red-600">
-                      {error}
-                    </div>
-                  )}
-
-                  {activeTab === 'general' && (
-                    <GeneralTab level={generalLevel} onChange={setGeneralLevel} />
-                  )}
-
-                  {activeTab === 'theme' && <ThemeSettingsPanel />}
-
-                  {activeTab === 'about' && <AboutTab />}
-
-                  {loading && needsServerConfig && !config && (
-                    <div className="flex h-40 items-center justify-center">
-                      <OpenSquadLoader size={22} />
-                    </div>
-                  )}
-
-                  {config && (
-                    <>
-                      <div style={{ display: activeTab === 'workspace' ? 'block' : 'none' }}>
-                        <WorkspaceManager />
-                      </div>
-                      <div style={{ display: activeTab === 'ports' ? 'block' : 'none' }}>
-                        <PortsTab
-                          ports={config.ports || {}}
-                          hosts={config.hosts || {}}
-                          onChange={(ports, hosts) => patch({ ports, hosts })}
-                        />
-                      </div>
-                      <div style={{ display: activeTab === 'advanced' ? 'block' : 'none' }}>
-                        <AdvancedTab ref={advancedTabRef} config={config} onChange={patch} />
-                      </div>
-                    </>
-                  )}
-                </div>
-
-                {/* Footer — config tabs only */}
-                <div className="flex shrink-0 items-center justify-between gap-2 border-t border-border bg-bgLight/50 px-4 py-3 md:gap-3 md:px-5">
-                  <div className="min-w-0 flex-1">
-                    {showSave ? (
-                      saved ? (
-                        <span className="truncate text-sm font-medium text-green-600">{t('systemConfig.saved')}</span>
-                      ) : (
-                        <span className="block truncate text-xs text-textMuted">{t('systemConfig.restartHint')}</span>
-                      )
-                    ) : (
-                      <span className="block truncate text-xs text-textMuted">{t('systemConfig.liveHint')}</span>
-                    )}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    {showSave && (
-                      <button
-                        type="button"
-                        onClick={() => void load({ force: true })}
-                        disabled={loading}
-                        className="os-icon-btn"
-                        title={t('systemConfig.reload')}
-                      >
-                        {loading ? <OpenSquadLoader size={16} /> : <RefreshCw size={15} />}
-                      </button>
-                    )}
-                    {showSave ? (
-                      <>
-                        <button
-                          type="button"
-                          onClick={onClose}
-                          className="whitespace-nowrap rounded-full border border-border px-4 py-2 text-sm text-textMuted transition-colors hover:bg-panel hover:text-textMain"
-                        >
-                          {t('common.cancel')}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={handleSave}
-                          disabled={saving || !config}
-                          className="flex items-center gap-2 whitespace-nowrap rounded-full bg-primary px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 disabled:opacity-60 md:px-5"
-                        >
-                          {saving ? <OpenSquadLoader size={14} /> : <Save size={14} />}
-                          {t('common.save')}
-                        </button>
-                      </>
-                    ) : (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          commitGeneralLevel();
-                          onClose();
-                        }}
-                        className="whitespace-nowrap rounded-full bg-primary px-4 py-2 text-sm font-medium text-white transition-opacity hover:opacity-90 md:px-5"
-                      >
-                        {t('themeSettings.done')}
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </>
-            )}
+          <h1>{t('systemConfig.title')}</h1>
+          <div className="os-pref-search">
+            <Search size={15} />
+            <input ref={navigation} aria-label={t('systemConfig.search')} placeholder={t('systemConfig.search')}
+              value={query} onChange={e => setQuery(e.target.value)}
+              onKeyDown={e => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Escape' && query) { e.stopPropagation(); setQuery(''); }
+                if (e.key === 'Enter' && groups.length) select(groups[0].items[0]);
+              }} />
+            {query && <button type="button" aria-label={t('common.clear')} onClick={() => setQuery('')}><X size={14} /></button>}
           </div>
+          <nav aria-label={t('systemConfig.title')}>
+            {groups.map(group => (
+              <div key={group.title}>
+                <h2>{group.title}</h2>
+                {group.items.map(item => (
+                  <button type="button" key={item.key} title={item.label} data-testid={`setting-${item.key}`}
+                    aria-current={item.active ? 'page' : undefined} onClick={() => select(item)}>
+                    {item.icon}<span>{item.label}</span>
+                  </button>
+                ))}
+              </div>
+            ))}
+            {!groups.length && <p role="status">{t('systemConfig.noMatch')}</p>}
+          </nav>
+          <button className="os-pref-mobile" type="button" onClick={() => setMenuOpen(false)}>
+            <ArrowLeft size={16} />{title}
+          </button>
+        </aside>
+        <div className="os-pref-main">
+          <header className="os-pref-head">
+            <button type="button" className="os-pref-mobile" data-testid="settings-menu"
+              aria-label={t('systemConfig.title')} onClick={() => setMenuOpen(true)}><Menu size={19} /></button>
+            <span>{t('systemConfig.title')}<span aria-hidden="true">/</span><strong>{title}</strong></span>
+            <button type="button" onClick={close} disabled={saving} aria-label={t('common.close')}>
+              <X size={19} />
+            </button>
+          </header>
+          {error !== null && <div className="os-pref-error" role="alert">{error || t('systemConfig.loadFailed')}</div>}
+          {showingApp ? (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-bgLight">
+              <Suspense fallback={appFallback}>
+                <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+                  {activeAppView === 'plugins' ? (
+                    <PluginManagerPage onBack={backFromApp} />
+                  ) : null}
+                  {activeAppView === 'mods' ? (
+                    <ModsManagerPage onBack={backFromApp} />
+                  ) : null}
+                  {activeAppView === 'services' ? (
+                    <ServiceManagerPage onBack={backFromApp} />
+                  ) : null}
+                  {activeAppView === 'mcp' ? (
+                    <McpManagerPage onBack={backFromApp} />
+                  ) : null}
+                  {activeAppView === 'skills' ? (
+                    <SkillManagerPage onBack={backFromApp} />
+                  ) : null}
+                  {activeAppView === 'roles' ? (
+                    <RolesPage onBack={backFromApp} />
+                  ) : null}
+                  {activeAppView === 'models' ? (
+                    <ModelsPage onBack={backFromApp} />
+                  ) : null}
+                  {activeAppView === 'logs' ? (
+                    <LogsManagerPage onBack={backFromApp} />
+                  ) : null}
+                  {activeAppView === 'market' ? (
+                    <MarketHubPage onBack={backFromApp} />
+                  ) : null}
+                  {activeAppView && activeAppView.includes(':') ? (
+                    <PluginViewContainer viewKey={activeAppView} onBack={backFromApp} />
+                  ) : null}
+                </div>
+              </Suspense>
+            </div>
+          ) : (
+            <div className="os-pref-content" ref={content}>
+              <div className="os-pref-column">
+                <h2>{title}</h2>
+                <p>{t(`systemConfig.${activeTab}Intro`)}</p>
+                {activeTab === 'general' && <GeneralTab level={generalLevel} onChange={setGeneralLevel} />}
+                {activeTab === 'theme' && <ThemeSettingsPanel />}
+                {activeTab === 'about' && <AboutTab />}
+                {activeTab === 'workspace' && <WorkspaceManager />}
+                {serverPage && !config && loading && appFallback}
+                {serverPage && config && (
+                  <fieldset className="min-w-0" disabled={saving}>
+                    {activeTab === 'ports' ? (
+                      <PortsTab ports={config.ports || {}} hosts={config.hosts || {}}
+                        onChange={(ports, hosts) => patch({ ports, hosts })} />
+                    ) : (
+                      <AdvancedTab config={config} onChange={patch} newDir={newDir}
+                        setNewDir={path => { sequence.current++; setLoading(false); setNewDir(path); setSaved(false); }} />
+                    )}
+                  </fieldset>
+                )}
+              </div>
+            </div>
+          )}
+          {(dirty || serverPage || (!showingApp && ['general', 'theme'].includes(activeTab))) && (
+            <footer className="os-pref-footer">
+              <div>
+                <span role="status">
+                  {saved && serverPage && !dirty && <Check size={15} />}
+                  {dirtyConfig && invalidPort ? t('systemConfig.invalidPort') : prompt}
+                </span>
+                {serverPage && (
+                  <button type="button" disabled={saving || loading} aria-label={t('systemConfig.reload')} title={t('systemConfig.reload')}
+                    onClick={() => { if (!dirtyConfig || window.confirm(t('systemConfig.discard'))) void load(true); }}>
+                    <RefreshCw size={15} className={loading ? 'animate-spin' : ''} />
+                  </button>
+                )}
+                {dirty && (
+                  <button type="button" onClick={close} disabled={saving}>{t('common.cancel')}</button>
+                )}
+                <button type="button" data-testid="settings-apply" onClick={handleSave}
+                  disabled={saving || (dirtyConfig && (invalidPort || !config)) || (serverPage && !dirty)}>
+                  {saving ? <OpenSquadLoader size={16} /> : dirtyConfig || serverPage ? <Save size={15} /> : null}
+                  {dirtyConfig || serverPage ? t('common.save') : t('themeSettings.done')}
+                </button>
+              </div>
+            </footer>
+          )}
         </div>
       </div>
     </SoftOverlay>

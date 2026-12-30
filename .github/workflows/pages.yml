@@ -1,0 +1,45 @@
+name: Installer pages
+
+# Publishes install/ verbatim so the one-line installers have stable URLs:
+#   https://opensquad-ai.github.io/opensquad/install.sh
+#   https://opensquad-ai.github.io/opensquad/install.ps1
+#   https://opensquad-ai.github.io/opensquad/install.cmd
+#
+# Requires Pages to be enabled for the repository with
+# Settings > Pages > Build and deployment > Source = GitHub Actions.
+# A custom domain can be attached there without changing the scripts.
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "install/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+      - name: Upload installer scripts
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: install
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4

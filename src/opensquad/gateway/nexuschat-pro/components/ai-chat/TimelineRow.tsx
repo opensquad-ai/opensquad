@@ -8,6 +8,7 @@ import React, { type CSSProperties } from 'react';
  */
 export const TimelineRow: React.FC<{
   children: React.ReactNode;
+  index?: number;
   className?: string;
   /** Kept for callers; layout is always native so the scrollbar stays stable. */
   lockLayout?: boolean;
@@ -15,8 +16,8 @@ export const TimelineRow: React.FC<{
    *  animation delay (see `.os-revealing` in index.css). Leave undefined
    *  otherwise so virtual remounts during scroll do not animate. */
   style?: CSSProperties;
-}> = ({ children, className, style }) => (
-  <div className={['timeline-row', className].filter(Boolean).join(' ')} style={style}>
+}> = ({ children, index, className, style }) => (
+  <div data-timeline-index={index} className={['timeline-row', className].filter(Boolean).join(' ')} style={style}>
     {children}
   </div>
 );

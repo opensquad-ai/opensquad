@@ -34,6 +34,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 
@@ -486,25 +487,37 @@ def prepare_task_workspace(project_dir: str, task_id: str) -> dict:
             meta = mgr.create(task_id)
             return {"path": meta["worktree_path"], "worktree": meta}
         except FileExistsError:
-            meta = mgr.get(task_id) or {}
-            return {"path": meta.get("worktree_path", project_dir), "worktree": meta}
-        except Exception:
-            logger.warning("[worktree] create failed, using project dir", exc_info=True)
-            return {"path": project_dir, "worktree": None}
-    # copy fallback
-    try:
-        from opensquad._syscfg import raw as syscfg_raw
+            previous = mgr.get(task_id)
+            if not previous or not os.path.isdir(previous["worktree_path"]):
+                raise
+            return {"path": previous["worktree_path"], "worktree": previous}
+    # An explicitly requested copy must not degrade to writes in the source tree.
+    from opensquad._syscfg import raw as syscfg_raw
 
-        cfg = syscfg_raw().get("worktree")
-        if isinstance(cfg, dict) and cfg.get("copy_fallback"):
-            target = os.path.join(syscfg.workspace_data_dir("os-tasks"), task_id)
-            if not os.path.isdir(target):
-                shutil.copytree(
-                    project_dir, target, ignore=shutil.ignore_patterns(".git", "node_modules", ".os-worktrees")
-                )
-            return {"path": target, "worktree": None}
-    except Exception:
-        logger.warning("[worktree] copy fallback failed", exc_info=True)
+    cfg = syscfg_raw().get("worktree")
+    if isinstance(cfg, dict) and cfg.get("copy_fallback"):
+        root = syscfg.workspace_data_dir("os-tasks")
+        target = os.path.join(root, task_id)
+        if not os.path.isdir(target):
+            os.makedirs(root, exist_ok=True)
+            excluded = shutil.ignore_patterns(".git", "node_modules", ".os-worktrees")
+            if os.path.samefile(project_dir, root):
+                raise ValueError("Task copies cannot use the task storage directory as their source")
+
+            def ignore(directory: str, files: list[str]) -> set[str]:
+                # The workspace data directory may be nested in the source tree.
+                skip = set(excluded(directory, files))
+                for filename in files:
+                    path = os.path.join(directory, filename)
+                    if os.path.isdir(path) and os.path.samefile(path, root):
+                        skip.add(filename)
+                return skip
+
+            with tempfile.TemporaryDirectory(dir=root, prefix=f".{task_id}-") as temp:
+                staging = os.path.join(temp, "project")
+                shutil.copytree(project_dir, staging, ignore=ignore)
+                os.replace(staging, target)
+        return {"path": target, "worktree": None}
     return {"path": project_dir, "worktree": None}
 
 

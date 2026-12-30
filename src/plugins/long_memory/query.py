@@ -15,6 +15,8 @@ import logging
 import os
 import sqlite3
 import time
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -160,6 +162,210 @@ def _row_to_dict(row: sqlite3.Row) -> dict:
     return d
 
 
+# ── Recall telemetry (written by MemoryManager, read here) ──
+
+# Range → hours. Anything else (incl. "all") means "no cutoff".
+_RECALL_RANGES = {"1h": 1, "6h": 6, "24h": 24, "7d": 24 * 7, "30d": 24 * 30}
+
+
+def _recall_db_path(agent_dir: str) -> str:
+    return os.path.join(agent_dir, "data", "long_memory", "recall.db")
+
+
+def _recall_cutoff(time_range: str) -> str:
+    hours = _RECALL_RANGES.get(time_range or "all")
+    if hours is None:
+        return "1970-01-01T00:00:00+00:00"
+    return (datetime.now(timezone.utc) - timedelta(hours=hours)).isoformat()
+
+
+def _recall_bucket(ts: str, time_range: str) -> str:
+    """Slice the ISO timestamp; recall volume is low so buckets mirror the range."""
+    if time_range in ("1h", "6h"):
+        return ts[:15]
+    if time_range == "24h":
+        return ts[:13]
+    return ts[:10]
+
+
+def _loads_list(raw: Any) -> list:
+    try:
+        value = json.loads(raw or "[]")
+    except Exception:
+        return []
+    return value if isinstance(value, list) else []
+
+
+def _load_recall_events(db_path: str, cutoff: str) -> list[dict] | None:
+    """Recall event rows at/after cutoff, newest first. None when no DB exists."""
+    conn = _open_db(db_path, read_only=True)
+    if conn is None:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT ts, session_id, turn, query, keywords, cache_hit, matched_count, "
+            "recalled_ids, injected, injected_chars, skipped_dup, reason "
+            "FROM recall_events WHERE ts >= ? ORDER BY ts DESC",
+            (cutoff,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def _entry_topics(agent_dir: str, ids: list[str]) -> dict[str, dict]:
+    """Map entry id → {topic, entry_type} for the given ids (deleted ids are absent)."""
+    if not ids:
+        return {}
+    db_path = os.path.join(agent_dir, "data", "long_memory", "memory.db")
+    conn = _open_db(db_path, read_only=True)
+    if conn is None:
+        return {}
+    try:
+        placeholders = ",".join("?" for _ in ids)
+        rows = conn.execute(f"SELECT id, topic, entry_type FROM entries WHERE id IN ({placeholders})", ids).fetchall()
+        return {r["id"]: {"topic": r["topic"], "entry_type": r["entry_type"]} for r in rows}
+    finally:
+        conn.close()
+
+
+def _empty_recall() -> dict:
+    return {
+        "summary": {
+            "turns": 0,
+            "injected_turns": 0,
+            "hit_rate": 0.0,
+            "cache_hits": 0,
+            "avg_matched": 0.0,
+            "injected_chars": 0,
+            "unique_keywords": 0,
+        },
+        "timeline": [],
+        "top_keywords": [],
+        "top_entries": [],
+        "reasons": [],
+        "recent": [],
+    }
+
+
+def _recall_heat(agent_dir: str, time_range: str = "all") -> dict[str, dict]:
+    """Per-entry recall counts: id → {count, last_ts}."""
+    events = _load_recall_events(_recall_db_path(agent_dir), _recall_cutoff(time_range))
+    if not events:
+        return {}
+    heat: dict[str, dict] = {}
+    for event in events:
+        for entry_id in _loads_list(event["recalled_ids"]):
+            slot = heat.setdefault(entry_id, {"count": 0, "last_ts": ""})
+            slot["count"] += 1
+            if event["ts"] > slot["last_ts"]:
+                slot["last_ts"] = event["ts"]
+    return heat
+
+
+def query_recall(agent_dir: str, agents: list[dict], params: dict) -> dict:
+    """Aggregate the recall event log for the panel's Recall Stats view."""
+    t0 = time.monotonic()
+    db_path = _recall_db_path(agent_dir)
+    time_range = params.get("range", "all") or "all"
+    cutoff = _recall_cutoff(time_range)
+    events = _load_recall_events(db_path, cutoff)
+
+    if events is None:
+        return {
+            "agents": agents,
+            "recall": _empty_recall(),
+            "meta": {
+                "db_path": db_path,
+                "range": time_range,
+                "cutoff": cutoff,
+                "error": "Recall log not found",
+                "query_time_ms": 0,
+            },
+        }
+
+    keyword_counter: Counter = Counter()
+    entry_counter: Counter = Counter()
+    entry_last: dict[str, str] = {}
+    reason_counter: Counter = Counter()
+    timeline_map: dict[str, dict] = {}
+
+    for event in events:
+        keyword_counter.update(_loads_list(event["keywords"]))
+        ids = _loads_list(event["recalled_ids"])
+        for entry_id in ids:
+            entry_counter[entry_id] += 1
+            if event["ts"] > entry_last.get(entry_id, ""):
+                entry_last[entry_id] = event["ts"]
+        reason_counter[event["reason"] or "unknown"] += 1
+
+        bucket = _recall_bucket(event["ts"], time_range)
+        slot = timeline_map.setdefault(bucket, {"bucket": bucket, "turns": 0, "injected": 0})
+        slot["turns"] += 1
+        if event["injected"]:
+            slot["injected"] += 1
+
+    turns = len(events)
+    injected_turns = sum(1 for e in events if e["injected"])
+    total_matched = sum(e["matched_count"] for e in events)
+
+    top_ids = [entry_id for entry_id, _ in entry_counter.most_common(20)]
+    topics = _entry_topics(agent_dir, top_ids)
+    top_entries = [
+        {
+            "id": entry_id,
+            "topic": (topics.get(entry_id) or {}).get("topic") or "(deleted)",
+            "entry_type": (topics.get(entry_id) or {}).get("entry_type") or "",
+            "count": count,
+            "last_ts": entry_last.get(entry_id, ""),
+        }
+        for entry_id, count in entry_counter.most_common(20)
+    ]
+
+    recent = [
+        {
+            "ts": e["ts"],
+            "session_id": e["session_id"],
+            "turn": e["turn"],
+            "query": e["query"],
+            "keywords": _loads_list(e["keywords"]),
+            "cache_hit": bool(e["cache_hit"]),
+            "matched_count": e["matched_count"],
+            "injected": bool(e["injected"]),
+            "injected_chars": e["injected_chars"],
+            "reason": e["reason"],
+        }
+        for e in events[:40]
+    ]
+
+    elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
+    return {
+        "agents": agents,
+        "recall": {
+            "summary": {
+                "turns": turns,
+                "injected_turns": injected_turns,
+                "hit_rate": round(injected_turns / turns, 4) if turns else 0.0,
+                "cache_hits": sum(1 for e in events if e["cache_hit"]),
+                "avg_matched": round(total_matched / turns, 2) if turns else 0.0,
+                "injected_chars": sum(e["injected_chars"] for e in events),
+                "unique_keywords": len(keyword_counter),
+            },
+            "timeline": [timeline_map[b] for b in sorted(timeline_map)],
+            "top_keywords": [{"keyword": k, "count": c} for k, c in keyword_counter.most_common(30)],
+            "top_entries": top_entries,
+            "reasons": [{"reason": r, "count": c} for r, c in reason_counter.most_common()],
+            "recent": recent,
+        },
+        "meta": {
+            "db_path": db_path,
+            "range": time_range,
+            "cutoff": cutoff,
+            "query_time_ms": elapsed_ms,
+        },
+    }
+
+
 # ── Standard entry point (query data for frontend) ──
 
 
@@ -175,15 +381,34 @@ def query_data(project_root: str, params: dict) -> dict:
         category (str, optional)  – filter by category
         limit   (int, optional)   – max rows (default 200)
         offset  (int, optional)   – pagination offset (default 0)
+        dataset (str, optional)   – "entries" (default) or "recall"
+        range   (str, optional)   – recall window: 1h/6h/24h/7d/30d/all (default all)
 
     Returns:
-        {"agents": [...], "memories": [...], "total": N, "meta": {...}}
+        dataset="entries": {"agents": [...], "memories": [...], "total": N, "meta": {...}}
+        dataset="recall":  {"agents": [...], "recall": {...}, "meta": {...}}
     """
     t0 = time.monotonic()
     agent_id = params.get("agent_id", "").strip()
 
     # Always include agent list (for the dropdown selector)
     agents = _list_agents(project_root)
+
+    if params.get("dataset") == "recall":
+        if not agent_id:
+            return {
+                "agents": agents,
+                "recall": _empty_recall(),
+                "meta": {"error": "agent_id is required", "query_time_ms": 0},
+            }
+        recall_dir = _find_agent_dir(project_root, agent_id)
+        if not recall_dir:
+            return {
+                "agents": agents,
+                "recall": _empty_recall(),
+                "meta": {"error": f"Agent '{agent_id}' not found", "query_time_ms": 0},
+            }
+        return query_recall(recall_dir, agents, params)
 
     if not agent_id:
         return {
@@ -262,6 +487,13 @@ def query_data(project_root: str, params: dict) -> dict:
         memories = [_row_to_dict(r) for r in rows]
     finally:
         conn.close()
+
+    # Attach per-entry recall heat (0 when the recall log is absent).
+    heat = _recall_heat(agent_dir)
+    for memory in memories:
+        slot = heat.get(memory["id"])
+        memory["recall_count"] = slot["count"] if slot else 0
+        memory["last_recalled_at"] = slot["last_ts"] if slot else ""
 
     elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
 

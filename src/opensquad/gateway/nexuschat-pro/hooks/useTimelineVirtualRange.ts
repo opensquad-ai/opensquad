@@ -1,4 +1,4 @@
-import { type RefObject, useEffect, useState } from 'react';
+import { type RefObject, useEffect, useLayoutEffect, useRef, useState } from 'react';
 
 export const DEFAULT_ESTIMATE = 96;
 export const DEFAULT_OVERSCAN = 14;
@@ -10,6 +10,8 @@ export const WINDOW_AFTER = 80;
 export const FULL_MOUNT_WHILE_SCROLLING = 240;
 /** Rows kept mounted while stick-to-bottom follow is active. */
 export const FOLLOW_TAIL = 48;
+/** Maximum ordinary window, excluding the always-mounted streaming tail. */
+export const LONG_SESSION_WINDOW = 128;
 
 export type VirtualRange = { start: number; end: number };
 
@@ -59,18 +61,53 @@ export function nextTimelineRange(opts: {
     const next = fullTimelineRange(opts.count);
     return opts.prev.start === next.start && opts.prev.end === next.end ? opts.prev : next;
   }
-  if (opts.scrolling) {
-    if (opts.count <= fullMountLimit) {
-      const next = fullTimelineRange(opts.count);
-      return opts.prev.start === next.start && opts.prev.end === next.end ? opts.prev : next;
+  const { count, prev } = opts;
+  if (count > fullMountLimit) {
+    if (!opts.unpin) {
+      const next = tailTimelineRange(count);
+      return prev.start === next.start && prev.end === next.end ? prev : next;
     }
-    return opts.prev;
+    const first = Math.max(0, Math.min(count - 1, opts.visStart));
+    const last = Math.min(count - 1, Math.max(first, opts.visEnd));
+    const size = Math.min(count, Math.max(LONG_SESSION_WINDOW, last - first + 1));
+    // Leave the DOM alone until the viewport (including overscan) leaves it.
+    if (prev.start <= first && prev.end >= last && prev.end < count &&
+        prev.end - prev.start + 1 <= size) return prev;
+    const start = Math.max(0, Math.min(count - size, Math.floor((first + last + 1 - size) / 2)));
+    return { start, end: start + size - 1 };
+  }
+  if (opts.scrolling) {
+    const next = fullTimelineRange(count);
+    return prev.start === next.start && prev.end === next.end ? prev : next;
   }
   if (!opts.unpin) {
-    const next = { start: opts.prev.start, end: opts.count - 1 };
-    return opts.prev.start === next.start && opts.prev.end === next.end ? opts.prev : next;
+    const next = { start: Math.min(prev.start, count - 1), end: count - 1 };
+    return prev.start === next.start && prev.end === next.end ? prev : next;
   }
   return expandTimelineRange(opts.prev, opts.visStart, opts.visEnd, opts.count);
+}
+
+type ScrollAnchor = { index: number; top: number };
+
+/**
+ * Markdown, tool folds and hidden rows have very different heights. Locate the
+ * first visible row in the mounted window. A scrollbar drag may land entirely
+ * in a spacer, in which case its own top is the origin for the estimate.
+ */
+function visibleAnchor(el: HTMLElement, estimatePx: number): ScrollAnchor | null {
+  const top = el.getBoundingClientRect().top;
+  const items = el.querySelectorAll<HTMLElement>('[data-timeline-index], [data-virtual-start]');
+  for (const item of items) {
+    const rect = item.getBoundingClientRect();
+    if (rect.bottom <= top || !rect.height) continue;
+    if (rect.top >= top + el.clientHeight) break;
+    if (item.dataset.virtualStart !== undefined) {
+      const offset = Math.max(0, Math.floor((top - rect.top) / estimatePx));
+      return { index: Number(item.dataset.virtualStart) + offset, top: rect.top + offset * estimatePx };
+    }
+    return { index: Number(item.dataset.timelineIndex), top: rect.top };
+  }
+  return null;
 }
 
 /**
@@ -95,6 +132,32 @@ export function useTimelineVirtualRange(
     count <= WINDOW_AFTER ? fullTimelineRange(count) : tailTimelineRange(count),
   );
 
+  const rangeRef = useRef(range);
+  const anchorRef = useRef<ScrollAnchor | 'tail' | null>(null);
+
+  useLayoutEffect(() => {
+    rangeRef.current = range;
+    const anchor = anchorRef.current;
+    anchorRef.current = null;
+    const el = scrollRef.current;
+    if (!anchor || !el) return;
+    if (anchor === 'tail') {
+      // A thumb jump to the bottom can replace a tall spacer with real rows
+      // while normal scroll-follow is suspended for the drag.
+      if (!unpinRef?.current) el.scrollTop = el.scrollHeight;
+      return;
+    }
+    const rows = el.querySelectorAll<HTMLElement>('[data-timeline-index]');
+    for (const row of rows) {
+      // A prompt or merged workflow may not have a visible row of its own.
+      const index = Number(row.dataset.timelineIndex);
+      if (index < anchor.index) continue;
+      if (index > range.end && anchor.index < range.end) break;
+      el.scrollTop += row.getBoundingClientRect().top - anchor.top;
+      break;
+    }
+  }, [range, scrollRef, unpinRef]);
+
   useEffect(() => {
     if (count <= WINDOW_AFTER) {
       setRange(fullTimelineRange(count));
@@ -110,18 +173,21 @@ export function useTimelineVirtualRange(
     const update = () => {
       const top = el.scrollTop;
       const h = el.clientHeight || 600;
-      const visStart = Math.max(0, Math.floor(top / estimatePx) - overscan);
-      const visEnd = Math.min(count - 1, Math.ceil((top + h) / estimatePx) + overscan);
-      setRange((prev) =>
-        nextTimelineRange({
-          count,
-          prev,
-          scrolling: !!scrollingRef?.current,
-          unpin: !!unpinRef?.current,
-          visStart,
-          visEnd,
-        }),
-      );
+      const unpin = unpinRef?.current ?? (el.scrollHeight - top - h > 80);
+      const anchor = count > FULL_MOUNT_WHILE_SCROLLING && unpin ? visibleAnchor(el, estimatePx) : null;
+      const first = anchor?.index ?? Math.floor(top / estimatePx);
+      const prev = rangeRef.current;
+      const next = nextTimelineRange({
+        count,
+        prev,
+        scrolling: !!scrollingRef?.current,
+        unpin,
+        visStart: Math.max(0, first - overscan),
+        visEnd: Math.min(count - 1, first + Math.ceil(h / estimatePx) + overscan),
+      });
+      if (next === prev) return;
+      anchorRef.current = !unpin && count > FULL_MOUNT_WHILE_SCROLLING ? 'tail' : anchor;
+      setRange(next);
     };
 
     const onScroll = () => {
@@ -138,9 +204,12 @@ export function useTimelineVirtualRange(
     };
 
     update();
+    const resize = new ResizeObserver(onScroll);
+    resize.observe(el);
     el.addEventListener('scroll', onScroll, { passive: true });
     el.addEventListener('pointerdown', onPointerDown);
     return () => {
+      resize.disconnect();
       el.removeEventListener('scroll', onScroll);
       el.removeEventListener('pointerdown', onPointerDown);
       if (raf) cancelAnimationFrame(raf);

@@ -134,3 +134,105 @@ def test_the_launcher_dispatches_every_browser_op():
     for op in ("open", "navigate", "back", "click", "type", "press", "snapshot", "screenshot", "frame", "close"):
         assert f"/browser/{op}" in base, op
         assert f"_handle_browser_{op}" in filesystem, op
+
+
+def test_shared_browser_is_in_the_default_tool_set_and_keeps_the_cdp_endpoint_private():
+    from opensquad.registry import ToolRegistry
+
+    registry = ToolRegistry()
+    registry.register(bt, "browser")
+    tools = {d["function"]["name"]: d["function"] for d in registry.generate_openai_tools("high")}
+    for op in ("open", "navigate", "snapshot", "screenshot", "scroll", "select", "wait", "tabs"):
+        assert "browser__browser_" + op in tools
+    for op in ("type", "click", "press"):
+        assert "ref" in tools["browser__browser_" + op]["parameters"]["properties"]
+    assert not any("cdp_endpoint" in key for key in tools)
+    hidden = ToolRegistry()
+    hidden.register(bt, "browser", level="hidden")
+    assert not any(t["function"]["name"].startswith("browser__") for t in hidden.generate_openai_tools("high"))
+
+
+def test_screenshot_is_image_data_and_not_a_base64_text_dump(calls, tmp_path, monkeypatch):
+    from opensquad._runner._result_formatter import format_result_for_llm
+
+    monkeypatch.setattr("opensquad.input_hub.input_hub", SimpleNamespace(agent_dir=str(tmp_path)))
+    result = bt.browser_screenshot()
+    assert result["__mcp_multimodal__"] and "png" not in result
+    assert result["images"] == [{"mimeType": "image/png", "data": TINY_PNG}]
+    assert TINY_PNG not in format_result_for_llm(result)
+    assert str(tmp_path) in format_result_for_llm(result)
+
+
+def test_detaching_or_losing_a_panel_keeps_automation_paused(monkeypatch):
+    from opensquad import browser_control as bc
+
+    clock = [1000.0]
+    monkeypatch.setattr(bc, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    guard = bc.BrowserControl()
+    first, second = "x" * 32, "y" * 32
+    guard.take(first)
+    clock[0] += guard.OWNER_TTL - 1
+    assert not guard.status(second)["available"]
+    clock[0] += 2
+    assert guard.status(second)["available"]
+    with pytest.raises(bc.ControlError, match="taken control"):
+        guard.check_agent(reading=True)
+    guard.take(second)
+    with pytest.raises(bc.ControlError):
+        guard.release(first)
+    guard.release(second, detach=True)
+    assert guard.status()["available"] and guard.status()["paused"]
+    guard.take(first)
+    guard.release(first)
+    assert guard.needs_review
+    with pytest.raises(bc.ControlError, match="handed back"):
+        guard.check_agent()
+
+
+def test_shared_mcp_cannot_bypass_handoff_and_follows_the_selected_tab(monkeypatch):
+    import asyncio
+
+    from opensquad.browser_control import BrowserControl, ControlError
+    from opensquad.tools.mcp_adapter import MCPAdapter
+
+    guard = BrowserControl()
+    shared = []
+    plugin_calls = []
+
+    def request(operation, **kwargs):
+        assert operation == "plugin"
+        shared.append(kwargs)
+        if kwargs["op"] == "begin":
+            try:
+                key = guard.begin_plugin(reading=kwargs["reading"], timeout=kwargs["timeout"])
+            except ControlError as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": True, "reservation": key, "index": 1, "tab_count": 2}
+        return {"ok": guard.end_plugin(kwargs["reservation"], reviewed=kwargs.get("reviewed", False))}
+
+    async def call_tool(name, arguments, **kwargs):
+        plugin_calls.append((name, arguments))
+        with pytest.raises(ControlError, match="still running"):
+            guard.take("z" * 32)
+        return SimpleNamespace(isError=False, content=[SimpleNamespace(text="ok")])
+
+    monkeypatch.setattr(bt, "_call", request)
+    adapter = MCPAdapter()
+    adapter._sessions["playwright"] = SimpleNamespace(call_tool=call_tool)
+    adapter._shared_browsers.add("playwright")
+    owner = "x" * 32
+
+    async def run():
+        guard.take(owner)
+        assert "taken control" in await adapter.call_tool_async("mcp__playwright__browser_snapshot", {})
+        guard.release(owner)
+        assert "handed back" in await adapter.call_tool_async("mcp__playwright__browser_click", {})
+        assert not plugin_calls
+        assert await adapter.call_tool_async("mcp__playwright__browser_snapshot", {}) == "ok"
+        assert plugin_calls == [("browser_tabs", {"action": "select", "index": 1}), ("browser_snapshot", {})]
+        assert not guard.needs_review
+        assert await adapter.call_tool_async("mcp__playwright__browser_tabs", {"action": "select", "index": 0}) == "ok"
+        assert shared[-1]["index"] == 0
+        guard.take(owner)
+
+    asyncio.run(run())

@@ -76,3 +76,44 @@ def should_check_for_updates(version: str) -> tuple[bool, Channel, str | None]:
             f"notifications."
         ),
     )
+
+
+def _checkout_version() -> str | None:
+    """An editable install may still carry metadata from an older checkout."""
+    from pathlib import Path
+
+    import tomllib
+
+    source = Path(__file__).resolve()
+    if source.parents[2].name != "src":
+        return None
+    try:
+        with (source.parents[3] / "pyproject.toml").open("rb") as stream:
+            project = tomllib.load(stream)["project"]
+        version = project["version"]
+        if project["name"] == "opensquad" and isinstance(version, str) and version.strip():
+            return version.strip()
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
+def running_version() -> str:
+    """Use the current checkout in development, package metadata in an installation."""
+    source = _checkout_version()
+    if source:
+        return source
+    try:
+        from importlib.metadata import version
+
+        installed = version("opensquad")
+        if installed and installed not in ("0.0.0", "unknown"):
+            return installed
+    except Exception:
+        pass
+    try:
+        from opensquad import __version__
+
+        return __version__ or "unknown"
+    except ImportError:
+        return "unknown"

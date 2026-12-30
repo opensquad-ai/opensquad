@@ -92,6 +92,7 @@ const ROOT = path.resolve(__dirname, '..');
 const read = (rel: string) => fs.readFileSync(path.join(ROOT, rel), 'utf8');
 
 const COMPOSER = read(path.join('components', 'ai-chat', 'AgentWebComposer.tsx'));
+const PAGE = read(path.join('components', 'AIChatPage.tsx'));
 const MENU = read(path.join('components', 'ai-chat', 'MobileComposerMenu.tsx'));
 const CSS = read('index.css');
 const MATCH_MEDIA = read(path.join('hooks', 'useMatchMedia.ts'));
@@ -281,5 +282,61 @@ describe('narrow-viewport composer layout guard', () => {
       'useIsCompactAgentWeb no longer switches at 767px, so the toolbar collapses ' +
         'and the compact layout no longer flip together',
     ).toMatch(/useIsCompactAgentWeb[\s\S]{0,160}max-width:\s*767px/);
+  });
+
+  it('R7: the model list is vendor → models, the same two levels as desktop', () => {
+    // A flat list was unusable on a phone: 661 cards in one column, and the only
+    // vendor signal was a 76px truncated suffix on each row. Reported as
+    // "移动端模型切换怎么看不到配置的模型厂商列表那种二级展开".
+    expect(MENU, 'the vendor grouping is gone — the panel is a flat card list again').not.toMatch(
+      /modelCards\.map\(/,
+    );
+    // Same key the desktop SoloModelPicker buckets by, so both pickers agree.
+    expect(MENU, 'the vendor key drifted from the desktop picker').toContain(
+      "const key = card.provider?.trim() || '';",
+    );
+    expect(MENU, 'groups are no longer rendered as a list of vendors').toContain(
+      'modelGroups.map((group) => {',
+    );
+    expect(MENU, 'the vendor row no longer toggles its bucket').toMatch(
+      /setExpandedVendor\(expanded \? null : group\.vendor\)/,
+    );
+    // Collapsed vendors must not paint their models — that IS the flat list.
+    expect(MENU, 'models are rendered regardless of the expanded vendor').toMatch(
+      /\{expanded \? \(\s*\n\s*<div className="pl-3">/,
+    );
+    // Opening the panel starts on the vendor that owns the current model.
+    expect(MENU, 'the panel no longer opens on the selected vendor').toMatch(
+      /const selected = modelCards\.find\(isSelectedCard\);[\s\S]{0,120}setExpandedVendor\(key \?\? null\);/,
+    );
+    // Picking a model still goes through the composer's switch path.
+    expect(MENU, 'picking a model no longer switches it').toMatch(
+      /if \(!selected\) onSelectModel\(card\.name\);\s*\n\s*setOpen\(false\);/,
+    );
+  });
+
+  it('R8: Stop vs Send follows the session, never the agent', () => {
+    // Reported 2026-10-31: with a turn running in another session, opening a new
+    // chat showed the red Stop on the empty landing — `isSessionBusy('')` falls
+    // back to the agent-wide flag, and pressing it stops every session.
+    // The prop may be formatted across lines, so match the shape, not the line.
+    expect(PAGE, 'the composer busy prop no longer asks about THIS session').toMatch(
+      /busy=\{\s*isSessionRowBusy\(\{/,
+    );
+    expect(PAGE, 'the agent-wide busy fallback is back on the composer button').not.toMatch(
+      /busy=\{\s*isSessionBusy\(/,
+    );
+
+    // Two sources are not enough: a turn started from a group message or the
+    // other device lands in neither `busy_sessions` nor the local stream set,
+    // so the Stop button disappeared while a tool card said "STATUS Running…".
+    // The rendered timeline is per-session evidence that exists everywhere.
+    expect(PAGE, 'the timeline no longer feeds the composer busy state').toMatch(
+      /timelineHasOpenTurn\(\s*flattenArchivedSections\(\s*liveTimelinesBySession\[sessionId\]/,
+    );
+    // …but a dead agent must not look busy: pressing Stop then does nothing.
+    expect(PAGE, "the disconnected guard was dropped from the timeline evidence").toMatch(
+      /agentStatus !== 'disconnected'\s*&&\s*timelineHasOpenTurn\(/,
+    );
   });
 });

@@ -4,7 +4,7 @@ Pydantic data model definitions
 
 from datetime import datetime, timezone
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 # Beijing time timestamp (milliseconds) — DEPRECATED: returns UTC ms to match models.beijing_timestamp().
@@ -43,8 +43,7 @@ class UserResponse(UserBase):
     created_at: datetime | None = None
     last_seen: datetime | None = None
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class AttachmentBase(BaseModel):
@@ -63,8 +62,7 @@ class AttachmentResponse(AttachmentBase):
     id: str
     message_id: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class MessageBase(BaseModel):
@@ -90,6 +88,7 @@ class MessageResponse(MessageBase):
     sender_id: str
     group_id: str
     timestamp: int | datetime  # Supports millisecond timestamp or datetime
+    timestamp_us: int | None = None
     sender_name: str | None = None  # Display name (REST history + WS)
     reply_to_id: str | None = None
     is_pinned: bool = False
@@ -100,8 +99,7 @@ class MessageResponse(MessageBase):
     mentions: list[str] | None = []
     attachments: list[AttachmentResponse] = []
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class GroupBase(BaseModel):
@@ -146,8 +144,7 @@ class GroupResponse(GroupBase):
     created_at: datetime
     created_by: str
 
-    class Config:
-        from_attributes = True
+    model_config = ConfigDict(from_attributes=True)
 
 
 class GroupListItem(BaseModel):

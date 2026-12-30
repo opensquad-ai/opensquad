@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import difflib
+import logging
 import time as _time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -39,13 +41,33 @@ class TurnLifecycle:
 
     async def build_prompt_setup(self) -> PromptSetupResult:
         t0 = _time.perf_counter()
+        chat_api = getattr(self.runner, "chat_api", None)
+        previous = chat_api.get_system_prompt() if chat_api is not None else ""
         final, dynamic_prefix, llm_params, is_changed = await self.runner._context_builder.build(
+            chat_api=chat_api,
+            current_channel=getattr(self.runner, "_current_channel", ""),
             last_user_input=self.runner._last_user_input,
             current_input_source=self.runner._current_input_source,
             current_turn=self.runner._current_turn,
             current_round=self.runner._current_round,
         )
-        diff_lines = self.runner._build_prompt_diff(final, is_changed)
+        custom_diff = getattr(self.runner, "_build_prompt_diff", None)
+        diff_lines: list[str] = []
+        if callable(custom_diff):
+            diff_lines = custom_diff(final, is_changed)
+        elif is_changed:
+            try:
+                diff_lines = list(
+                    difflib.unified_diff(
+                        (previous or "").splitlines(keepends=True),
+                        final.splitlines(keepends=True),
+                        fromfile="old prompt",
+                        tofile="new prompt",
+                        lineterm="",
+                    )
+                )
+            except Exception:
+                logging.getLogger(__name__).warning("Cannot compute prompt diff", exc_info=True)
         should_emit_prompt = (not self.runner._context_builder.has_prompt_snapshot) or is_changed
         prompt_payload = {
             "system_prompt": final,
@@ -72,7 +94,9 @@ class TurnLifecycle:
             prompt_payload=prompt_payload,
         )
 
-    async def apply_prompt_setup(self, emit: Callable[[str, Any], Awaitable[None]]) -> PromptSetupResult:
+    async def apply_prompt_setup(
+        self, emit: Callable[[str, Any], Awaitable[None]], *, session_manager: Callable[[], Any] | None = None
+    ) -> PromptSetupResult:
         result = await self.build_prompt_setup()
         self.runner._current_tools = result.tools
         self.runner._current_tool_choice = result.tool_choice
@@ -80,7 +104,8 @@ class TurnLifecycle:
 
         if result.should_emit_prompt:
             await emit("prompt_update", result.prompt_payload)
-            self.runner._session_manager.add_event(
+            manager = session_manager() if session_manager else self.runner._session_manager
+            manager.add_event(
                 "prompt_update",
                 result.prompt_payload,
                 turn_id=self.runner._current_turn,

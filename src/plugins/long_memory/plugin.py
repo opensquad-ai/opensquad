@@ -36,7 +36,12 @@ logger = logging.getLogger(__name__)
         "token_budget": {
             "type": "integer",
             "default": 3000,
-            "description": "Maximum token count for memory injected into the prompt per conversation turn. Higher values recall more information but consume more context window.",
+            "description": "Maximum token count for an explicit memory_query result. Higher values return more detail but consume more context window.",
+        },
+        "auto_recall_token_budget": {
+            "type": "integer",
+            "default": 600,
+            "description": "Maximum token count for the automatic per-turn recall injection. Much tighter than memory_query on purpose: the recalled tail is filler. At roughly 140 tokens per entry this fits about four entries.",
         },
         "window_size": {
             "type": "integer",
@@ -100,13 +105,16 @@ class LongMemoryPlugin(Plugin):
             if mm is not None:
                 # ---- MemoryManager parameters (take effect immediately) ----
                 mm._token_budget = int(cfg.get("token_budget", 3000))
+                mm._auto_recall_token_budget = int(cfg.get("auto_recall_token_budget", 600))
                 mm._window_size = int(cfg.get("window_size", 5))
                 mm._context_depth = int(cfg.get("context_depth", 4))
                 mm._cache_ttl = int(cfg.get("cache_ttl", 8))
 
                 logger.info(
                     f"[LongMemoryPlugin] MemoryManager updated — "
-                    f"token_budget={mm._token_budget}, window_size={mm._window_size}, "
+                    f"token_budget={mm._token_budget}, "
+                    f"auto_recall_token_budget={mm._auto_recall_token_budget}, "
+                    f"window_size={mm._window_size}, "
                     f"context_depth={mm._context_depth}, cache_ttl={mm._cache_ttl}"
                 )
 

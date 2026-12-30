@@ -121,6 +121,29 @@ describe('cache split', () => {
     expect(text).toContain('输出2.5K'); // 2 500 output — not the 12.5K total
   });
 
+  it('explains a flat 0% instead of leaving it looking broken', () => {
+    // Measured on a local relay (trae2api-web): usage is reported, the cache
+    // field is always 0. A bare 0.0% reads as a broken counter, so the panel
+    // says out loud that the breakdown may simply not be reported.
+    const zero = openPanel({
+      ...BASE,
+      session: { total_tokens: 12_100_000, input_tokens: 12_100_000, cache_read_tokens: 0 },
+    });
+    expect(zero).toContain('缓存命中率0.0%');
+    expect(zero).toContain('未记录到缓存命中');
+    expect(container.querySelector('[data-testid="cache-hit-unreported"]')).toBeTruthy();
+  });
+
+  it('says nothing extra when hits were actually reported', () => {
+    const text = openPanel({
+      ...BASE,
+      session: { input_tokens: 10_000, cache_read_tokens: 8_810 },
+    });
+    expect(text).toContain('缓存命中率88.1%');
+    expect(text).not.toContain('未记录到缓存命中');
+    expect(container.querySelector('[data-testid="cache-hit-unreported"]')).toBeNull();
+  });
+
   it('derives the miss half when an older payload has no cache_miss_tokens', () => {
     const text = openPanel({
       ...BASE,

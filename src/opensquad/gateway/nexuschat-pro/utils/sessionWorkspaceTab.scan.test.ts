@@ -160,13 +160,29 @@ describe('R4 — a sidebar click reveals the session’s own project', () => {
 });
 
 describe('R5 — a folder-scoped new session follows its folder', () => {
-  it('files the draft tab under the workspace owning boundPath', () => {
+  it('carries boundPath into the new session and files its tab there', () => {
+    // The draft-reuse branch is gone: an empty draft is abandoned so 「新建」
+    // always mints. Every new session now reaches the pending-tab effect below,
+    // and a folder-scoped one reaches it through pendingProjectPathRef — that is
+    // what puts the folder on the session meta the effect resolves the owner
+    // from. Drop either half and the tab lands under whatever workspace was
+    // active, while the folder it actually works in never opens.
+    const at = AICHAT_FLAT.indexOf('const handleNewSession =');
+    expect(at, 'handleNewSession is gone').toBeGreaterThan(-1);
+    const create = AICHAT_FLAT.slice(at, at + 6000);
+    expect(create, 'the window no longer covers the rotation decision').toContain('rotateByAbandon');
+    expect(create, 'a folder-scoped new session stopped carrying boundPath').toContain(
+      'pendingProjectPathRef.current = boundPath;',
+    );
     const draft = between(
       AICHAT_FLAT,
-      'const ownerId = (boundPath',
-      "{ kind: 'session', id: draftSid }",
+      'if (!pendingOpenSessionTabRef.current) return;',
+      "{ kind: 'session', id: currentSessionId }",
     );
-    expect(draft).toContain('resolveSessionWorkspaceId(wsSnap.workspaces, { projectPath: boundPath })');
+    expect(draft, 'the tab is no longer filed by the session\'s own workspace').toContain(
+      'getSessionMeta(agentId, currentSessionId)',
+    );
+    expect(draft).toContain('resolveSessionWorkspaceId(');
     expect(draft).toContain('openWorkspaceTab(agentId, ownerId)');
   });
 });

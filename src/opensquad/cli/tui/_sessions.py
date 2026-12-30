@@ -9,7 +9,6 @@ from textual.widgets import Static
 
 from opensquad.cli.tui._host import TuiHost
 from opensquad.cli.tui.i18n import t
-from opensquad.cli.tui.selectable_rich_log import SelectableRichLog as RichLog
 
 
 class SessionsMixin(TuiHost):
@@ -25,7 +24,7 @@ class SessionsMixin(TuiHost):
                 self._switch_session_ref(args[0])
                 return
             self.begin_wait("Loading sessions…")
-            self._fetch_and_show_sessions()
+            self._fetch_and_show_sessions(self.agent)
             return
 
         if name == "new":
@@ -36,6 +35,13 @@ class SessionsMixin(TuiHost):
             self._bootstrap_agent(self.agent, then_new=True)
             return
 
+        if name == "stop" and self._queue_paused and not self._sending:
+            self._send_queue.clear()
+            self._queue_paused = False
+            self._hold_queue_after_stop = False
+            self.log_line(t("queue_cleared"), style="system")
+            self._refresh_chrome()
+            return
         if not self.bridge or not getattr(self.bridge, "is_open", False):
             self.log_line("Agent offline — /start then retry", style="error")
             return
@@ -44,9 +50,8 @@ class SessionsMixin(TuiHost):
                 nq = len(self._send_queue)
                 self._send_queue.clear()
                 self._hold_queue_after_stop = False
-                self.bridge.send_command("stop_task", {"all": True})
-                self.bridge.turn_done()
-                self._sending = False
+                self._queue_paused = False
+                self._stop_current_turn()
                 self.log_line(
                     "stop requested" + (f" · cleared {nq} queued" if nq else ""),
                     style="system",
@@ -67,13 +72,14 @@ class SessionsMixin(TuiHost):
             return self.agent or ""
 
     @work(thread=True, group="session-list")
-    def _fetch_and_show_sessions(self) -> None:
+    def _fetch_and_show_sessions(self, agent: str) -> None:
         try:
             key = self._agent_session_key()
             data = self.client.ai_web_get(f"agent-sessions/{key}/list", timeout=20)
             sessions = list(data.get("sessions") or [])
             current = data.get("current_session_id")
-            self.call_from_thread(lambda: self._show_sessions_as_nav(sessions, current))
+            if self.agent == agent:
+                self.call_from_thread(lambda: self._show_sessions_as_nav(sessions, current))
         except Exception as e:
             self.log_line(str(e), style="error")
             self.log_line(
@@ -86,7 +92,7 @@ class SessionsMixin(TuiHost):
     def _show_sessions_as_nav(self, sessions: list[dict], current_id: str | None) -> None:
         from opensquad.cli.tui.nav_menus import build_session_menu
 
-        self._session_current_id = current_id
+        current_id = self._session_current_id or current_id
         self._session_pick_items = sessions  # keep for /session <n>
         title, items = build_session_menu(sessions, current_id, self.agent)
         self._push_nav(title, items, replace=True)
@@ -117,7 +123,8 @@ class SessionsMixin(TuiHost):
             title = (s.get("title") or "(untitled)").replace("\n", " ")
             if len(title) > 36:
                 title = title[:35] + "…"
-            mark = "*" if (s.get("current") or sid == self._session_current_id) else " "
+            selected = sid == self._session_current_id if self._session_current_id else s.get("current")
+            mark = "*" if selected else " "
             row = f" [{i + 1}]{mark} {sid[:14]:<14}  {title}"
             if i == idx:
                 lines.append(f"[bold black on #f59e0b]{self._escape_markup(row)}[/]")
@@ -159,7 +166,7 @@ class SessionsMixin(TuiHost):
         ref = (ref or "").strip()
         if not ref:
             return
-        if self._session_pick_items and ref.isdigit():
+        if self._session_pick_items and ref.isdecimal() and len(ref) <= 8:
             n = int(ref)
             if 1 <= n <= len(self._session_pick_items):
                 s = self._session_pick_items[n - 1]
@@ -168,25 +175,27 @@ class SessionsMixin(TuiHost):
                 return
         # Fetch list then resolve
         self.begin_wait("Resolving session…")
-        self._resolve_and_switch(ref)
+        self._resolve_and_switch(ref, self.agent)
 
     @work(thread=True, group="session-switch")
-    def _resolve_and_switch(self, ref: str) -> None:
+    def _resolve_and_switch(self, ref: str, agent: str) -> None:
         try:
             key = self._agent_session_key()
             data = self.client.ai_web_get(f"agent-sessions/{key}/list", timeout=20)
             sessions = list(data.get("sessions") or [])
-            target = None
-            if ref.isdigit():
+            if self.agent != agent:
+                return
+            target = next((s for s in sessions if str(s.get("id") or "") == ref), None)
+            if target is None and ref.isdecimal() and len(ref) <= 8:
                 n = int(ref)
                 if 1 <= n <= len(sessions):
                     target = sessions[n - 1]
             if target is None:
-                for s in sessions:
-                    sid = str(s.get("id") or "")
-                    if sid == ref or sid.startswith(ref):
-                        target = s
-                        break
+                matches = [s for s in sessions if str(s.get("id") or "").startswith(ref)]
+                if len(matches) > 1:
+                    self.log_line(t("session_ambiguous"), style="error")
+                    return
+                target = matches[0] if matches else None
             if not target:
                 self.log_line(f"Session not found: {ref}", style="error")
                 return
@@ -199,23 +208,21 @@ class SessionsMixin(TuiHost):
             self.end_wait()
 
     def _switch_session(self, sid: str, title: str = "") -> None:
-        if not sid:
+        if not sid or self._busy_switching():
             return
         if not self.bridge or not getattr(self.bridge, "is_open", False):
             self.log_line("Agent offline — /start then /session", style="error")
             return
         self.log_line(f"Switching → {title or sid}", style="system")
         self.begin_wait("Switching session…")
+        self._booting = True
         self._do_switch_session(sid, title)
 
     @work(thread=True, group="session-switch")
     def _do_switch_session(self, sid: str, title: str) -> None:
         try:
             assert self.bridge is not None
-            self.bridge.send_command(
-                "switch_and_reply",
-                {"session_id": sid, "content": ""},
-            )
+            bridge = self.bridge
             key = self._agent_session_key()
             hist = None
             try:
@@ -226,26 +233,26 @@ class SessionsMixin(TuiHost):
                 )
             except Exception:
                 hist = None
-            session = (hist or {}).get("session") if isinstance(hist, dict) else hist
+            session = hist.get("session", hist) if isinstance(hist, dict) else hist
+            if self.bridge is not bridge:
+                return
+            bridge.watch_session(sid)
             self.call_from_thread(lambda: self._render_switched_session(sid, title, session))
         except Exception as e:
             self.log_line(f"switch failed: {e}", style="error")
         finally:
             self.end_wait()
-            self.call_from_thread(self._focus_input)
+            self.call_from_thread(self._after_boot, self._session_current_id == sid)
 
     def _render_switched_session(self, sid: str, title: str, session: Any) -> None:
-        try:
-            log = self.query_one("#chat-log", RichLog)
-            log.clear()
-        except Exception:
-            pass
+        self._reset_session_view()
         self._session_current_id = sid
+        self._needs_new_session = False
         self._chat_write(
-            f"[bold #e6edf3]Session[/]  {self._escape_markup(title or sid)}  [dim]{sid}[/]",
+            f"[bold #e6edf3]Session[/]  {self._escape_markup(title or sid)}  [dim]{self._escape_markup(sid)}[/]",
             follow=True,
         )
-        msgs = []
+        msgs: list[Any] = []
         if isinstance(session, dict):
             msgs = session.get("messages") or []
         shown = 0
@@ -275,7 +282,7 @@ class SessionsMixin(TuiHost):
                 self.log_line(text, style="system")
             shown += 1
         self.log_line(
-            f"Switched session ({shown} recent messages). Continue chatting.",
+            t("session_loaded", n=shown) if isinstance(session, dict) else t("session_history_failed"),
             style="system",
         )
         self._refresh_chrome()

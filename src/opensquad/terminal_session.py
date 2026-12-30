@@ -27,6 +27,7 @@ import logging
 import os
 import signal
 import subprocess
+import sys
 import threading
 import uuid
 from typing import Any
@@ -134,7 +135,10 @@ def _console_encoding(kind: str) -> str:
     """The encoding this shell speaks on Windows; UTF-8 everywhere else."""
     if os.name != "nt":
         return "utf-8"
-    if kind in ("cmd", "powershell", "pwsh"):
+    if kind == "cmd":
+        # A private cmd console starts in the OEM code page, even under -X utf8.
+        return "oem"
+    if kind in ("powershell", "pwsh"):
         import locale
 
         try:
@@ -142,6 +146,39 @@ def _console_encoding(kind: str) -> str:
         except Exception:
             return "cp936"
     return "utf-8"
+
+
+def _interrupt_private_cmd(pid: int) -> None:
+    """Send Ctrl+Break from inside cmd's private console.
+
+    Windows delivers GenerateConsoleCtrlEvent only within a shared console.
+    Attaching the launcher itself would disrupt every other terminal, so the
+    short-lived helper attaches only to this child process group.
+    """
+    if sys.platform != "win32":
+        return
+    python = sys.executable
+    if getattr(sys, "frozen", False):
+        from opensquad.agent_runtime import resolve_bundled_agent_python
+
+        python = resolve_bundled_agent_python() or ""
+        if not python:
+            raise RuntimeError("Agent Python is unavailable for the terminal interrupt")
+    helper = """
+import ctypes, signal, sys
+console = ctypes.windll.kernel32
+pid = int(sys.argv[1])
+console.FreeConsole()
+if not console.AttachConsole(pid) or not console.GenerateConsoleCtrlEvent(signal.CTRL_BREAK_EVENT, pid):
+    raise ctypes.WinError()
+"""
+    subprocess.run(
+        [python, "-I", "-S", "-c", helper, str(pid)],
+        creationflags=subprocess.DETACHED_PROCESS,
+        capture_output=True,
+        timeout=5,
+        check=True,
+    )
 
 
 class TerminalSession:
@@ -194,6 +231,10 @@ class TerminalSession:
         startupinfo = None
         if os.name == "nt":  # pragma: no cover - platform specific
             creationflags = subprocess.CREATE_NEW_PROCESS_GROUP
+            if self.shell.get("kind") == "cmd":
+                # Do not inherit a host console whose input and output code pages
+                # may differ (e.g. 936 / 65001). Do not mutate that console either.
+                creationflags |= subprocess.CREATE_NO_WINDOW
             startupinfo = subprocess.STARTUPINFO()
             startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
             startupinfo.wShowWindow = subprocess.SW_HIDE
@@ -224,26 +265,8 @@ class TerminalSession:
         }
 
     def _bootstrap(self) -> None:
-        """Put the shell into a state that can be driven over a pipe.
-
-        Two Windows-specific things bit us here:
-
-        * ``cmd`` reads piped stdin in the **console code page** — GBK on a Chinese Windows — so
-          a pasted path containing 中文 arrived as `������` and the shell could not enter the
-          folder. Switching the code page to UTF-8 first is what the agent's own persistent shell
-          does, and it is the difference between a usable terminal and one that cannot cd into a
-          Chinese directory.
-        * ``cmd`` also echoes what it reads from a pipe while the panel echoes the typed line
-          itself, so without ``@echo off`` every command appears twice.
-        """
-        kind = str(self.shell.get("kind") or "")
-        if os.name != "nt":  # pragma: no cover - POSIX shells are UTF-8 already
-            return
-        if kind == "cmd":  # pragma: no cover - platform specific
-            # cmd echoes what it reads from a pipe, and the panel echoes the typed line itself,
-            # so without this every command appears twice. (No `chcp` here: switching the code
-            # page mid-stream left cmd waiting on a continuation — `More?` — and split the very
-            # next command. The session talks in the console's own code page instead.)
+        """Suppress cmd's pipe echo. The panel already renders the typed command."""
+        if os.name == "nt" and self.shell.get("kind") == "cmd":
             self.write("@echo off\r\n")
 
     def _pump(self) -> None:
@@ -303,8 +326,11 @@ class TerminalSession:
             return {"ok": False, "error": "terminal is not running"}
         pid = self.process.pid
         try:
-            if os.name == "nt":  # pragma: no cover - platform specific
-                self.process.send_signal(signal.CTRL_BREAK_EVENT)
+            if sys.platform == "win32":
+                if self.shell.get("kind") == "cmd":
+                    _interrupt_private_cmd(pid)
+                else:
+                    self.process.send_signal(signal.CTRL_BREAK_EVENT)
             else:
                 os.killpg(os.getpgid(pid), signal.SIGINT)
         except Exception as exc:  # noqa: BLE001
@@ -319,7 +345,7 @@ class TerminalSession:
             return {"ok": True, "already_closed": True}
         pid = proc.pid
         try:
-            if os.name == "nt":  # pragma: no cover - platform specific
+            if sys.platform == "win32":
                 subprocess.run(
                     ["taskkill", "/F", "/T", "/PID", str(pid)],
                     capture_output=True,

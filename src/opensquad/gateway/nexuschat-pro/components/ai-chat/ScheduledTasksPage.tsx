@@ -27,6 +27,10 @@ import { ExecWorkflowView } from './ExecWorkflowView';
 import { formatDayLabel, groupByLocalDay } from '../../utils/time';
 import { formatElapsed } from '../../utils/formatElapsed';
 import type { PaneSessionBridge } from './WorkspacePaneShell';
+import {
+  SELECT_SCHEDULED_TASK_EVENT,
+  PENDING_SCHEDULED_KEY,
+} from '../../utils/toolActionCard';
 
 type SubTab = 'new' | 'execution' | 'task';
 
@@ -85,6 +89,57 @@ export const ScheduledTasksPage: React.FC<Props> = ({ agentName, rootPath, sessi
   }, [agentName]);
 
   useEffect(() => { reload(); }, [reload]);
+
+  /**
+   * A tool-action card in the chat workflow can open this page AND select the
+   * task / run it just acted on. The tab may mount after the click, so the
+   * selection is also parked in sessionStorage and consumed here.
+   */
+  const [pendingPick, setPendingPick] = useState<{ taskId: string; execId: string } | null>(null);
+
+  useEffect(() => {
+    const take = (raw: unknown) => {
+      if (!raw || typeof raw !== 'object') return;
+      const d = raw as { taskId?: string; execId?: string };
+      const pick = { taskId: String(d.taskId || ''), execId: String(d.execId || '') };
+      if (!pick.taskId && !pick.execId) return;
+      setPendingPick(pick);
+    };
+    const onSelect = (ev: Event) => take((ev as CustomEvent).detail);
+    window.addEventListener(SELECT_SCHEDULED_TASK_EVENT, onSelect as EventListener);
+    try {
+      const parked = window.sessionStorage.getItem(PENDING_SCHEDULED_KEY);
+      if (parked) {
+        take(JSON.parse(parked));
+        window.sessionStorage.removeItem(PENDING_SCHEDULED_KEY);
+      }
+    } catch {
+      /* storage or JSON unavailable — live event path still works */
+    }
+    return () => window.removeEventListener(SELECT_SCHEDULED_TASK_EVENT, onSelect as EventListener);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingPick || loading) return;
+    const match = pendingPick.execId
+      ? executions.find((e) => e.id === pendingPick.execId)
+      : pendingPick.taskId
+        ? executions.find((e) => e.task_id === pendingPick.taskId)
+        : undefined;
+    if (match) {
+      // ExecWorkflowView renders this run's conversation — exactly what the
+      // operator asked for when clicking a scheduled-task tool call.
+      setSelExecId(match.id);
+      setSelTaskId(match.task_id || pendingPick.taskId || null);
+      setSub('execution');
+      setMobileDetail(true);
+    } else if (pendingPick.taskId) {
+      setSelTaskId(pendingPick.taskId);
+      setSub('task');
+      setMobileDetail(true);
+    }
+    setPendingPick(null);
+  }, [pendingPick, loading, executions]);
 
   // Live execution updates from Gateway (session_id bind / terminal status).
   useEffect(() => {

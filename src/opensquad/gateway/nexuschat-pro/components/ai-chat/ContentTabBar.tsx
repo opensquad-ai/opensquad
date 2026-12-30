@@ -17,6 +17,7 @@ import {
   MoreHorizontal,
   MessageSquare,
   Plus,
+  StickyNote,
   Rows2,
   Terminal,
   X,
@@ -51,15 +52,22 @@ interface ContentTabBarProps {
   canClosePane?: boolean;
   /** Open one of the pane's views (terminal, browser, …) from the overflow menu. */
   onOpenView?: (view: PaneViewId) => void;
+  /**
+   * Phone chrome: tabs + one ⋯. New session, the terminal/browser shortcuts and
+   * the split actions all need a menu here — 11 icon buttons in a 390px row was
+   * the densest strip on the page.
+   */
+  compact?: boolean;
 }
 
 function TabIcon({ kind }: { kind: ContentTab['kind'] }) {
-  if (kind === 'session') return <MessageSquare size={12} className="text-sky-500 shrink-0" />;
+  if (kind === 'session') return <MessageSquare size={13} className="text-primary shrink-0" />;
   if (kind === 'scheduled-tasks') return <Clock size={12} className="text-primary shrink-0" />;
   if (kind === 'tasks') return <ListTodo size={12} className="text-primary shrink-0" />;
+  if (kind === 'notes') return <StickyNote size={12} className="text-amber-500 shrink-0" />;
   // The two tools that live beside the files: a shell and a browser view.
   if (kind === 'terminal') return <Terminal size={12} className="text-emerald-500 shrink-0" />;
-  if (kind === 'browser') return <Globe size={12} className="text-indigo-500 shrink-0" />;
+  if (kind === 'browser') return <Globe size={13} className="text-primary shrink-0" />;
   return <FileCode2 size={12} className="text-amber-500 shrink-0" />;
 }
 
@@ -88,6 +96,7 @@ export const ContentTabBar: React.FC<ContentTabBarProps> = ({
   onClosePane,
   canClosePane = false,
   onOpenView,
+  compact = false,
 }) => {
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -181,12 +190,19 @@ export const ContentTabBar: React.FC<ContentTabBarProps> = ({
 
   return (
     <div
-      className="flex items-center gap-0.5 min-w-0 flex-1 h-9 px-1"
+      className={`flex items-center gap-0.5 min-w-0 flex-1 px-1 ${compact ? 'h-8' : 'h-9'}`}
       onDragEnter={stopPageDrag}
       onDragOver={stopPageDrag}
       onDrop={stopPageDrag}
     >
-      <div ref={rowRef} className="flex items-center gap-0.5 min-w-0 flex-1 overflow-hidden">
+      <div
+        ref={rowRef}
+        className={`flex items-center gap-0.5 min-w-0 flex-1 ${
+          compact
+            ? 'overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden'
+            : 'overflow-hidden'
+        }`}
+      >
         {displayKeys.map((key) => {
           const item = byKey.get(key);
           if (!item) return null;
@@ -334,9 +350,11 @@ export const ContentTabBar: React.FC<ContentTabBarProps> = ({
                 didDragRef.current = true;
                 onReorder(fromTab, toTab);
               }}
-              className={`group flex min-w-0 flex-1 items-center gap-1 max-w-[180px] px-1.5 sm:px-2 h-7 rounded-lg text-[11px] select-none will-change-transform cursor-default ${
+              className={`group flex min-w-0 items-center gap-1 px-1.5 rounded-lg text-[12px] select-none will-change-transform cursor-default ${
+                compact ? 'flex-none max-w-[140px] h-6' : 'flex-1 max-w-[180px] sm:px-2 h-7'
+              } ${
                 active
-                  ? 'bg-black/[0.08] dark:bg-white/15 text-textMain'
+                  ? 'bg-primary/10 text-primary font-medium'
                   : 'text-textMuted hover:bg-primary/10'
               } ${isDragging ? 'opacity-45 scale-[0.97] shadow-sm z-10' : 'opacity-100 scale-100'} ${
                 isOver ? 'ring-1 ring-primary/40 bg-primary/10' : ''
@@ -361,20 +379,28 @@ export const ContentTabBar: React.FC<ContentTabBarProps> = ({
               <button
                 type="button"
                 draggable={false}
-                className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-primary/15 transition-opacity shrink-0"
+                // 触屏没有 hover：手机上 × 必须常显，否则工具流里点开的文件标签
+                // 关不掉，也就回不到刚才的会话标签。桌面保持 hover 才浮现。
+                className={
+                  compact
+                    ? '-mr-1 flex h-6 w-6 shrink-0 items-center justify-center rounded text-textMuted/70 active:bg-primary/20'
+                    : 'opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-primary/15 transition-opacity shrink-0'
+                }
                 title={t('common.close')}
+                aria-label={t('common.close')}
                 onClick={(e) => {
                   e.stopPropagation();
                   onClose(tab);
                 }}
                 onMouseDown={(e) => e.stopPropagation()}
               >
-                <X size={11} />
+                <X size={compact ? 13 : 11} />
               </button>
             </div>
           );
         })}
       </div>
+      {compact ? null : (
       <button
         type="button"
         onClick={onNewSession}
@@ -383,10 +409,11 @@ export const ContentTabBar: React.FC<ContentTabBarProps> = ({
       >
         <Plus size={14} />
       </button>
+      )}
 
       {/* The two tools sit next to `+`, always visible: the welcome rows only exist while the
           pane is empty and a menu entry has to be hunted for. */}
-      {onOpenView ? (
+      {onOpenView && !compact ? (
         <>
           <button
             type="button"
@@ -417,7 +444,13 @@ export const ContentTabBar: React.FC<ContentTabBarProps> = ({
         </>
       ) : null}
 
-      <div className="flex items-center gap-0.5 shrink-0 pl-1 border-l border-border/50">
+      <div
+        className={`flex items-center gap-0.5 shrink-0 ${
+          compact ? '' : 'pl-1 border-l border-border/50'
+        }`}
+      >
+        {compact ? null : (
+        <>
         <button
           type="button"
           disabled={!canSplit || !onSplitRow}
@@ -446,6 +479,8 @@ export const ContentTabBar: React.FC<ContentTabBarProps> = ({
         >
           <Rows2 size={14} />
         </button>
+        </>
+        )}
         <div className="relative" ref={menuRef}>
           <button
             type="button"
@@ -457,6 +492,7 @@ export const ContentTabBar: React.FC<ContentTabBarProps> = ({
             className={`p-1 rounded-md text-textMuted hover:bg-primary/10 ${
               menuOpen ? 'bg-black/[0.06] dark:bg-white/10' : ''
             }`}
+            data-testid="tabbar-more"
             title={t('aiChat.more')}
           >
             <MoreHorizontal size={14} />
@@ -486,12 +522,44 @@ export const ContentTabBar: React.FC<ContentTabBarProps> = ({
                       >
                         <Icon size={12} className="shrink-0 text-textMuted" />
                         <span className="min-w-0 flex-1 truncate">{t(view.labelKey)}</span>
-                        <kbd className="shrink-0 font-mono text-[10px] text-textMuted">
-                          {PANE_VIEW_SHORTCUT[view.id]}
-                        </kbd>
+                        {compact ? null : (
+                          <kbd className="shrink-0 font-mono text-[10px] text-textMuted">
+                            {PANE_VIEW_SHORTCUT[view.id]}
+                          </kbd>
+                        )}
                       </button>
                     );
                   })}
+                  <div className="my-1 h-px bg-border/60" />
+                </>
+              ) : null}
+              {compact ? (
+                <>
+                  <button
+                    type="button"
+                    data-testid="tabbar-new-session"
+                    className="w-full px-3 py-1.5 text-left hover:bg-primary/10"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onNewSession();
+                    }}
+                  >
+                    {t('aiChat.newChat')}
+                  </button>
+                  {activeKey && byKey.get(activeKey) ? (
+                    <button
+                      type="button"
+                      data-testid="tabbar-close-active"
+                      className="w-full px-3 py-1.5 text-left hover:bg-primary/10"
+                      onClick={() => {
+                        const item = activeKey ? byKey.get(activeKey) : undefined;
+                        setMenuOpen(false);
+                        if (item) onClose(item.tab);
+                      }}
+                    >
+                      {t('aiChat.closeCurrentTab')}
+                    </button>
+                  ) : null}
                   <div className="my-1 h-px bg-border/60" />
                 </>
               ) : null}

@@ -131,6 +131,76 @@ def test_a_push_that_raises_does_not_break_the_boot(tmp_path):
     assert task_recovery.recover_pending_task(agent_dir, push=_boom) is False
 
 
+def test_recovery_without_a_recorded_session_uses_the_primary(tmp_path, monkeypatch):
+    agent_dir = _agent_dir(tmp_path)
+    _in_flight(agent_dir, session_id="")
+    pushed: list[tuple[str, dict]] = []
+    monkeypatch.setattr(task_recovery, "_report_session_id", lambda: "20261011_120000_home")
+
+    assert task_recovery.recover_pending_task(agent_dir, push=lambda text, **kw: pushed.append((text, kw))) is True
+
+    assert pushed[0][1]["session_id"] == "20261011_120000_home"
+
+
+# ── [BOOT_ONLINE]: the agent always reports in when it comes up ─────────────
+
+
+def test_boot_online_resumes_a_pending_task(tmp_path):
+    agent_dir = _agent_dir(tmp_path)
+    _in_flight(agent_dir)
+    pushed: list[tuple[str, dict]] = []
+
+    outcome = task_recovery.boot_online(
+        agent_dir, push=lambda text, **kw: pushed.append((text, kw)), agent_name="coder"
+    )
+
+    assert outcome == "recovery"
+    assert len(pushed) == 1
+    text, kwargs = pushed[0]
+    assert "[RECOVERY_MODE]" in text
+    assert kwargs["session_id"] == "20261011_090000_abcd"
+
+
+def test_boot_online_reports_in_when_nothing_is_pending(tmp_path, monkeypatch):
+    agent_dir = _agent_dir(tmp_path)
+    pushed: list[tuple[str, dict]] = []
+    monkeypatch.setattr(task_recovery, "_report_session_id", lambda: "20261011_120000_home")
+
+    outcome = task_recovery.boot_online(
+        agent_dir, push=lambda text, **kw: pushed.append((text, kw)), agent_name="coder"
+    )
+
+    assert outcome == "online"
+    assert len(pushed) == 1
+    text, kwargs = pushed[0]
+    assert "[BOOT_ONLINE]" in text
+    assert "coder" in text
+    assert kwargs["source"] == task_recovery.BOOT_ONLINE_SOURCE
+    # The report belongs in the user's session, not a fresh one.
+    assert kwargs["session_id"] == "20261011_120000_home"
+
+
+def test_boot_online_is_off_when_disabled(tmp_path, monkeypatch):
+    agent_dir = _agent_dir(tmp_path)
+    pushed: list[str] = []
+    monkeypatch.setenv("OPENSQUAD_NO_TASK_RECOVERY", "1")
+
+    outcome = task_recovery.boot_online(agent_dir, push=lambda text, **kw: pushed.append(text))
+
+    assert outcome == "off"
+    assert pushed == []
+
+
+def test_boot_online_never_raises_when_the_hub_is_closed(tmp_path, monkeypatch):
+    agent_dir = _agent_dir(tmp_path)
+    monkeypatch.setattr(task_recovery, "_report_session_id", lambda: "")
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("hub is closed")
+
+    assert task_recovery.boot_online(agent_dir, push=_boom) == "off"
+
+
 # ── the writing end (source contract, like the repo's other wiring locks) ───
 
 
@@ -144,7 +214,7 @@ def test_the_runner_writes_and_clears_the_record():
     assert "_record_tool_checkpoint(" in loop_src, "tool progress is not recorded"
 
     boot_src = (_SRC / "opensquad" / "agents_boot.py").read_text(encoding="utf-8")
-    assert "recover_pending_task(agent_dir" in boot_src, "boot never asks the agent to resume"
+    assert "boot_online(agent_dir" in boot_src, "boot never reports in / asks the agent to resume"
 
 
 def test_the_dead_import_is_gone():

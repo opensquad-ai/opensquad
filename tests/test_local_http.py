@@ -67,6 +67,9 @@ def local_server():
 @pytest.fixture
 def hijacked_proxy(monkeypatch):
     """Point every proxy variable at a closed port and remove any bypass list."""
+    # urlopen caches an opener constructed with the previous proxy settings.
+    # Restore it after the test so neither test order nor this fixture leaks proxies.
+    monkeypatch.setattr(urllib.request, "_opener", None)
     for var in _PROXY_VARS:
         monkeypatch.setenv(var, "http://127.0.0.1:1")
     for var in _NO_PROXY_VARS:

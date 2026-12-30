@@ -131,11 +131,12 @@ def _win_detached_flags() -> int:
 
 
 def print_python_install_guidance(picked: dict, latest: str) -> None:
-    """A pip/uv install has no installer to run in place of it — name the two real paths."""
-    print("This is a source / pip install of OpenSquad, not the packaged desktop app,")
+    """A pip/uv install has no installer to run in place of it — name the real paths."""
+    print("This is a source / pip / uv tool install of OpenSquad, not the packaged desktop app,")
     print("so there is no installer to run in place of it. Upgrade it either way:")
     print()
-    print("  pip install --upgrade opensquad")
+    print("  pip install --upgrade opensquad     # pip or venv install")
+    print("  uv tool upgrade opensquad           # one-line installer / uv tool install")
     print(f"  git fetch --tags && git checkout v{latest} && python -m pip install -e .")
     print()
     print(f"Or install the desktop app for your platform ({picked['name']}):")

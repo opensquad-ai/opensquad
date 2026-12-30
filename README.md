@@ -89,7 +89,52 @@ Details: [Architecture](doc_en/ARCHITECTURE.md) · [Documentation hub](docs/READ
 
 ---
 
+## Installation (one line)
+
+Install the published `opensquad` CLI without cloning the repository. The
+installer uses [uv](https://docs.astral.sh/uv/) to create an isolated Python
+environment in your home directory — no sudo, no system Python changes.
+
+**macOS / Linux**
+```bash
+curl -fsSL https://opensquad-ai.github.io/opensquad/install.sh | bash
+```
+
+**Windows PowerShell**
+```powershell
+irm https://opensquad-ai.github.io/opensquad/install.ps1 | iex
+```
+
+**Windows CMD**
+```cmd
+curl -fsSL https://opensquad-ai.github.io/opensquad/install.cmd -o install.cmd && install.cmd
+```
+
+Then:
+
+```bash
+opensquad init    # create a workspace
+opensquad web     # start services and open the Web UI
+```
+
+Pin a version or remove the CLI:
+
+```bash
+curl -fsSL https://opensquad-ai.github.io/opensquad/install.sh | bash -s -- --version 0.9.0
+curl -fsSL https://opensquad-ai.github.io/opensquad/install.sh | bash -s -- --uninstall
+```
+
+The wheel already contains the built Web UI, plugins, skills, prompt templates
+and default model cards, so the CLI and Web UI need no Node.js. The Mods host
+still requires Node.js 20.6+. On a slow network, prefix the command with
+`UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`.
+
+---
+
 ## Quick Start (about 10 minutes)
+
+This path is for working on the source. To only use the CLI, use
+[Installation (one line)](#installation-one-line) above.
 
 1. **Clone** this repository.
 2. **Install** with `uv sync` (or `install.bat` / `install.sh`).
@@ -101,7 +146,7 @@ Details: [Architecture](doc_en/ARCHITECTURE.md) · [Documentation hub](docs/READ
 ### Prerequisites
 
 - Python 3.11+ (officially tested on 3.11 / 3.12 / 3.13)
-- Node.js 18+ for frontend development; **the Mods host needs Node.js 20.6+**
+- Use Node.js 22.22.2 for frontend development and tests to match CI. **The Mods host needs Node.js 20.6+**
   (it loads mods through `module.register`, and transpiles their `.ts` / `.tsx`
   with a vendored sucrase — so no Node-version-dependent type stripping)
 - A compatible LLM API (DeepSeek, GPT-4, Claude, Gemini, GLM, etc.)
@@ -270,6 +315,8 @@ Open `http://127.0.0.1:5173` in your browser to create and configure agents via 
 | `opensquad start [--port <port>]` | Start all services |
 | `opensquad stop` | Stop all OpenSquad services (frontend, gateway, launcher, adapters, agent processes) |
 | `opensquad status` | Show agent and service status |
+| `opensquad code [agent]` | Open [terminal chat](doc_en/cli_code.md). Ctrl+J inserts a newline, Ctrl+O toggles tool details and Ctrl+X shows live output |
+| `opensquad code [agent] -m "task"` | Run one task in a separate session after signing in. Check the exit status in scripts |
 | `opensquad plugin list` | List installed plugins |
 | `opensquad plugin install <id>` | Install a plugin from the store or Git URL |
 | `opensquad plugin uninstall <id>` | Uninstall a plugin |
@@ -307,6 +354,7 @@ LLM API keys live in model cards (`src/model_cards/*.json`). Agents are created 
 |----------|-------------|
 | [Architecture](doc_en/ARCHITECTURE.md) | System design and module map |
 | [Collaboration](doc_en/COLLABORATION.md) | Multi-agent workflows |
+| [Agent Web shared browser](doc_en/shared_browser.md) | Follow the agent’s tab, take control and hand it back |
 | [Plugin ecosystem](doc_en/PLUGIN_ECOSYSTEM.md) | Built-in plugins vs Registry |
 | [Contributing](CONTRIBUTING.md) | How to contribute |
 | [Releasing](RELEASING.md) | Maintainer release checklist |

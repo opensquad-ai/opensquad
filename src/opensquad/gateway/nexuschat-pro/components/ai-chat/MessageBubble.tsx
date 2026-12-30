@@ -12,6 +12,7 @@ import { SERVER_BASE_URL, agentSessionAPI } from '../../services/api';
 import { useTranslation } from 'react-i18next';
 import { AI_MARKDOWN_CLASS, renderFencedMarkdown } from '../../utils/fencedMarkdown';
 import { useMermaidHydration } from '../../hooks/useMermaidHydration';
+import { useIsCompactAgentWeb } from '../../hooks/useMatchMedia';
 import { useTableCopyButtons } from '../../hooks/useTableCopyButtons';
 import { VoicePlayer } from './VoicePlayer';
 import { LongTextFold } from '../LongTextFold';
@@ -172,6 +173,8 @@ const MessageBubbleInner: React.FC<MessageBubbleProps> = ({
   foldLongText = true,
 }) => {
   const { t, i18n } = useTranslation();
+  /** Touch has no hover — see the classic actionRow below. */
+  const compactChrome = useIsCompactAgentWeb();
   const [copied, setCopied] = React.useState(false);
   const [ttsState, setTtsState] = React.useState<'idle' | 'loading' | 'playing'>('idle');
   const audioRef = React.useRef<HTMLAudioElement | null>(null);
@@ -855,10 +858,14 @@ const MessageBubbleInner: React.FC<MessageBubbleProps> = ({
   }
 
   // Classic: user = right bubble; agent = document stream (no bubble)
+  // Copy / withdraw / speak were hover-only here. Touch has no hover, so on a
+  // phone those were unreachable while still occupying their box — a tap on the
+  // lower edge of the text could hit "Copy" or start TTS. The messenger branch
+  // below already made this explicit; the classic branch (agent web) did not.
   const actionRow = !isStreaming && (bodyContent || (isUser && canWithdraw && onWithdraw)) ? (
     <div
       className={`flex items-center gap-0.5 mt-1.5 transition-opacity ${
-        ttsState !== 'idle' ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
+        ttsState !== 'idle' || compactChrome ? 'opacity-100' : 'opacity-0 group-hover:opacity-100'
       } ${isUser ? 'justify-end' : 'justify-start'}`}
     >
       {bodyContent ? (

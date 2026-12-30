@@ -530,6 +530,28 @@ class GatewayAdapter(BaseAgent):
                 )
             return
 
+        if command == "open_cli_session":
+            # A terminal is an independent pane. The regular new_session command
+            # resets the focused Web chat and cancels its active sub-agents.
+            request_id = str(cmd_data.get("request_id") or "").strip()
+            if not user_id or not request_id:
+                return
+            reply = {"event": "cli_session_opened", "request_id": request_id}
+            sid = ""
+            try:
+                from opensquad.session_manager import get_session_manager
+
+                sid = get_session_manager().create_parallel_session(origin="cli")
+                self._user_id_by_sid[sid] = user_id
+                reply["session_id"] = sid
+            except Exception:
+                logger.exception("[Adapter] Could not open terminal session")
+                reply["error"] = "Could not create CLI session"
+            # Reply only to the requesting user. A current_session broadcast
+            # would move the Web sidebar to this terminal's conversation.
+            await self.send_response_to_user(user_id, reply, "info", sid=sid)
+            return
+
         if command == "watch_session":
             # ExecWorkflowView / parallel pane: bind this browser user to a
             # non-focused session so outbound events + token_stats route like
@@ -1000,6 +1022,14 @@ class GatewayAdapter(BaseAgent):
         source_chat_id = data.get("source_chat_id", "")
         client_id = str(data.get("client_id") or data.get("message_id") or "").strip()
         session_id = str(data.get("session_id") or "").strip()
+        if channel == "task":
+            from opensquad.ingress_policy import collaboration_session, duplicate_collab_invite
+
+            if duplicate_collab_invite(content, "direct"):
+                logger.info("[Adapter] Ignoring duplicate invitation already received via group")
+                return
+            if not session_id:
+                session_id = collaboration_session(str(data.get("collab_id") or ""))
         # Pane picker card — applied on the turn even if switch_model was lost.
         model_card = str(data.get("model_card") or data.get("card") or "").strip()
         self.current_user_id = user_id

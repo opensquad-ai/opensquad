@@ -58,6 +58,9 @@ const PANE = strip(
 const PAGE = strip(
   fs.readFileSync(path.join(ROOT, 'components', 'AIChatPage.tsx'), 'utf8'),
 );
+const PAGING = strip(
+  fs.readFileSync(path.join(ROOT, 'hooks', 'useSessionPaging.ts'), 'utf8'),
+);
 const HOOK = strip(
   fs.readFileSync(path.join(ROOT, 'hooks', 'useAgentWebSocket.ts'), 'utf8'),
 );
@@ -95,7 +98,11 @@ describe('P2 — 面板自己翻页：锚点、拼接、缓存、滚动位置', 
   });
 
   it('在 rAF 里把读者留在原来那条消息上', () => {
-    expect(loadEarlierBody).toMatch(/requestAnimationFrame\(\(\) => \{\s*if \(el\) el\.scrollTop = el\.scrollHeight - prevScrollHeight;/);
+    expect(loadEarlierBody).toMatch(
+      /requestAnimationFrame\(\(\) => \{\s*if \(listRef\.current === el && sessionIdRef\.current === sid\) \{\s*el\.scrollTop \+= el\.scrollHeight - height;/,
+    );
+    expect(loadEarlierBody).toContain('const height = prevScrollHeight');
+    expect(loadEarlierBody).toContain('if (earlierRequestRef.current) return;');
   });
 });
 
@@ -156,8 +163,12 @@ describe('P6 — 每个会话一份游标/标志', () => {
     expect(PAGE).not.toMatch(/setHasMoreHistory\(/);
     expect(PAGE).not.toMatch(/hasMoreHistorySid/);
     expect(PAGE).not.toMatch(/\bisLoadingMore\b/);
-    expect(PAGE).toMatch(/const \[pagingBySid, setPagingBySid\] = useState</);
-    expect(PAGE).toMatch(/const pagingCursorRef = useRef<Record<string, \{ offset: number; anchor: string \| null \}>>\(\{\}\);/);
+    expect(PAGE).toContain('= useSessionPaging()');
+    expect(PAGING).toMatch(/const \[pagingBySid, setPagingBySid\] = useState</);
+    expect(PAGING).toContain('const pagingCursorRef = useRef<Record<string, Cursor>>({});');
+    expect(PAGING).toContain('pagingBySidRef.current = { ...prev, [id]: next }');
+    expect(PAGE).toContain('messageCount: loadedThroughPage');
+    expect(PAGE).toContain('offset: loadedThroughPage');
   });
 
   it('setPaging / setPagingCursor 的调用一律带 sid 实参', () => {

@@ -76,11 +76,31 @@ By participating you agree to abide by its terms.
 
 Recommended: [uv](https://github.com/astral-sh/uv)
 
+Use Node.js 22.22.2 to match the frontend test job in CI. Run these commands from the repository root.
+
 ```bash
-uv sync
-cd src/opensquad/gateway/nexuschat-pro && npm install && cd ../../../..
-uv run pytest tests/
+uv sync --locked --extra dev --extra websearch --extra telegram --extra google
+uv run --no-sync pytest tests/
+cd src/opensquad/gateway/nexuschat-pro
+npm install --no-package-lock
+npm test
+npx tsc --noEmit
+npm run build
+cd ../../../..
 ```
+
+### Session load test
+
+Run this command from the repository root. The benchmark uses generated sessions in a temporary directory, the production scheduler and SQLite queries. It makes no model requests.
+
+```bash
+uv run --no-sync python scripts/benchmark_sessions.py --agents 4 --sessions 200 --turns 20 --concurrency 4
+```
+
+Sessions, turns and concurrency are per agent. This example runs 80 turns in total.
+The report includes median and p95 queue, service and end-to-end times. Each agent
+should finish with `busy` and `reserved` both at zero. Add `--memory` for the
+peak Python allocation size. Compare those timings separately because tracing adds overhead.
 
 Legacy pip path:
 

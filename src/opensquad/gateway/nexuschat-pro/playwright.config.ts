@@ -6,8 +6,8 @@ import { defineConfig, devices } from '@playwright/test';
  *
  * Env:
  *   E2E_BASE_URL   default http://127.0.0.1:9555
- *   E2E_EMAIL      default ss@ss (local smoke account)
- *   E2E_PASSWORD   default ssssss
+ *   E2E_EMAIL and E2E_PASSWORD are required for an isolated test account.
+ *   E2E_AGENT_ID or E2E_AGENT_NAME select a specific agent.
  */
 export default defineConfig({
   testDir: './e2e',

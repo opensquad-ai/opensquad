@@ -326,12 +326,17 @@ def inject_standard(context: dict) -> tuple:
             f"- Use `workspace.get_current()` to query the live project cwd (`session_cwd` / `workspace_root`)\n"
             f"- Use `workspace.create(path)` / `workspace.migrate(source, target)` for OpenSquad data workspaces"
         )
+        if context.get("compact_workspace"):
+            system_vars["AGENT_WORKSPACE"] = (
+                f"Session project: {project_cwd or '(unset, check workspace.get_current)'}\n"
+                f"OpenSquad data (not project): {data_root}\nAgent directory: {_agent_dir}"
+            )
     else:
         system_vars["AGENT_WORKSPACE"] = "(Agent working directory not configured.)"
 
     # --- Team collaboration info: stable part (collab card catalog, unchanged during tasks) ---
     collab_cfg = _agent_config.get("collaboration", {}) if _agent_config else {}
-    if collab_cfg.get("enabled", False):
+    if collab_cfg.get("enabled", False) and context.get("include_collab_cards", True):
         collab_cards_dir = os.path.join(_project_root, "collab_cards") if _project_root else None
 
         # Scan collab_cards/ to build the catalog table
@@ -408,7 +413,7 @@ def inject_standard(context: dict) -> tuple:
     if mm and query and query.strip():
         try:
             req_length = len(chat_api.req) if chat_api and hasattr(chat_api, "req") else 0
-            logger.debug(f"[ContextBase] auto_recall: query='{query[:60]}' req_length={req_length}")
+            logger.debug("[ContextBase] auto_recall: req_length=%s", req_length)
             memory_text = mm.auto_recall(recent_messages, query, req_length=req_length)
             if memory_text and memory_text.strip():
                 logger.info(f"[ContextBase] MemoryManager injected {len(memory_text)} chars")

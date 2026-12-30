@@ -11,6 +11,7 @@ import logging.config
 import os
 import sys
 import threading
+import time
 from contextlib import asynccontextmanager
 
 import httpx
@@ -920,10 +921,61 @@ if _VITE_AVAILABLE:
         trust_env=False,
     )
 
+    # A dead Vite server used to be re-probed on EVERY static asset request, and
+    # each failure built a brand-new client: `httpx.AsyncClient(...)` calls
+    # `ssl.create_default_context()` synchronously, which costs 600-1300ms on
+    # this platform (measured 692ms mean; 88ms for the bare SSL context alone).
+    # Built once per request *on the event loop*, that is a hard block: the
+    # whole gateway stops answering.
+    #
+    # Measured 2026-10-31: 891 rebuilds while Vite was down. py-spy caught the
+    # worker frozen three times in a row inside
+    #   create_default_context -> create_ssl_context -> AsyncClient.__init__
+    #   -> _vite_proxy (main.py)
+    # and the visible symptoms were `/health` timing out after 25s, `/api/groups`
+    # answering 401 after 17s, every agent's WebSocket handshake timing out at
+    # 10s, keepalive pongs never sent, Launcher's tunnel dropping for 16s, and
+    # `im.send_message` failing with "Max retries exceeded" / "Failed to join
+    # group ... read timeout=5".
+    #
+    # The dist/ fallback is what those requests get anyway, so build the client
+    # once at import (off the loop) and re-probe at most once per window.
+    _VITE_PROBE_COOLDOWN_S = 15.0
+    _vite_down_until = 0.0
+    #: Header stamped on every request we forward to Vite (see the loop guard).
+    _VITE_FORWARD_MARK = "x-opensquad-vite-forward"
+
     # Vite HMR uses a WebSocket on the same port; we can't easily proxy WS
     # through FastAPI, but Vite's HMR client falls back to its own connection
     # to 5173 automatically. The key win is that the HTML/JS/CSS served by
     # the backend now comes from Vite (with HMR client injected).
+
+    async def _serve_dist_response(path: str) -> Response:
+        """Answer from the built dist/ (or a 502 explaining how to rebuild)."""
+        dist_file = _serve_dist_file(path)
+        if dist_file:
+            content_type = "application/octet-stream"
+            if dist_file.endswith(".html"):
+                content_type = "text/html"
+            elif dist_file.endswith(".js"):
+                content_type = "application/javascript"
+            elif dist_file.endswith(".css"):
+                content_type = "text/css"
+            # dist assets are MB-scale: read them off the event loop.
+            return Response(
+                content=await blocking_io.read_bytes(dist_file),
+                media_type=content_type,
+                headers={"Cache-Control": _frontend_cache_control(dist_file)},
+            )
+        return Response(
+            content="<html><body><h2>Frontend dev server unavailable</h2>"
+            "<p>The Vite dev server is not running and no built dist/ "
+            "files were found. Start it with <code>npm run dev</code> "
+            "in nexuschat-pro/, or build dist/ with "
+            "<code>npm run build</code>.</p></body></html>",
+            status_code=502,
+            media_type="text/html",
+        )
 
     @app.api_route(
         "/{path:path}",
@@ -939,21 +991,52 @@ if _VITE_AVAILABLE:
         # _vite_client is defined in the enclosing module scope; declare it
         # global so the except block's reassignment below mutates the same
         # object instead of triggering UnboundLocalError on first read.
-        global _vite_client
+        global _vite_client, _vite_down_until
 
         # CRITICAL: this catch-all `/{path:path}` route is registered AFTER
-        # the WS/API routes, but FastAPI's router still routes a plain HTTP
-        # GET to `/ai-ws/...` here (including the WebSocket handshake GET),
-        # which shadows the @app.websocket() handlers and returns the Vite
-        # HTML page instead of completing the WebSocket upgrade. Reject those
-        # paths up front. Plain HTTP methods on `/api/...` and `/ai-web/...`
-        # are still routed correctly by their dedicated routers, so we only
-        # need to guard the WebSocket-style paths that the catch-all would
-        # otherwise shadow.
-        if path.startswith(("ai-ws/", "ai-web/")) or path in ("ai-ws", "ai-web", "ws"):
+        # the WS/API routes, but FastAPI still routes anything they did not
+        # match here — and forwarding those to Vite is not merely wrong, it
+        # LOOPS: vite.config.ts proxies /api, /uploads and /ai-web straight back
+        # to this same gateway. An unmatched /api/... therefore ping-pongs
+        # gateway -> Vite -> gateway until the connection pool empties, and every
+        # PoolTimeout takes the failure branch below (which used to rebuild the
+        # httpx client and block the loop for ~700ms each time).
+        #
+        # Measured 2026-10-31: 891 "unreachable" warnings and 25s /health
+        # timeouts while Vite was alive the whole time — its supervisor log
+        # shows no exit between 15:23:04 and the moment the storm stopped.
+        #
+        # Reject every prefix this gateway owns (WebSocket handshakes and the
+        # API namespaces Vite proxies back to us); everything else is a real
+        # SPA route and belongs to Vite.
+        if path.startswith(("ai-ws/", "ai-web/", "api/", "uploads/")) or path in (
+            "ai-ws",
+            "ai-web",
+            "ws",
+            "api",
+            "uploads",
+        ):
             from fastapi import HTTPException
 
             raise HTTPException(status_code=404, detail=f"Not Found: /{path}")
+
+        # Loop guard, belt and braces: if this request already carries the mark
+        # we add when forwarding, then the "upstream" is us. Answer instead of
+        # bouncing it again — covers any prefix the list above does not know.
+        if request.headers.get(_VITE_FORWARD_MARK) == "1":
+            return Response(
+                content="<html><body><h2>Proxy loop detected</h2>"
+                "<p>This path is served by the gateway and must not be forwarded "
+                "to the dev server.</p></body></html>",
+                status_code=502,
+                media_type="text/html",
+            )
+
+        # Vite is known down: answer from dist/ without paying another connect
+        # timeout on every asset. Re-probing once per cooldown window is enough
+        # to notice it coming back.
+        if time.monotonic() < _vite_down_until:
+            return await _serve_dist_response(path)
 
         # Build the target URL
         url_path = f"/{path}"
@@ -962,51 +1045,51 @@ if _VITE_AVAILABLE:
 
         # Forward the request to Vite
         try:
+            forward_headers = {k: v for k, v in request.headers.items() if k.lower() != "host"}
+            # Mark the hop so our own catch-all can refuse to forward it again.
+            forward_headers[_VITE_FORWARD_MARK] = "1"
             vite_resp = await _vite_client.request(
                 request.method,
                 url_path,
-                headers={k: v for k, v in request.headers.items() if k.lower() != "host"},
+                headers=forward_headers,
                 content=await request.body(),
             )
             # Strip hop-by-hop headers
             excluded = {"content-encoding", "transfer-encoding", "connection"}
             headers = {k: v for k, v in vite_resp.headers.items() if k.lower() not in excluded}
             return Response(content=vite_resp.content, status_code=vite_resp.status_code, headers=headers)
-        except (_httpx.ConnectError, _httpx.TimeoutException, _httpx.NetworkError, TimeoutError):
-            # Vite went down mid-session or is unreachable — recreate the client
-            # in case it needs a fresh connection pool, then fall back to dist/.
+        except (_httpx.ConnectError, _httpx.ConnectTimeout) as exc:
+            # Vite really is gone. Do NOT rebuild the client here — the old one
+            # is still usable, and rebuilding it on every failed request is what
+            # froze the loop (692ms each, 891 times).
+            _vite_down_until = time.monotonic() + _VITE_PROBE_COOLDOWN_S
             _startup_log.warning(
-                "Vite dev server at %s:%d unreachable — serving built dist/ fallback",
+                "Vite dev server at %s:%d unreachable (%s) — serving built dist/ fallback "
+                "(not probing again for %.0fs)",
                 _VITE_HOST,
                 _VITE_PORT,
+                exc.__class__.__name__,
+                _VITE_PROBE_COOLDOWN_S,
             )
-            _vite_client = _httpx.AsyncClient(
-                base_url=f"http://{_VITE_HOST}:{_VITE_PORT}",
-                timeout=_httpx.Timeout(10.0, connect=1.0),
-                trust_env=False,
+            return await _serve_dist_response(path)
+        except (_httpx.TimeoutException, _httpx.NetworkError, TimeoutError) as exc:
+            # Vite is listening but did not answer in time — normal right after a
+            # restart while it compiles the modules a page load asks for. This is
+            # NOT "down": arming the cooldown here would serve the stale dist/
+            # build to someone whose dev server is merely busy, so answer 504 and
+            # let the browser retry against live Vite.
+            _startup_log.warning(
+                "Vite dev server at %s:%d did not answer in time (%s) — 504 to the client, "
+                "no fallback (it is compiling, not gone)",
+                _VITE_HOST,
+                _VITE_PORT,
+                exc.__class__.__name__,
             )
-            dist_file = _serve_dist_file(path)
-            if dist_file:
-                content_type = "application/octet-stream"
-                if dist_file.endswith(".html"):
-                    content_type = "text/html"
-                elif dist_file.endswith(".js"):
-                    content_type = "application/javascript"
-                elif dist_file.endswith(".css"):
-                    content_type = "text/css"
-                # dist assets are MB-scale: read them off the event loop.
-                return Response(
-                    content=await blocking_io.read_bytes(dist_file),
-                    media_type=content_type,
-                    headers={"Cache-Control": _frontend_cache_control(dist_file)},
-                )
             return Response(
-                content="<html><body><h2>Frontend dev server unavailable</h2>"
-                "<p>The Vite dev server is not running and no built dist/ "
-                "files were found. Start it with <code>npm run dev</code> "
-                "in nexuschat-pro/, or build dist/ with "
-                "<code>npm run build</code>.</p></body></html>",
-                status_code=502,
+                content="<html><body><h2>Dev server is still starting</h2>"
+                "<p>Vite is running but has not finished compiling this module. "
+                "Retry in a moment.</p></body></html>",
+                status_code=504,
                 media_type="text/html",
             )
 

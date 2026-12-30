@@ -9,6 +9,8 @@
 | Document | Description |
 |------|------|
 | [getting_started.md](getting_started.md) | From zero to your first AI Agent |
+| [shared_browser.md](shared_browser.md) | Take control of the shared page, sign in, switch tabs and hand back |
+| [cli_code.md](cli_code.md) | Terminal chat, multiline input, tool feedback and reconnects |
 
 ---
 

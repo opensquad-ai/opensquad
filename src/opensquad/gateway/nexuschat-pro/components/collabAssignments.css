@@ -1,0 +1,85 @@
+/* Both collaboration surfaces use the same task and step statuses. */
+.os-assignment-view { container: assignments / inline-size; }
+.os-assignment-tools, .os-stage-counts, .os-stage-counts > *, .os-assignment-filters,
+.os-assignment-filters > div, .os-assignment-filters button, .os-task-lane h3, .os-assignment-meta,
+.os-assignment-meta > span, .os-assignment-heading, .os-task-steps li > div {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.os-assignment-tools { justify-content: space-between; flex-wrap: wrap; margin-bottom: 18px; }
+.os-stage-counts { font-weight: 500; gap: 14px; font-size: 13px; }
+.os-stage-counts > span svg { color: var(--accent); }
+.os-stage-counts button { border-radius: 7px; padding: 5px 9px; font-size: 12px; gap: 5px; }
+.os-stage-counts button:disabled { color: var(--muted); }
+.os-stage-counts button:not(:disabled) { color: var(--risk); background: #eb765214; }
+.os-stage-counts button:is([aria-pressed=true],:hover):not(:disabled) { box-shadow: inset 0 0 0 1px currentColor; }
+.os-assignment-filters { font-size: 13px; gap: 12px; }
+.os-assignment-filters select { background: var(--paper); padding: 7px; border: 1px solid var(--line); border-radius: 8px; max-width: 168px; }
+.os-assignment-filters > div { background: var(--wash); border: 1px solid var(--line); padding: 3px; border-radius: 9px; gap: 2px; }
+.os-assignment-filters button { padding: 5px 11px; color: var(--muted); gap: 6px; border-radius: 6px; white-space: nowrap; }
+.os-assignment-filters button[aria-pressed=true] { background: var(--paper); box-shadow: 0 1px 4px #0001; color: var(--accent); font-weight: 600; }
+.os-assignments { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 14px; align-items: start; }
+.os-assignments[data-single=true] { grid-template-columns: minmax(0,1fr); }
+.os-assignments[data-pair=true] { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.os-task-lane { background: var(--wash); border-radius: 13px; padding: 12px; }
+.os-task-lane h3 { font-size: 14px; font-weight: 600; margin: 2px 3px 14px; }
+.os-task-lane h3 span { text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
+.os-task-lane small { font-size: 11px; border-radius: 6px; min-width: 21px; line-height: 20px; text-align: center; color: var(--muted); background: rgb(var(--color-text-muted) / .09); }
+.os-task-lane > p { margin-block: 22px; text-align: center; color: var(--muted); font-size: 12px; }
+.os-stage-icon { flex: none; color: var(--muted); }
+.os-stage-icon[data-stage=doing], .os-step-stat[data-stage=doing] { color: #356ab8; }
+.os-stage-icon[data-stage=done], .os-step-stat[data-stage=done] { color: #25825d; }
+.os-stage-icon[data-stage=blocked], .os-step-stat[data-stage=blocked] { color: #bc472b; }
+.dark .os-stage-icon[data-stage=doing], .dark .os-step-stat[data-stage=doing] { color: #90bcff; }
+.dark .os-stage-icon[data-stage=done], .dark .os-step-stat[data-stage=done] { color: #7bdbb3; }
+.dark .os-stage-icon[data-stage=blocked], .dark .os-step-stat[data-stage=blocked] { color: #ffab91; }
+.os-assignment { border: 1px solid var(--line); border-radius: 11px; background: var(--paper); box-shadow: 0 2px 4px #15261c05; }
+.os-assignment + .os-assignment { margin-top: 10px; }
+.os-assignment:is(:hover,[open]) { border-color: rgb(var(--color-primary) / .48); }
+.os-assignment summary { display: block; list-style: none; padding: 14px; cursor: pointer; border-radius: 10px; }
+.os-assignment summary::-webkit-details-marker { display: none; }
+.os-assignment-heading { align-items: start; justify-content: space-between; }
+.os-assignment-heading strong { font-size: 14px; line-height: 1.55; font-weight: 600; overflow-wrap: anywhere; }
+.os-assignment-heading svg { margin-top: 3px; color: var(--muted); flex: none; }
+.os-assignment[open] .os-assignment-heading svg { transform: rotate(180deg); }
+.os-assignment-note { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; margin-top: 7px; overflow: hidden; overflow-wrap: anywhere; font-size: 13px; color: var(--muted); }
+.os-assignment[data-stage=blocked] { border-color: #e382624d; }
+.os-assignment[data-stage=blocked] .os-assignment-note { color: var(--risk); }
+.os-assignment-meta { margin-top: 18px; justify-content: space-between; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.os-assignment-meta > span { gap: 5px; }
+.os-assignment-meta > span:last-child { flex: none; }
+.os-task-worker { min-width: 0; }
+.os-task-worker span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.os-task-worker b { display: grid; flex: none; place-items: center; width: 22px; height: 22px; border-radius: 50%; color: var(--accent); background: var(--tint); font-size: 11px; }
+.os-task-steps { margin: 0 14px; border-top: 1px solid var(--line); font-size: 13px; padding: 6px 0; overflow-wrap: anywhere; }
+.os-task-steps li { padding-block: 6px; }
+.os-task-steps li > div { align-items: start; }
+.os-task-steps li svg { margin-top: 2px; }
+.os-task-steps p { font-size: 12px; color: var(--muted); margin: 4px 0 0 23px; white-space: pre-wrap; }
+.os-task-steps ul { border: 0; margin: 0 0 0 14px; }
+.os-task-window { color: rgb(var(--color-text-main)); }
+.os-task-gates, .os-task-groups { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; }
+.os-task-gates { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.os-task-gates button { display: grid; grid-template-columns: auto 1fr; gap: 3px 8px; text-align: left; font-size: 14px; font-weight: 500; padding: 12px 14px; }
+.os-task-gates button small { grid-column: 2; font-size: 12px; font-weight: 400; }
+.os-task-gates button[aria-selected=true] { color: rgb(var(--color-primary)); }
+.os-step-stat { font-size: 12px; flex: none; }
+.os-task-groups > :only-child { grid-column: 1/-1; }
+@container assignments (max-width: 885px) {
+  .os-assignments { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}
+@container assignments (max-width: 600px) {
+  .os-assignments, .os-assignments[data-pair=true] { grid-template-columns: minmax(0,1fr); }
+  .os-assignment-tools { gap: 12px; }
+  .os-assignment-filters { justify-content: space-between; width: 100%; font-size: 12px; gap: 4px; }
+  .os-assignment-filters select { min-width: 0; }
+  .os-assignment-filters button { padding: 7px 9px; }
+  .os-assignment-filters svg { display: none; }
+  .os-assignment-meta { margin-top: 10px; }
+}
+@media(max-width: 767px) {
+  .os-task-gates { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 7px; }
+  .os-task-gates button { padding: 9px; font-size: 13px; }
+  .os-task-groups { grid-template-columns: 1fr; }
+}

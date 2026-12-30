@@ -1006,6 +1006,9 @@ CREATE TABLE IF NOT EXISTS meta (
 )
 """
 
+# Meta marker for the one-off topic-token index backfill.
+_TOPIC_TOKEN_MARKER = "topic_tokens_indexed_v1"
+
 
 class MemoryStore:
     """
@@ -1204,15 +1207,54 @@ class MemoryStore:
             old_importance = max(1, row[0] - 1)
             self._conn.execute("UPDATE entries SET importance=? WHERE id=?", (old_importance, old_entry_id))
 
+    def superseded_ids(self):
+        """Entry ids that a still-present newer entry has replaced.
+
+        Demotion alone (see ``_handle_supersedes``) only lowers importance by 1,
+        so a corrected note kept competing with its correction during recall.
+        The JOIN keeps a supersedes pointer from hiding an entry whose
+        replacement was deleted — in that case the old note is all that is left.
+        """
+        rows = self._conn.execute(
+            "SELECT s.supersedes FROM entries s JOIN entries o ON o.id = s.supersedes WHERE s.supersedes IS NOT NULL"
+        ).fetchall()
+        return {row[0] for row in rows}
+
     def _index_entry_sql(self, entry_id, keywords, topic):
-        """Build keyword_index inverted index for a memory entry."""
-        pairs = []
-        for kw in keywords or []:
-            pairs.append((kw, entry_id))
+        """Build keyword_index inverted index for a memory entry.
+
+        The topic is indexed whole *and* tokenised. Indexing it only whole left
+        the entry reachable by its full phrase and nothing else — a query for
+        "重启" could never match a topic "重启≠新代码" (measured on the live
+        corpus: df("重启") == 0 while the entry was there).
+        """
+        pairs = [(kw, entry_id) for kw in (keywords or []) if kw]
         if topic:
             pairs.append((topic, entry_id))
+            pairs.extend((token, entry_id) for token in extract_keywords_jieba(topic, min_len=2))
         if pairs:
             self._conn.executemany("INSERT OR IGNORE INTO keyword_index (keyword, entry_id) VALUES (?, ?)", pairs)
+
+    def migrate_topic_tokens(self):
+        """Backfill tokenised topic keywords for entries indexed before that existed.
+
+        Idempotent via a meta marker. Needed when the SQLite store is loaded
+        without the JSON backup (``load()`` re-indexes by itself); entries written
+        by the older code have only the whole-topic keyword. Returns entries seen.
+        """
+        row = self._conn.execute("SELECT value FROM meta WHERE key=?", (_TOPIC_TOKEN_MARKER,)).fetchone()
+        if row and row[0] == "1":
+            return 0
+
+        rows = self._conn.execute("SELECT id, topic FROM entries WHERE topic IS NOT NULL AND topic <> ''").fetchall()
+        pairs = []
+        for entry_id, topic in rows:
+            pairs.extend((token, entry_id) for token in extract_keywords_jieba(topic, min_len=2))
+        if pairs:
+            self._conn.executemany("INSERT OR IGNORE INTO keyword_index (keyword, entry_id) VALUES (?, ?)", pairs)
+        self._conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, '1')", (_TOPIC_TOKEN_MARKER,))
+        self._conn.commit()
+        return len(rows)
 
     # ========================
     # Read / Delete
@@ -1281,6 +1323,101 @@ class MemoryStore:
             hits[entry_id] += 1
 
         return dict(sorted(hits.items(), key=lambda x: x[1], reverse=True))
+
+    def match_exact_weighted(self, keywords, prefix=True):
+        """Keyword matches weighted by inverse document frequency, with the matched terms.
+
+        Two departures from ``search_exact``:
+
+        * Each hit is weighted ``1/df`` rather than counted, so a phrase that
+          appears in many entries (e.g. a protocol header) no longer scores like
+          a specific term.
+        * With ``prefix``, a query term also matches indexed keywords that merely
+          *start* with it ("重启" -> "重启验证"), at half weight. Exact-only lost
+          those outright; see ``migrate_topic_tokens`` for the other half.
+
+        Returns:
+            dict[str, tuple[float, set[str]]] -- {entry_id: (weight, matched_keywords)}
+        """
+        terms = list(dict.fromkeys(k for k in (keywords or []) if k))
+        if not terms:
+            return {}
+
+        placeholders = ",".join("?" for _ in terms)
+        exact_rows = set(
+            self._conn.execute(
+                f"SELECT entry_id, keyword FROM keyword_index WHERE keyword IN ({placeholders})", terms
+            ).fetchall()
+        )
+
+        prefix_rows: set = set()
+        if prefix:
+            # Batch to stay under SQLite's bound-variable limit (~999).
+            for i in range(0, len(terms), 200):
+                chunk = terms[i : i + 200]
+                clauses = " OR ".join("(keyword != ? AND instr(keyword, ?) = 1)" for _ in chunk)
+                params = []
+                for term in chunk:
+                    params.extend([term, term])
+                prefix_rows.update(
+                    self._conn.execute(
+                        f"SELECT entry_id, keyword FROM keyword_index WHERE {clauses}", params
+                    ).fetchall()
+                )
+            prefix_rows -= exact_rows
+
+        matched = {kw for _, kw in exact_rows | prefix_rows}
+        if not matched:
+            return {}
+        terms_matched = list(matched)
+        df = {
+            row[0]: row[1]
+            for row in self._conn.execute(
+                f"SELECT keyword, COUNT(*) FROM keyword_index WHERE keyword IN "
+                f"({','.join('?' for _ in terms_matched)}) GROUP BY keyword",
+                terms_matched,
+            )
+        }
+
+        hits: dict[str, list] = {}
+        for rows, weight in ((exact_rows, 1.0), (prefix_rows, 0.5)):
+            for entry_id, keyword in rows:
+                slot = hits.setdefault(entry_id, [0.0, set()])
+                slot[0] += weight / max(1, df.get(keyword, 1))
+                slot[1].add(keyword)
+        return {entry_id: (weight, matched) for entry_id, (weight, matched) in hits.items()}
+
+    def selective_match_ids(self, keywords, max_df, prefix=True):
+        """Entry ids reachable by a query term that is *itself* selective.
+
+        Selectivity is measured per query term, not per indexed keyword: a common
+        term like "任务" reaches a dozen entries through the longer, individually
+        rare terms it prefixes ("任务窗跨机推送…"), so judging those longer terms
+        would call the match selective and let the whole cluster through.
+        Measured on the live corpus: "任务" reaches 14/81 entries, "重启" 4.
+
+        Args:
+            max_df: how many entries a term may reach and still count.
+            prefix: count prefix hits towards reach, matching the search itself.
+        """
+        terms = list(dict.fromkeys(k for k in (keywords or []) if k))
+        if not terms:
+            return set()
+
+        allowed: set = set()
+        for term in terms:
+            if prefix:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT entry_id FROM keyword_index WHERE keyword = ? OR instr(keyword, ?) = 1",
+                    (term, term),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT DISTINCT entry_id FROM keyword_index WHERE keyword = ?", (term,)
+                ).fetchall()
+            if 0 < len(rows) <= max_df:
+                allowed.update(row[0] for row in rows)
+        return allowed
 
     def search_fuzzy(self, keywords):
         """

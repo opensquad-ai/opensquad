@@ -120,7 +120,7 @@ async def init_db():
 INDEX_DDLS = [
     "CREATE INDEX IF NOT EXISTS ix_messages_group_id   ON messages (group_id)",
     "CREATE INDEX IF NOT EXISTS ix_messages_timestamp  ON messages (timestamp)",
-    "CREATE INDEX IF NOT EXISTS ix_messages_group_ts   ON messages (group_id, timestamp)",
+    "CREATE INDEX IF NOT EXISTS ix_messages_group_ts_id ON messages (group_id, timestamp, id)",
     "CREATE INDEX IF NOT EXISTS ix_ugs_group_id        ON user_group_settings (group_id)",
     "CREATE INDEX IF NOT EXISTS ix_attachments_message_id ON attachments (message_id)",
 ]

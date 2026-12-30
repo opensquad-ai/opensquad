@@ -127,6 +127,52 @@ class SubAgentJobManager:
             logger.warning(f"[JobManager] cancelled job {jid} sid={sid} ({reason})")
         return n
 
+    def _persist_job(self, entry: "_JobEntry", sid: str = "", ended: bool = False) -> None:
+        """Keep a durable, append-only manifest of parallel jobs.
+
+        ``self._jobs`` is in-memory only: a restart loses every job, and
+        ``delegate_task_result(cleanup_on_done=True)`` deletes a job as soon as
+        it is read. The cross-session context index needs to see those runs
+        after the fact, so upsert a compact record (never the transcript) into
+        ``data/.opensquad/parallel_jobs.json``. Cleanup updates the status but
+        does NOT remove the record — the history is the point.
+        """
+        try:
+            import json
+            import os
+            from datetime import datetime
+
+            from opensquad.system_config import syscfg
+
+            path = os.path.join(syscfg.workspace_data_dir(".opensquad"), "parallel_jobs.json")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    rows = json.load(fh).get("jobs") or []
+            except Exception:
+                rows = []
+            by_id = {r.get("job_id"): r for r in rows if isinstance(r, dict)}
+            rec = dict(by_id.get(entry.job_id) or {})
+            now = datetime.now().isoformat(timespec="seconds")
+            rec.update(
+                {
+                    "job_id": entry.job_id,
+                    "label": entry.label,
+                    "status": entry.status,
+                    "sid": sid or rec.get("sid", ""),
+                    "started_at": rec.get("started_at") or now,
+                }
+            )
+            if ended or entry.status in ("done", "error", "cancelled"):
+                rec["ended_at"] = now
+            by_id[entry.job_id] = rec
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump({"jobs": list(by_id.values())[-500:]}, fh, ensure_ascii=False)
+            os.replace(tmp, path)
+        except Exception:
+            logger.debug("[JobManager] parallel job manifest persist failed", exc_info=True)
+
     def submit(self, runner: "SubAgentRunner", task: str) -> str:
         """
         Start a sub-agent in the background and return a job_id immediately.
@@ -140,6 +186,7 @@ class SubAgentJobManager:
         # the correct async submit fold in the UI (incl. after refresh).
         runner._job_id = job_id
         self.register_runner(runner)
+        self._persist_job(entry, sid=getattr(runner, "_sid", "") or "")
 
         async def _run():
             try:
@@ -169,6 +216,7 @@ class SubAgentJobManager:
                 except Exception:
                     pass
                 self.unregister_runner(runner)
+                self._persist_job(entry, ended=True)
 
         entry._asyncio_task = asyncio.create_task(_run())
         logger.info(f"[JobManager] submitted job {job_id}: {entry.label}")
@@ -204,6 +252,7 @@ class SubAgentJobManager:
         if entry._asyncio_task and not entry._asyncio_task.done():
             entry._asyncio_task.cancel()
             logger.warning(f"[JobManager] job {job_id} cancelled during cleanup")
+        self._persist_job(entry, ended=True)
         del self._jobs[job_id]
         return True
 
@@ -541,6 +590,7 @@ class SubAgentRunner:
         # First-turn input: task description (tool docs are no longer manually injected if Native FC is active)
         # Note: In Native FC, the tool docs are sent via tools parameter. In XML mode, they are injected into system_prompt.
         current_input = task
+        tool_images: list[dict] = []
         # After Native FC tool rounds, results are in chat history via add_tool_result — skip user msg
         skip_add_user = False
 
@@ -564,9 +614,11 @@ class SubAgentRunner:
                         tool_choice=current_tool_choice,
                         tool_call_strategy=self.tool_call_strategy,
                         skip_add_user=skip_add_user,
+                        **({"image_b64_list": tool_images} if tool_images else {}),
                     ),
                     timeout=120.0,
                 )
+                tool_images = []
             except asyncio.TimeoutError:
                 logger.error(f"[SubAgentRunner] LLM call timed out at turn {turn}")
                 return "Error: LLM call timed out"
@@ -636,6 +688,10 @@ class SubAgentRunner:
                     except Exception as e:
                         tool_result = f"Error: tool {t_name} execution failed -- {e}"
 
+                    if isinstance(tool_result, dict) and tool_result.get("__mcp_multimodal__"):
+                        if getattr(self._chat_api, "is_img_model", False):
+                            tool_images.extend(tool_result.get("images") or [])
+                        tool_result = tool_result.get("text") or "(tool image)"
                     # Emit tool_result event to frontend
                     await self._emit_sub(
                         "tool_result",

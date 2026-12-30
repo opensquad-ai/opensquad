@@ -2,6 +2,7 @@
  * SessionSidebar — sessions for the active workspace, grouped by
  * 置顶 / 通讯 / 最近 / 归档.
  */
+import { sessionDisplayName } from '../../utils/sessionDisplay';
 import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
 import { OpenSquadLoader } from '../OpenSquadLoader';
@@ -27,7 +28,9 @@ import {
   Search,
   FileDown,
   BarChart3,
+  StickyNote,
 } from 'lucide-react';
+import { openNotesTab } from '../../utils/notesTab';
 import { agentSessionAPI, AgentSession } from '../../services/api';
 import { exportSessionToMarkdown } from '../../utils/sessionExport';
 import {
@@ -44,6 +47,7 @@ import {
   SESSION_HISTORY_PAGE_SIZE,
 } from '../../utils/sessionTimelineCache';
 import { buildTimelineFromSession } from '../../utils/aiChatTimeline';
+import { useIsCompactAgentWeb } from '../../hooks/useMatchMedia';
 import { pathsEqual } from '../../utils/workspaceStore';
 import {
   groupSessionsForSidebar,
@@ -98,6 +102,7 @@ interface SessionSidebarProps {
   agentsActive?: boolean;
   isOpen: boolean;
   sessionTitleUpdate?: { id: string; title: string } | null;
+  tabTitles?: Readonly<Record<string, string>>;
   /** Session ids currently running a parallel turn */
   busySessionIds?: string[];
   /** Session ids this client is streaming right now (fills the gap before the
@@ -182,7 +187,7 @@ const SidebarSection: React.FC<{
   onToggle: () => void;
   children: React.ReactNode;
 }> = ({ title, count, open, onToggle, children }) => (
-  <div className="mb-1">
+  <div className="mb-1" hidden={count === 0}>
     {/* The header is a theme-tinted card (see `.os-group-header`) and is wrapped
         in `px-1.5` instead of using `w-full` + `mx-1.5`: the wrapper keeps the
         card aligned with the session rows, which use `mx-1.5` themselves. */}
@@ -190,7 +195,7 @@ const SidebarSection: React.FC<{
       <button
         type="button"
         aria-expanded={open}
-        className="os-group-header w-full flex items-center gap-1 px-2 py-1 text-[10px] font-semibold uppercase tracking-wide text-textMuted hover:text-textMain"
+        className="os-group-header w-full flex items-center gap-1.5 px-2 py-1.5 text-[12px] font-medium text-textMuted hover:text-textMain"
         onClick={onToggle}
       >
         <FoldChevron open={open} />
@@ -228,6 +233,7 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
   agentsActive = false,
   isOpen,
   sessionTitleUpdate,
+  tabTitles,
   busySessionIds = [],
   streamingSessionIds = [],
   unseenCompleteSessionIds = [],
@@ -244,6 +250,15 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
   onOpenSettings,
 }) => {
   const { t, i18n } = useTranslation();
+  // Touch has no hover, so the row's action strip was invisible on a phone —
+  // which made pin / archive / export / rename unreachable, AND left six
+  // invisible buttons occupying the right of every row: tapping there hit
+  // "archive" instead of opening the session. Compact shows them; desktop keeps
+  // the hover reveal (that is what keeps a dense list readable).
+  const compactChrome = useIsCompactAgentWeb();
+  const rowActionsClass = compactChrome
+    ? 'flex items-center gap-0.5 shrink-0'
+    : 'os-session-actions opacity-0 group-hover:opacity-100 flex items-center gap-0.5 shrink-0 group-focus-within:opacity-100';
   const ageLocale: 'zh' | 'en' = i18n.language?.startsWith('zh') ? 'zh' : 'en';
   const [sessions, setSessions] = useState<AgentSession[]>([]);
   const [hasMore, setHasMore] = useState(false);
@@ -739,10 +754,14 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
     exitSelectMode();
   };
 
+  const rowTitle = (session: AgentSession) => sessionDisplayName(
+    session.id, session.title, t('aiChat.draftTitle'), t('aiChat.systemThread'), tabTitles?.[session.id],
+  );
+
   const startRename = (e: React.MouseEvent, session: AgentSession) => {
     e.stopPropagation();
     setEditingId(session.id);
-    setEditingTitle(session.title || '');
+    setEditingTitle(rowTitle(session));
   };
 
   const commitRename = async () => {
@@ -779,14 +798,15 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
     });
     const unseenComplete = !busy && !isCurrent && unseenCompleteSessionIds.includes(session.id);
     const confirming = confirmingDeleteId === session.id;
+    const label = rowTitle(session);
     const editing = editingId === session.id;
     const marked = selectMode && selectedIds.has(session.id);
 
     return (
       <div
         key={rowKey}
-        title={session.title || session.id}
-        className={`group os-interactive flex items-center gap-1 mx-1.5 px-2.5 py-1.5 rounded-xl cursor-pointer text-[12px] text-textMain ${
+        title={label}
+        className={`group relative os-interactive flex items-center gap-1 mx-1.5 px-2.5 py-2 rounded-lg cursor-pointer text-[13px] text-textMain ${
           isCurrent ? 'is-active' : ''
         } ${marked ? 'bg-black/[0.04] dark:bg-white/[0.06]' : ''}`}
         onClick={(e) => {
@@ -855,7 +875,7 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
           ) : (
             <>
               <div className="truncate font-normal flex items-center gap-1">
-                <span className="truncate">{session.title || session.id}</span>
+                <span className="truncate">{label}</span>
                 {isPendingPrimary ? (
                   <span
                     className="shrink-0 text-[9px] px-1 rounded bg-black/5 dark:bg-white/10 text-textMuted"
@@ -865,21 +885,21 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
                   </span>
                 ) : isPrimary ? (
                   <span
-                    className="shrink-0 text-[9px] px-1 rounded bg-amber-500/20 text-amber-700 dark:text-amber-300"
+                    className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-primary/10 text-primary"
                     title={t('aiChat.sessionSidebar.externalBadgeTitle')}
                   >
                     {t('aiChat.sessionSidebar.externalBadge')}
                   </span>
                 ) : null}
               </div>
-              <div className="truncate text-[10px] opacity-70">
+              <div className="truncate text-[11px] mt-0.5 text-textMuted">
                 {formatRelativeAge(session.last_updated || session.created_at, { locale: ageLocale })}
               </div>
             </>
           )}
         </div>
         {!editing && !confirming ? (
-          <div className="opacity-0 group-hover:opacity-100 flex items-center gap-0.5 shrink-0">
+          <div className={rowActionsClass}>
             {!isPrimary && onSetPrimarySession ? (
               <button
                 type="button"
@@ -1002,7 +1022,7 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
         onPointerUp={onResizePointerUp}
         className="absolute right-0 top-0 bottom-0 w-1.5 translate-x-1/2 cursor-col-resize z-10 hover:bg-primary/30"
       />
-      <div className="h-11 px-2 border-b border-border box-border flex items-center shrink-0">
+      <div className="h-12 px-2 flex items-center shrink-0">
         <UiModeSwitch
           uiMode={uiMode}
           onUiModeChange={onUiModeChange}
@@ -1011,45 +1031,35 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
         />
       </div>
 
-      <div className="px-2 py-2 space-y-1 border-b border-border/60 shrink-0">
+      <div className="os-session-tools">
         <button
           type="button"
           disabled={!workspaceRootPath}
           onClick={() => onNewSession(workspaceRootPath || undefined)}
-          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[14px] font-normal text-textMain os-interactive disabled:opacity-40"
+          className="os-new-session disabled:opacity-40"
         >
-          <MessageSquarePlus size={16} className="text-textMuted/70" />
+          <MessageSquarePlus size={16} />
           {t('aiChat.newChat')}
         </button>
         <button
           type="button"
           onClick={() => onOpenSearch?.()}
-          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[14px] font-normal text-textMain os-interactive"
+          className="os-session-search w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[14px] font-normal text-textMain os-interactive"
         >
           <Search size={16} className="text-textMuted/70" />
           <span className="flex-1 text-left">{t('aiChat.search.title')}</span>
         </button>
-        {/* The "export this session" row moved into the context panel, under
-            compress (see SoloContextFooter) — that is where the other
-            per-session context actions live. The hover-only per-row icon below
-            stays: it is the only way to export a session that is not open. */}
+        {/* Global scratchpad. The same notes are readable by the agent through
+            the `notes` tool, so this is the place for "记一下" without opening
+            a chat. Agent/group scoped pads stay on their contact-rail rows. */}
         <button
           type="button"
-          disabled={!workspaceRootPath}
-          onClick={() => onOpenScheduledTasks?.()}
-          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[14px] font-normal text-textMain os-interactive disabled:opacity-40"
+          data-testid="sidebar-notes"
+          onClick={() => openNotesTab('all')}
+          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[14px] font-normal text-textMain os-interactive"
         >
-          <Clock size={16} className="text-textMuted/70" />
-          {t('aiChat.scheduledTasks')}
-        </button>
-        <button
-          type="button"
-          disabled={!workspaceRootPath}
-          onClick={() => onOpenTasks?.()}
-          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[14px] font-normal text-textMain os-interactive disabled:opacity-40"
-        >
-          <ListTodo size={16} className="text-textMuted/70" />
-          {t('taskPanel.title')}
+          <StickyNote size={16} className="text-textMuted/70" />
+          <span className="flex-1 text-left">{t('notes.padTitle', { defaultValue: '便签' })}</span>
         </button>
         <button
           type="button"
@@ -1062,6 +1072,24 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
         >
           <BarChart3 size={16} className={statsActive ? 'text-primary' : 'text-textMuted/70'} />
           {t('agentTokenStats.menuLabel')}
+        </button>
+        <button
+          type="button"
+          disabled={!workspaceRootPath}
+          onClick={() => onOpenScheduledTasks?.()}
+          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[14px] font-normal text-textMain os-interactive disabled:opacity-40"
+        >
+          <Clock size={16} className="text-textMuted/70" />
+          {t('aiChat.scheduleLabel')}
+        </button>
+        <button
+          type="button"
+          disabled={!workspaceRootPath}
+          onClick={() => onOpenTasks?.()}
+          className="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-[14px] font-normal text-textMain os-interactive disabled:opacity-40"
+        >
+          <ListTodo size={16} className="text-textMuted/70" />
+          {t('taskPanel.title')}
         </button>
         <button
           type="button"
@@ -1198,7 +1226,7 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
       <div
         ref={listRef}
         onScroll={handleListScroll}
-        className="flex-1 min-h-0 overflow-y-auto os-depth-nest os-depth-nest--flush"
+        className="os-session-history flex-1 min-h-0 overflow-y-auto"
       >
         {!workspaceRootPath ? (
           <div className="px-3 py-4 text-[11px] text-textMuted/70">{t('aiChat.needWorkspaceFirst')}</div>
@@ -1212,11 +1240,7 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
               open={sectionOpen.pinned}
               onToggle={() => setSectionOpen((s) => ({ ...s, pinned: !s.pinned }))}
             >
-              {sections.pinned.length === 0 ? (
-                <div className="px-3 py-1 text-[10px] text-textMuted/50">{t('aiChat.none')}</div>
-              ) : (
-                sections.pinned.map((s) => renderRow(s, `pinned:${s.id}`))
-              )}
+              {sections.pinned.map((s) => renderRow(s, `pinned:${s.id}`))}
             </SidebarSection>
             <SidebarSection
               title={t('aiChat.sessionSidebar.comms')}
@@ -1224,13 +1248,7 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
               open={sectionOpen.comms}
               onToggle={() => setSectionOpen((s) => ({ ...s, comms: !s.comms }))}
             >
-              {sections.comms.length === 0 ? (
-                <div className="px-3 py-1 text-[10px] text-textMuted/50">
-                  {t('aiChat.sessionSidebar.noCommsSession')}
-                </div>
-              ) : (
-                sections.comms.map((s) => renderRow(s, `comms:${s.id}`))
-              )}
+              {sections.comms.map((s) => renderRow(s, `comms:${s.id}`))}
             </SidebarSection>
             <SidebarSection
               title={t('aiChat.recent')}
@@ -1238,11 +1256,7 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
               open={sectionOpen.recent}
               onToggle={() => setSectionOpen((s) => ({ ...s, recent: !s.recent }))}
             >
-              {sections.recent.length === 0 ? (
-                <div className="px-3 py-1 text-[10px] text-textMuted/50">{t('aiChat.none')}</div>
-              ) : (
-                sections.recent.map((s) => renderRow(s, `recent:${s.id}`))
-              )}
+              {sections.recent.map((s) => renderRow(s, `recent:${s.id}`))}
             </SidebarSection>
             <SidebarSection
               title={t('aiChat.archive')}
@@ -1250,11 +1264,7 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
               open={sectionOpen.archive}
               onToggle={() => setSectionOpen((s) => ({ ...s, archive: !s.archive }))}
             >
-              {sections.archive.length === 0 ? (
-                <div className="px-3 py-1 text-[10px] text-textMuted/50">{t('aiChat.none')}</div>
-              ) : (
-                sections.archive.map((s) => renderRow(s, `archive:${s.id}`))
-              )}
+              {sections.archive.map((s) => renderRow(s, `archive:${s.id}`))}
             </SidebarSection>
             {hasMore ? (
               <div className="px-3 py-2">
@@ -1305,6 +1315,7 @@ const SessionSidebarInner: React.FC<SessionSidebarProps> = ({
           }
         />
       )}
+
     </div>
     </div>
   );

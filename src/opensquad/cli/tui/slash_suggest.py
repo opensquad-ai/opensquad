@@ -22,8 +22,8 @@ def slash_completions(value: str, *, limit: int = 64) -> list[tuple[str, str]]:
     out: list[tuple[str, str]] = []
     if at_first:
         token = parts[0] if parts else ""
-        for cmd in match_commands(token)[:limit]:
-            out.append((f"{prefix}{cmd.name}", cmd.help))
+        for match in match_commands(token)[:limit]:
+            out.append((f"{prefix}{match.name}", match.help))
         return out
 
     if not parts:

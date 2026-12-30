@@ -101,8 +101,14 @@ export function ChatScrollHud({
     <div
       className="pointer-events-none absolute right-1 bottom-4 z-20 transition-opacity duration-300"
       style={{ opacity: active ? 1 : 0, pointerEvents: active ? undefined : 'none' }}
+      // A hidden control must not be hit-testable. The inner column used to be
+      // `pointer-events-auto` unconditionally, and that overrides the parent's
+      // `none` — so while the HUD sat at opacity 0 it still swallowed taps in
+      // the bottom-right of the message area (a tap on a message jumped the
+      // view instead of opening it). Fade and hit-testing now move together.
+      aria-hidden={!active}
     >
-      <div className="pointer-events-auto flex flex-col gap-2">
+      <div className={`${active ? 'pointer-events-auto' : 'pointer-events-none'} flex flex-col gap-2`}>
         {showTop && (
           <button
             type="button"

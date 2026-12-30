@@ -52,6 +52,15 @@ describe('isSessionRowBusy', () => {
     expect(isSessionRowBusy({ sessionId: FINISHED, streamingSessionIds: [FINISHED] })).toBe(true);
   });
 
+  it('R5 a brand-new chat has no turn of its own — the composer keeps Send', () => {
+    // Reported 2026-10-31: opening a new session while another one ran painted the
+    // red Stop button onto the empty landing (and pressing it called
+    // stopTask({all:true})). The composer asks this same per-session question, so
+    // an empty sid must never resolve to "busy" whatever the agent is doing.
+    expect(isSessionRowBusy({ sessionId: '', busySessionIds: [RUNNING] })).toBe(false);
+    expect(isSessionRowBusy({ sessionId: '', streamingSessionIds: [RUNNING] })).toBe(false);
+  });
+
   it('R4 the client-side evidence is per session too', () => {
     expect(
       isSessionRowBusy({

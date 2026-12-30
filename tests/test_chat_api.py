@@ -4,6 +4,10 @@ Tests cover: add_user_message, add_tool_result, _is_tool_result_msg,
 _build_conv_text, _prepare_messages entry logic.
 """
 
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 
 
@@ -19,6 +23,56 @@ def chat():
         prompt="You are a helpful assistant.",
         reduction_strategy="start",
     )
+
+
+def _client(create):
+    return SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create)), close=AsyncMock())
+
+
+async def _reply(*, interrupted=False):
+    yield SimpleNamespace(
+        choices=[SimpleNamespace(delta=SimpleNamespace(content="done"), finish_reason="stop")],
+    )
+    if interrupted:
+        raise RuntimeError("429 rate limit")
+
+
+@pytest.mark.asyncio
+async def test_model_switch_wakes_rate_limited_stream_with_new_client_and_same_turn(chat, monkeypatch):
+    started = asyncio.Event()
+
+    async def limited(**kwargs):
+        started.set()
+        raise RuntimeError("429 rate limit")
+
+    old = _client(AsyncMock(side_effect=limited))
+    new = _client(AsyncMock(return_value=_reply()))
+    chat.client = old
+    chat.printer = Mock()
+    monkeypatch.setattr(chat, "_build_client", lambda: new)
+    monkeypatch.setattr(chat, "_count_tokens", lambda *_: 3)
+    tools = [{"type": "function", "function": {"name": "lookup"}}]
+    pending = asyncio.create_task(chat.chat("continue", tools=tools))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    await chat.reload_model({"model_name": "DeepSeek-Flash", "temperature": 0.75})
+    await asyncio.wait_for(pending, timeout=2)
+    old.chat.completions.create.assert_awaited_once()
+    new.chat.completions.create.assert_awaited_once()
+    sent = new.chat.completions.create.await_args.kwargs
+    assert sent["model"] == "DeepSeek-Flash" and sent["temperature"] == 0.75
+    assert sent["tools"] == tools
+    assert sent["messages"] == old.chat.completions.create.await_args.kwargs["messages"]
+    assert sum(m["role"] == "user" and m["content"] == "continue" for m in chat.req) == 1
+
+
+@pytest.mark.asyncio
+async def test_rate_limit_after_content_does_not_repeat_a_partial_turn(chat, monkeypatch):
+    create = AsyncMock(return_value=_reply(interrupted=True))
+    chat.client = _client(create)
+    chat.printer = Mock()
+    monkeypatch.setattr(chat, "_count_tokens", lambda *_: 3)
+    await asyncio.wait_for(chat.chat("continue"), timeout=2)
+    create.assert_awaited_once()
 
 
 class TestLazyInitialization:

@@ -106,9 +106,10 @@ export const PRESET_METAS: PresetMeta[] = [
   {
     id: 'ink-green',
     primary: '#3A6B52',
+    darkPrimary: '#88C7A6',
     surfaceHue: 38,
-    // Warm parchment — lighter & a touch livelier
-    light: { bg: '#F6F3EC', panel: '#FFFEFB', border: '#E6DFD2' },
+    // A low-chroma paper surface keeps both rails and long file lists legible.
+    light: { bg: '#F5F7F4', panel: '#FFFFFF', border: '#DFE5E0' },
     dark: { bg: '#1A1F1C', panel: '#242A26', border: '#343B36' },
     i18nNameKey: 'themeSettings.presets.inkGreen.name',
     i18nDescKey: 'themeSettings.presets.inkGreen.desc',
@@ -595,9 +596,11 @@ export function buildPalette(opts: {
 
   // Tint surfaces toward primary — purity raises liveliness
   const tintAmount = opts.appearance === 'light' ? 0.035 + tint * 0.14 : 0.05 + tint * 0.16;
-  let bg = mixHex(base.bg, primary, tintAmount);
+  // Ink green uses the accent mainly for actions. Large panels get a smaller tint.
+  const paper = opts.appearance === 'light' && opts.preset === 'ink-green';
+  let bg = mixHex(base.bg, primary, paper ? tintAmount * 0.2 : tintAmount);
   let panel = mixHex(base.panel, primary, tintAmount * 0.4);
-  let border = mixHex(base.border, primary, tintAmount * 0.55);
+  let border = mixHex(base.border, primary, tintAmount * (paper ? 0.16 : 0.55));
 
   // Pick a foreground that contrasts with the primary fill. We don't reuse
   // `textMain` because the page text colour is derived against the *page*
@@ -611,7 +614,7 @@ export function buildPalette(opts: {
     const c = hexToRgb(bg);
     const bgHsl = rgbToHsl(c.r, c.g, c.b);
     // Rail (side cards): slightly deeper than page, gentle chroma
-    const rail = hslToHex(
+    const rail = paper ? base.bg : hslToHex(
       bgHsl.h,
       clamp(bgHsl.s + 2 + tint * 6, 6, 26),
       clamp(bgHsl.l - 2 - cT * 1.5, 88, 95),
@@ -619,27 +622,28 @@ export function buildPalette(opts: {
     // Nest (wells inside rails): one soft step deeper
     const railRgb = hexToRgb(rail);
     const railHsl = rgbToHsl(railRgb.r, railRgb.g, railRgb.b);
-    const nest = hslToHex(
+    const nest = paper ? mixHex(rail, primary, 0.025 + tint * 0.03) : hslToHex(
       railHsl.h,
       clamp(railHsl.s + 1 + tint * 2, 6, 28),
       clamp(railHsl.l - 2.5, 84, 93),
     );
     // Stage (page wash): lighter than rail, still carries theme hue
-    const stage = hslToHex(
+    const stage = paper ? bg : hslToHex(
       railHsl.h,
       clamp(railHsl.s * 0.55 + 2 + tint * 5, 6, 22),
       clamp(railHsl.l + 3.2 + (1 - tint) * 0.8, 93, 97),
     );
     // Panel (center column): lightest surface — whiter than rails, soft tint (not pure white)
-    panel = hslToHex(
+    panel = paper ? mixHex(base.panel, primary, tint * 0.009) : hslToHex(
       railHsl.h,
       clamp(railHsl.s * 0.4 + 1.5 + tint * 4, 5, 18),
       clamp(railHsl.l + 5.2 + (1 - tint) * 0.6, 95.5, 98.2),
     );
     const { textMain, textMuted } = deriveTextColors({
       appearance: 'light',
-      surfaceHue: sh,
-      cT,
+      surfaceHue: paper ? 150 : sh,
+      // Keep mid-range text softer on white paper while preserving both slider endpoints.
+      cT: paper ? cT ** 1.5 : cT,
       cTarget,
       refs: [rail, panel],
     });

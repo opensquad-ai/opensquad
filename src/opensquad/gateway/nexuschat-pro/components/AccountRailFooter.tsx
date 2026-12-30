@@ -36,7 +36,7 @@ export const AccountRailFooter: React.FC<AccountRailFooterProps> = ({
 
   return (
     <div className="shrink-0 border-t border-border/60 p-2">
-      <div className="flex items-center gap-1.5 rounded-xl bg-black/[0.04] px-2 py-1.5 dark:bg-white/[0.06]">
+      <div className="flex items-center gap-1.5 px-1 py-1">
         <button
           type="button"
           onClick={onOpenProfile}
@@ -61,7 +61,7 @@ export const AccountRailFooter: React.FC<AccountRailFooterProps> = ({
               ?
             </span>
           )}
-          <span className="min-w-0 truncate text-[12px] font-medium text-textMain">{name}</span>
+          <span className="min-w-0 truncate text-[13px] font-medium text-textMain">{name}</span>
         </button>
         {shortcuts}
         <div className="flex shrink-0 items-center gap-0.5">

@@ -74,6 +74,10 @@ class XMLToolCallStrategy(ToolCallStrategy):
     </tool_call>
     """
 
+    def __init__(self, tool_registry, tool_filter: str | list[str] = "all"):
+        super().__init__(tool_registry)
+        self.tool_filter = tool_filter
+
     def prepare_llm_call(self, system_prompt: str) -> dict[str, Any]:
         """
         Inject tool descriptions into system prompt
@@ -83,7 +87,7 @@ class XMLToolCallStrategy(ToolCallStrategy):
             - tools: None (XML mode doesn't use API-level tools)
         """
         # Generate text-based tool descriptions
-        tool_desc = self.tool_registry.generate_tool_descriptions()
+        tool_desc = self.tool_registry.generate_tool_descriptions() if "{{TOOL_DESCRIPTIONS}}" in system_prompt else ""
 
         # Replace placeholder in system prompt
         final_prompt = system_prompt.replace("{{TOOL_DESCRIPTIONS}}", tool_desc)
@@ -488,7 +492,7 @@ class ToolCallStrategySelector:
         if mode == "native":
             if not supports_fc:
                 logger.warning(f"Model {model_name} may not support Function Calling. Falling back to XML mode.")
-                return XMLToolCallStrategy(tool_registry)
+                return XMLToolCallStrategy(tool_registry, tool_filter=tool_filter)
 
             # Check if we have implemented Native FC for this provider
             is_implemented = ToolCallStrategySelector._is_native_fc_implemented(provider)
@@ -501,14 +505,14 @@ class ToolCallStrategySelector:
                     f"Native FC not implemented for provider {provider}; falling back to XML. "
                     f"The API would accept the tools parameter and ignore it, leaving tools unavailable."
                 )
-                return XMLToolCallStrategy(tool_registry)
+                return XMLToolCallStrategy(tool_registry, tool_filter=tool_filter)
 
             logger.info(f"Using Native Function Calling for {model_name} (filter: {tool_filter})")
             return NativeToolCallStrategy(tool_registry, tool_filter=tool_filter)
 
         elif mode == "xml":
             logger.info(f"Using XML format (forced by config) for {model_name}")
-            return XMLToolCallStrategy(tool_registry)
+            return XMLToolCallStrategy(tool_registry, tool_filter=tool_filter)
 
         elif mode == "auto":
             # Auto mode: Use Native FC only if BOTH:
@@ -521,14 +525,14 @@ class ToolCallStrategySelector:
                 return NativeToolCallStrategy(tool_registry, tool_filter=tool_filter)
             elif supports_fc and not is_implemented:
                 logger.info(f"Auto-selected XML format for {model_name}: Native FC not yet implemented for {provider}")
-                return XMLToolCallStrategy(tool_registry)
+                return XMLToolCallStrategy(tool_registry, tool_filter=tool_filter)
             else:
                 logger.info(f"Auto-selected XML format for {model_name}: model does not support Native FC")
-                return XMLToolCallStrategy(tool_registry)
+                return XMLToolCallStrategy(tool_registry, tool_filter=tool_filter)
 
         else:
             logger.warning(f"Unknown tool_call_mode: {mode}. Falling back to XML.")
-            return XMLToolCallStrategy(tool_registry)
+            return XMLToolCallStrategy(tool_registry, tool_filter=tool_filter)
 
     @staticmethod
     @functools.lru_cache(maxsize=8)

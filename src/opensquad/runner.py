@@ -18,15 +18,9 @@ from . import state_manager as _state_module
 
 # Compression logic lives in the _runner sub-package (extracted from this file).
 from ._provider_base import cache_miss_tokens, has_estimated_usage, reported_input_tokens
-from ._runner._compression import (
-    build_summary_payload as _build_summary_payload,
-)
-from ._runner._compression import (
-    extract_file_operations as _build_extract_file_operations,
-)
-from ._runner._compression import (
-    run_external_summarizer as _run_external_summarizer,
-)
+from ._runner._images import merge_batch_images
+from ._runner._tool_executor import ToolExecutor
+from ._runner._turn_state import TurnState
 from .chat_api import ChatAPI
 from .claude_api import ClaudeAPI
 from .context_builder import ContextBuilder
@@ -34,10 +28,10 @@ from .events import bus
 from .input_hub import input_hub
 from .message_queue import message_queue
 from .parser import ResponseParser
+from .prompt_tools import tools_for_request
 from .registry import ToolRegistry
 from .session_parallel import (
     TurnLocal,
-    get_turn_local,
     reset_turn_local,
     set_turn_local,
 )
@@ -45,6 +39,7 @@ from .sleep_controller import sleep_controller
 from .task import TaskManager
 from .tool import logger
 from .tool_call_strategy import ToolCallStrategySelector
+from .turn_lifecycle import TurnLifecycle
 from .utils import extract_and_remove_first_tag
 
 # Scheduled-task guard: a plan/announcement-only reply (no tool calls) must not
@@ -252,7 +247,7 @@ def _compiled_extract_tag_patterns(tag: str) -> tuple[re.Pattern[str], re.Patter
     )
 
 
-class AgentRunner:
+class AgentRunner(TurnState):
     """
     AgentRunner v3.5: Continuous conversation mode
     - Single session, no concept of end/new session
@@ -530,280 +525,6 @@ class AgentRunner:
         self._context_builder.hooks = self._hooks
         self._context_builder.memory_manager = self._memory_manager
 
-    def _active_tl(self) -> TurnLocal:
-        tl = get_turn_local()
-        return tl if tl is not None else self._root_tl
-
-    @property
-    def chat_api(self):
-        api = self._active_tl().chat_api
-        return api if api is not None else self._root_chat_api
-
-    @chat_api.setter
-    def chat_api(self, value):
-        tl = get_turn_local()
-        if tl is not None:
-            tl.chat_api = value
-            return
-        self._root_chat_api = value
-        self._root_tl.chat_api = value
-
-    @property
-    def _turn_sid(self) -> str:
-        return self._active_tl().sid or getattr(self, "_fallback_turn_sid", "")
-
-    @_turn_sid.setter
-    def _turn_sid(self, value: str):
-        self._active_tl().sid = value or ""
-        if get_turn_local() is None:
-            self._fallback_turn_sid = value or ""
-
-    @property
-    def _current_images(self):
-        return self._active_tl().images
-
-    @_current_images.setter
-    def _current_images(self, value):
-        self._active_tl().images = value if value is not None else []
-
-    @property
-    def _current_attachments(self):
-        return self._active_tl().attachments
-
-    @_current_attachments.setter
-    def _current_attachments(self, value):
-        self._active_tl().attachments = value if value is not None else []
-
-    @property
-    def _current_channel(self):
-        return self._active_tl().channel
-
-    @_current_channel.setter
-    def _current_channel(self, value):
-        self._active_tl().channel = value or ""
-
-    @property
-    def _current_source_chat_id(self):
-        return self._active_tl().source_chat_id
-
-    @_current_source_chat_id.setter
-    def _current_source_chat_id(self, value):
-        self._active_tl().source_chat_id = value or ""
-
-    @property
-    def _current_user_id(self):
-        return self._active_tl().user_id
-
-    @_current_user_id.setter
-    def _current_user_id(self, value):
-        self._active_tl().user_id = value or ""
-
-    @property
-    def _current_input_source(self):
-        return self._active_tl().input_source
-
-    @_current_input_source.setter
-    def _current_input_source(self, value):
-        self._active_tl().input_source = value or "unknown"
-
-    @property
-    def _current_turn(self):
-        return self._active_tl().turn
-
-    @_current_turn.setter
-    def _current_turn(self, value):
-        self._active_tl().turn = int(value or 0)
-
-    @property
-    def _current_round(self):
-        return self._active_tl().round
-
-    @_current_round.setter
-    def _current_round(self, value):
-        self._active_tl().round = int(value or 0)
-
-    @property
-    def _workflow_started_ms(self):
-        return self._active_tl().workflow_started_ms
-
-    @_workflow_started_ms.setter
-    def _workflow_started_ms(self, value):
-        self._active_tl().workflow_started_ms = float(value or 0)
-
-    @property
-    def _turn_started_ms(self):
-        return self._active_tl().turn_started_ms
-
-    @_turn_started_ms.setter
-    def _turn_started_ms(self, value):
-        self._active_tl().turn_started_ms = float(value or 0)
-
-    @property
-    def _current_tools(self):
-        return self._active_tl().current_tools
-
-    @_current_tools.setter
-    def _current_tools(self, value):
-        self._active_tl().current_tools = value
-
-    @property
-    def _current_tool_choice(self):
-        return self._active_tl().current_tool_choice
-
-    @_current_tool_choice.setter
-    def _current_tool_choice(self, value):
-        self._active_tl().current_tool_choice = value or "auto"
-
-    @property
-    def _last_user_input(self):
-        return self._active_tl().last_user_input
-
-    @_last_user_input.setter
-    def _last_user_input(self, value):
-        self._active_tl().last_user_input = value or ""
-
-    # ── Per-turn counters ───────────────────────────────────────────────
-    # These three were the last bare ``self._x`` per-turn fields: every
-    # concurrent session in this process shared them, so pane A resetting a
-    # streak while pane B was mid-turn silently discarded B's count (the exact
-    # lost-update shape of a shared counter across ``await`` points). They now
-    # follow the same ContextVar proxy as the other per-turn state above.
-    @property
-    def _auth_fallback_used(self) -> bool:
-        return self._active_tl().auth_fallback_used
-
-    @_auth_fallback_used.setter
-    def _auth_fallback_used(self, value) -> None:
-        self._active_tl().auth_fallback_used = bool(value)
-
-    @property
-    def _format_error_streak(self) -> int:
-        return self._active_tl().format_error_streak
-
-    @_format_error_streak.setter
-    def _format_error_streak(self, value) -> None:
-        self._active_tl().format_error_streak = int(value or 0)
-
-    @property
-    def _repetition_rewind_count(self) -> int:
-        return self._active_tl().repetition_rewind_count
-
-    @_repetition_rewind_count.setter
-    def _repetition_rewind_count(self, value) -> None:
-        self._active_tl().repetition_rewind_count = int(value or 0)
-
-    @property
-    def _tool_result_images(self):
-        return self._active_tl().tool_result_images
-
-    @_tool_result_images.setter
-    def _tool_result_images(self, value):
-        self._active_tl().tool_result_images = value if value is not None else []
-
-    @property
-    def _tool_result_image_paths(self):
-        return self._active_tl().tool_result_image_paths
-
-    @_tool_result_image_paths.setter
-    def _tool_result_image_paths(self, value):
-        self._active_tl().tool_result_image_paths = value if value is not None else []
-
-    @property
-    def _dynamic_context_prefix(self):
-        return self._active_tl().dynamic_context_prefix
-
-    @_dynamic_context_prefix.setter
-    def _dynamic_context_prefix(self, value):
-        self._active_tl().dynamic_context_prefix = value or ""
-
-    @property
-    def _streamed_user_text(self):
-        return self._active_tl().streamed_user_text
-
-    @_streamed_user_text.setter
-    def _streamed_user_text(self, value):
-        self._active_tl().streamed_user_text = value if value is not None else []
-
-    @property
-    def _streamed_user_tag(self):
-        return self._active_tl().streamed_user_tag
-
-    @_streamed_user_tag.setter
-    def _streamed_user_tag(self, value):
-        self._active_tl().streamed_user_tag = value
-
-    @property
-    def _current_group_id(self):
-        return self._active_tl().group_id
-
-    @_current_group_id.setter
-    def _current_group_id(self, value):
-        self._active_tl().group_id = value or ""
-
-    @property
-    def _in_task(self):
-        return self._active_tl().in_task
-
-    @_in_task.setter
-    def _in_task(self, value):
-        self._active_tl().in_task = bool(value)
-
-    @property
-    def _awaiting_user_reply(self):
-        return self._active_tl().awaiting_user_reply
-
-    @_awaiting_user_reply.setter
-    def _awaiting_user_reply(self, value):
-        self._active_tl().awaiting_user_reply = bool(value)
-
-    @property
-    def _last_user_msg_from_to_user(self):
-        return self._active_tl().last_user_msg_from_to_user
-
-    @_last_user_msg_from_to_user.setter
-    def _last_user_msg_from_to_user(self, value):
-        self._active_tl().last_user_msg_from_to_user = bool(value)
-
-    @property
-    def _auto_continue_retries(self):
-        return self._active_tl().auto_continue_retries
-
-    @_auto_continue_retries.setter
-    def _auto_continue_retries(self, value):
-        self._active_tl().auto_continue_retries = int(value or 0)
-
-    @property
-    def _tool_result_generated(self):
-        return self._active_tl().tool_result_generated
-
-    @_tool_result_generated.setter
-    def _tool_result_generated(self, value):
-        self._active_tl().tool_result_generated = bool(value)
-
-    @property
-    def _parallel_scheduled_mode(self):
-        return self._active_tl().parallel_scheduled_mode
-
-    @_parallel_scheduled_mode.setter
-    def _parallel_scheduled_mode(self, value):
-        self._active_tl().parallel_scheduled_mode = bool(value)
-
-    @property
-    def _sched_any_tool(self):
-        return self._active_tl().sched_any_tool
-
-    @_sched_any_tool.setter
-    def _sched_any_tool(self, value):
-        self._active_tl().sched_any_tool = bool(value)
-
-    @property
-    def _sched_continue_count(self):
-        return self._active_tl().sched_continue_count
-
-    @_sched_continue_count.setter
-    def _sched_continue_count(self, value):
-        self._active_tl().sched_continue_count = int(value or 0)
-
     def _turn_trace_id(self, sid: str | None = None) -> str:
         from opensquad.turn_trace import make_trace_id
 
@@ -874,7 +595,10 @@ class AgentRunner:
         from opensquad.turn_trace import append_turn_summary_file, seal_cancelled_history
 
         sealed = seal_cancelled_history(self.chat_api)
-        # The user asked for the turn to end: nothing to resume on the next boot.
+        # An explicit stop also retires this session's pending supervision wake-ups.
+        from opensquad.task_supervisor import task_supervisor
+
+        task_supervisor.session_activity(self._turn_sid or "", stopped=True)
         self._clear_task_checkpoint()
         ended_ms = int(datetime.now().timestamp() * 1000)
         started = int(getattr(self, "_workflow_started_ms", 0) or ended_ms)
@@ -1202,16 +926,6 @@ class AgentRunner:
             )
         except Exception:
             pass
-        # No session is running any more → nothing to resume, so retire the checkpoint.
-        if not busy:
-            self._clear_task_checkpoint()
-
-    # ── Task checkpoint: what a restart should resume ─────────────────────────
-    #
-    # `task_checkpoint` could always write/read/clear a record and build the
-    # `[RECOVERY_MODE]` prompt, but nothing ever called it — so a machine restart mid-task
-    # lost the task with no trace. These three methods are the writing end; the reading end
-    # is `opensquad.task_recovery.recover_pending_task`, called from `agents_boot`.
 
     def _record_task_checkpoint(
         self,
@@ -1220,6 +934,7 @@ class AgentRunner:
         tool: dict[str, Any] | None = None,
         progress: str = "",
         session_id: str = "",
+        plan: str = "",
     ) -> None:
         """Remember what this agent is doing, so a restart can ask it to continue."""
         agent_dir = str(getattr(self, "_agent_dir", "") or "")
@@ -1230,6 +945,8 @@ class AgentRunner:
         write_checkpoint(
             agent_dir,
             active=True,
+            plan=plan,
+            continuation=bool(tool or plan or getattr(self, "_current_input_source", "") == "task_recovery"),
             original_request=original_request or str(getattr(self, "_last_user_input", "") or ""),
             progress_summary=progress,
             last_turn_id=int(getattr(self, "_current_turn", 0) or 0),
@@ -1238,7 +955,7 @@ class AgentRunner:
         )
 
     def _record_tool_checkpoint(self, name: str, args: Any, status: str, result: str = "") -> None:
-        """One record per finished tool call, so a resume knows how far it got."""
+        """Keep the in-flight tool and its eventual outcome in this session."""
         self._record_task_checkpoint(
             tool={
                 "name": str(name or ""),
@@ -1250,13 +967,13 @@ class AgentRunner:
         )
 
     def _clear_task_checkpoint(self) -> None:
-        """Nothing is running any more — there is no task left to resume."""
+        """Retire this session only. Other sessions may still be running or interrupted."""
         agent_dir = str(getattr(self, "_agent_dir", "") or "")
         if not agent_dir:
             return
         from opensquad.task_checkpoint import clear_checkpoint
 
-        clear_checkpoint(agent_dir)
+        clear_checkpoint(agent_dir, session_id=str(getattr(self, "_turn_sid", "") or ""))
 
     async def _release_busy_state(self, sid: str, reason: str = "") -> None:
         """Proactively drop a session from the parallel-scheduler busy set
@@ -1272,7 +989,7 @@ class AgentRunner:
         if not sched:
             return
         try:
-            sched.finish(sid)
+            sched.finish(sid, owner=asyncio.current_task())
         except Exception as e:
             logger.debug("[Runner] _release_busy_state finish(sid=%s) raised: %s", sid, e)
         try:
@@ -1515,6 +1232,15 @@ class AgentRunner:
                 self._load_history(sid)
                 await bus.emit_async("current_session", {"id": sid, "title": "Current Session"})
                 await bus.emit_async("session_list", _get_session_manager().get_session_list())
+            else:
+                # Returning silently made a missing/corrupt history file look
+                # like a lost command: the UI had already switched and simply
+                # sat there. Say so on the same channel every other failure uses.
+                logger.warning("[Runner] load session failed sid=%s (missing or unreadable)", sid)
+                await self._emit(
+                    "error",
+                    {"message": f"无法打开会话 {sid}：文件不存在或已损坏", "sid": sid},
+                )
             return
         if content.startswith("__WITHDRAW_TURN__:"):
             _ts, _mid = self._parse_withdraw_payload(content)
@@ -1654,7 +1380,6 @@ class AgentRunner:
         """Run one user message for *sid* in an isolated TurnLocal (true parallel)."""
         from opensquad.session_model import bind_for_turn, current_api_card, should_use_agent_default
 
-        self._auth_fallback_used = False
         preferred_card = str(item.get("model_card") or "").strip() or None
         external_turn = should_use_agent_default(item.get("source"), item.get("channel"))
         # Single authority: session_model.bind_for_turn (chat payload → store → API).
@@ -1674,16 +1399,21 @@ class AgentRunner:
             (getattr(api, "base_url", None) or "")[:60],
         )
 
-        tl = TurnLocal(sid=sid, chat_api=api)
+        uid = str(item.get("user_id") or "").strip()
+        # Before binding, property setters still target the root/previous turn.
+        tl = TurnLocal(
+            sid=sid,
+            chat_api=api,
+            parallel_scheduled_mode=uid.startswith("scheduled-task:"),
+            sched_any_tool=False,
+            sched_continue_count=0,
+            auth_fallback_used=False,
+        )
         # Carry per-session Plan/Build into this turn (independent of other panes).
         try:
             from opensquad.agent_mode import MODE_BUILD, get_current_mode, set_session_mode
 
             modes = getattr(self, "_session_agent_modes", None)
-            uid = str(item.get("user_id") or "").strip()
-            self._parallel_scheduled_mode = uid.startswith("scheduled-task:")
-            self._sched_any_tool = False
-            self._sched_continue_count = 0
             # Unattended scheduled-task fires always run in Build (no Plan gate).
             if uid.startswith("scheduled-task:"):
                 set_session_mode(sid, MODE_BUILD)
@@ -1936,7 +1666,7 @@ class AgentRunner:
                         current_input,
                         image_path=_native_images,
                         image_b64_list=_b64_images,
-                        tools=self._current_tools,
+                        tools=tools_for_request(self.chat_api, self._current_tools, first=_is_first_turn),
                         tool_choice=self._current_tool_choice,
                         # Per-turn fork: parallel sessions must not share the
                         # Native FC streaming buffer / delta callback.
@@ -2068,7 +1798,18 @@ class AgentRunner:
                             _SCHED_CONTINUE_MAX,
                         )
                         current_input = _SCHED_TRUNCATED_TC_PROMPT if _truncated_tc else _SCHED_CONTINUE_PROMPT
+                        # Later parallel turns skip add_user_message, so next_input alone is discarded.
+                        from ._runner._turn_loop import TurnLoop
+
+                        TurnLoop(self)._deliver_correction(current_input)
                         continue
+                    if stream_error or finish_reason == "length" or _truncated_tc:
+                        turn_failed = True
+                    elif self._parallel_scheduled_mode and not self._sched_any_tool and not went_to_sleep:
+                        turn_failed = True
+                        await self._emit("info", "计划任务多次未执行工具，已保留断点。")
+                    else:
+                        self._clear_task_checkpoint()
                     break
                 current_input = next_input or ""
 
@@ -2087,7 +1828,14 @@ class AgentRunner:
                 _tool_ran_this_turn = getattr(self, "_tool_result_generated", False)
                 self._tool_result_generated = False
                 if not current_input and not _tool_ran_this_turn:
+                    if not stream_error and finish_reason != "length":
+                        self._clear_task_checkpoint()
+                    else:
+                        turn_failed = True
                     break
+            else:
+                turn_failed = True
+                await self._emit("error", {"message": f"本轮已达到 {max_turns} 次执行上限，已保留断点。"})
 
             _wf_ended_ms = int(datetime.now().timestamp() * 1000)
             await self._finalize_round_usage(sid, _round_usage_start, started_ms=int(self._workflow_started_ms))
@@ -2128,7 +1876,9 @@ class AgentRunner:
                         "ended_ms": _wf_ended_ms,
                     },
                 )
-                await self._finalize_user_stop(reason="user_stop")
+                # Shutdown also cancels asyncio tasks. Only an explicit stop discards recovery state.
+                if self._session_stop_requested():
+                    await self._finalize_user_stop(reason="user_stop")
                 await self._emit("status", "Task stopped")
                 await self._maybe_emit_idle()
                 _uid = str(item.get("user_id") or getattr(self, "_current_user_id", "") or "")
@@ -2222,6 +1972,11 @@ class AgentRunner:
                 if not busy:
                     input_hub.clear_stop_request()
             reset_turn_local(token)
+            if uid.startswith(("scheduled-task:", "task:")):
+                try:
+                    await asyncio.to_thread(_get_session_manager().release_background_session, sid)
+                except Exception:
+                    logger.warning("[Runner] Could not release background session %s", sid, exc_info=True)
             try:
                 sched = getattr(self, "_parallel_scheduler", None)
                 if sched:
@@ -2233,7 +1988,7 @@ class AgentRunner:
                     # keeps the composer in "executing" state long after the
                     # reply rendered.
                     try:
-                        sched.finish(sid)
+                        sched.finish(sid, owner=asyncio.current_task())
                     except Exception:
                         pass
                     await self._emit_busy_sessions(sched.busy_sessions)
@@ -2494,8 +2249,16 @@ class AgentRunner:
                             msg_parts.append(f"[DM] {msg.sender_name}: {msg.content}")
                         if msg.images:
                             all_images.extend(msg.images)
-                    if all_images:
-                        self._current_images = (self._current_images or []) + all_images
+                    # The images belong to THIS batch. This used to update the
+                    # current value only when the batch carried any, so a batch
+                    # without images inherited the previous one — and the next
+                    # user message was stored with that stale image again. The
+                    # same picture then appeared 6 times in a row in the session
+                    # (measured 2026-10-31) and pushed the request body past the
+                    # upstream 8MB limit (413 request_too_large).
+                    # Keep the images the web input brought; the rest is this
+                    # batch's own.
+                    self._current_images = merge_batch_images(user_input_data.get("images"), all_images)
                     formatted = "\n".join(msg_parts)
                     if initial_query:
                         initial_query += f"\n\n[Simultaneously received group messages]\n{formatted}"
@@ -2567,8 +2330,9 @@ class AgentRunner:
                                 msg_parts.append(f"[DM] {msg.sender_name}: {msg.content}")
                             if msg.images:
                                 all_images.extend(msg.images)
-                        if all_images:
-                            self._current_images = all_images
+                        # Same rule as above: a batch without images must not
+                        # inherit the previous batch's.
+                        self._current_images = merge_batch_images(None, all_images)
                         initial_query = (
                             "[Messages]\n"
                             + "\n".join(msg_parts)
@@ -2754,140 +2518,20 @@ class AgentRunner:
                 if initial_query == "__COMPRESS_CONTEXT__":
                     logger.info("[Runner] Command: Manual context compression ENTER")
                     _start_ms = int(datetime.now().timestamp() * 1000)
-                    _trace_id = f"cmp_{_start_ms}_{self._current_round}"
                     await self._emit("turn_start", {"turn": 0, "started_ms": _start_ms})
-                    prev_summary = getattr(self.chat_api, "_latest_summary", "")
+                    from opensquad._runner._manual_compress import compress_session_context
 
-                    # Token-based compression: gather ALL messages and events for summarization
-                    msgs_for_summary = _get_session_manager().get_messages(limit=500)
-                    all_events_for_summary = _get_session_manager().get_events(limit=2000)
-                    summary_payload = _build_summary_payload(
-                        prev_summary,
-                        msgs_for_summary,
-                        all_events_for_summary,
-                        keep_last=None,  # Token-based, no message count threshold
-                    )
-                    # File-op tracking: tell the summarizer which files were read / modified.
-                    # The session changeset (when present) is the authoritative source for
-                    # modified files; tool events backfill reads and paths from other tools.
-                    _file_ops: dict[str, list[str]] | None = None
-                    try:
-                        from opensquad.utils.session_changeset import summary as _changeset_summary
-
-                        _root = getattr(self, "_workspace_dir", None) or getattr(
-                            _get_session_manager(), "save_dir", None
-                        )
-                        if _root and os.path.isdir(_root):
-                            _cs = _changeset_summary(_root)
-                            _file_ops = _build_extract_file_operations(
-                                msgs_for_summary, all_events_for_summary, changeset_files=_cs.get("files")
-                            )
-                    except Exception:
-                        _file_ops = None
-                    if _file_ops is None:
-                        _file_ops = _build_extract_file_operations(msgs_for_summary, all_events_for_summary)
-                    summary_payload = _build_summary_payload(
-                        prev_summary,
-                        msgs_for_summary,
-                        all_events_for_summary,
-                        keep_last=None,  # Token-based, no message count threshold
-                        file_ops=_file_ops,
-                    )
-
-                    summary_stream_id = f"compress_{_trace_id}"
-                    summary_text_chunks: list[str] = []
-
-                    async def _on_summary_chunk(delta: str):
-                        summary_text_chunks.append(delta)
-                        await self._emit(
-                            "summary_stream",
-                            {
-                                "id": summary_stream_id,
-                                "delta": delta,
-                                "trace_id": _trace_id,
-                            },
-                        )
-
-                    # Call external summarizer LLM (separate from current agent) with streaming output
-                    summary_text = await _run_external_summarizer(
-                        summary_payload,
-                        base_url=self.chat_api.base_url,
-                        api_key=self.chat_api.api_key,
-                        model=self.chat_api.model,
-                        on_chunk=_on_summary_chunk,
-                    )
-                    if not summary_text and summary_text_chunks:
-                        summary_text = "".join(summary_text_chunks).strip()
-                    await self._emit(
-                        "summary_stream",
-                        {
-                            "id": summary_stream_id,
-                            "done": True,
-                            "trace_id": _trace_id,
-                        },
-                    )
-
-                    result = _get_session_manager().compress_current_session(
-                        previous_summary=prev_summary, external_summary=summary_text
-                    )
-                    if result.get("compressed"):
-                        self.chat_api._latest_summary = result.get("summary_content", "")
-                    if summary_text:
-                        _summary_evt = {
-                            "event": "context_summary_generated",
-                            "text": "Context summary generated",
-                            "summary": summary_text,
-                            "trace_id": _trace_id,
-                        }
-                        # Persist so refresh/history replay can still show the generated summary
-                        _get_session_manager().add_event("info", _summary_evt, turn_id=0, round_id=self._current_round)
-                        # Persist an explicit summary message as durable fallback for UI recovery
-                        # when realtime WS events are dropped during reconnect.
-                        _get_session_manager().add_message("system", summary_text, msg_type="context_summary")
-                        await self._emit("info", _summary_evt)
-                        # Archive into self_learn corpus (append-only learning material)
-                        try:
-                            from plugins.self_learn.archive import archive_compression_summary
-
-                            _sm = _get_session_manager()
-                            _title = ""
-                            try:
-                                _title = str((_sm.session_data or {}).get("title") or "")
-                            except Exception:
-                                pass
-                            archive_compression_summary(
-                                summary_text,
-                                session_id=_sm.get_current_session_id() or "",
-                                session_title=_title,
-                                source="manual_compress",
-                                agent_dir=getattr(self, "_agent_dir", None) or None,
-                                agent_id=getattr(self, "_agent_id", "") or "",
-                            )
-                        except Exception:
-                            logger.debug("[Runner] self_learn archive skipped", exc_info=True)
-                    self._load_history()
-                    self.chat_api.req = self.chat_api._prepare_messages()
                     sid = _get_session_manager().get_current_session_id()
-                    history_data = {
-                        "messages": _get_session_manager().get_messages(),
-                        "events": _get_session_manager().get_events(),
-                        "session_id": sid,
-                        "is_working_session": True,
-                        "reason": "compression",
-                    }
-                    await bus.emit_async("history_sync", history_data)
-                    await bus.emit_async("current_session", {"id": sid, "title": "Current Session"})
-                    await bus.emit_async("session_list", _get_session_manager().get_session_list())
-                    # Force prompt refresh so CONTEXT_SUMMARY replacement takes effect immediately.
-                    # Also force one prompt_update snapshot after compression even if textual diff
-                    # is not detected by equality checks.
-                    self._context_builder.reset_prompt_snapshot()
-                    await self._setup_prompt()
+                    result = await compress_session_context(self, sid=sid, emit=self._emit)
+                    if result.get("compressed"):
+                        self._load_history()
+                        self.chat_api.req = self.chat_api._prepare_messages()
+                        await bus.emit_async("current_session", {"id": sid, "title": "Current Session"})
+                        await bus.emit_async("session_list", _get_session_manager().get_session_list())
+                        self._context_builder.reset_prompt_snapshot()
+                        await self._setup_prompt()
                     _end_ms = int(datetime.now().timestamp() * 1000)
                     await self._emit("turn_elapsed", {"started_ms": _start_ms, "ended_ms": _end_ms})
-                    # Broadcast updated token stats after compression so frontend
-                    # reflects the reduced context size immediately.
-                    await self._broadcast_token_stats()
                     initial_query = None
                     continue
 
@@ -2950,6 +2594,13 @@ class AgentRunner:
                             else:
                                 # Switch failed (target session does not exist), stay on current session
                                 logger.warning(f"[Runner] Session {sid} not found, staying on {current_sid}")
+                                # Staying put is the right recovery, but the client had
+                                # already moved its pane — without this frame the switch
+                                # looks like a click that never registered.
+                                await self._emit(
+                                    "error",
+                                    {"message": f"无法打开会话 {sid}：文件不存在或已损坏", "sid": sid},
+                                )
                         else:
                             # Same session: skip reload
                             logger.info(f"[Runner] Same session {sid}, skip context switch")
@@ -3009,6 +2660,7 @@ class AgentRunner:
                 self._turn_sid = _get_session_manager().get_current_session_id()
                 await self._emit("user_msg", initial_query)
 
+            self._record_task_checkpoint(original_request=initial_query)
             # Initialize task
             initial_query, task_id = self._prepare_task(initial_query)
 
@@ -3577,7 +3229,7 @@ class AgentRunner:
                             image_b64_list=_b64_images,
                             audio_path=_audio_paths if getattr(self.chat_api, "is_audio_model", False) else None,
                             video_path=_video_paths if getattr(self.chat_api, "is_video_model", False) else None,
-                            tools=self._current_tools,
+                            tools=tools_for_request(self.chat_api, self._current_tools, first=_is_first_turn),
                             tool_choice=self._current_tool_choice,
                             # Per-turn fork: parallel sessions must not share the
                             # Native FC streaming buffer / delta callback.
@@ -3846,6 +3498,8 @@ class AgentRunner:
                     f"[Runner] _handle_turn_result => stop={stop}, next_input_len={len(next_input) if next_input else 0}, went_to_sleep={went_to_sleep}"
                 )
 
+                if (went_to_sleep or stop) and not stream_error and finish_reason != "length":
+                    self._clear_task_checkpoint()
                 if went_to_sleep:
                     # KEY CHANGE: LLM has called system.wait or finished replying.
                     # In the 'never stop' architecture, the LLM stays in the inner loop
@@ -4573,45 +4227,10 @@ class AgentRunner:
 
         return None
 
-    @staticmethod
-    def _truncate_result_text(text: str, max_len: int | None) -> str:
-        """Truncate text to max_len chars, preserving head and tail portions.
-        If max_len is None or <= 0, no truncation is applied."""
-        if max_len is None or max_len <= 0 or len(text) <= max_len:
-            return text
-        if max_len >= 50000:
-            return text[:25000] + "...[truncated]..." + text[-10000:]
-        else:
-            return text[:1000] + "...[truncated]..." + text[-500:]
+    _truncate_result_text = staticmethod(ToolExecutor.truncate_result_text)
 
     def _summarize_result(self, name: str, result: Any) -> str:
-        now = datetime.now().strftime("%H:%M:%S")
-        # MCP multimodal result (contains screenshots): keep only the text portion
-        if isinstance(result, dict) and result.get("__mcp_multimodal__"):
-            text = result.get("text", "")
-            img_count = len(result.get("images", []))
-            res_str = f"{text} [+{img_count} screenshot(s) attached]"
-        else:
-            res_str = str(result)
-
-        # Skill-related reads should preserve content to avoid cutting SKILL.md
-        tool_name = (name or "").lower()
-        is_skill_read = "read_skill" in tool_name or "activate_skill" in tool_name
-        is_skill_related = is_skill_read or "skill" in tool_name
-
-        # read_skill/activate_skill: no truncation
-        # other skill-related tools: allow much larger payload before truncation
-        # normal tools: use tool_output_max_chars from agent config (default 50000)
-        if is_skill_read:
-            max_len = None
-        elif is_skill_related:
-            max_len = 50000
-        else:
-            max_len = self._get_tool_output_max_chars()
-            max_len = max_len if max_len > 0 else None
-
-        res_str = AgentRunner._truncate_result_text(res_str, max_len)
-        return f"[{now}] Tool '{name}' executed. Result: {res_str}"
+        return ToolExecutor().summarize_result(name, result, self._get_tool_output_max_chars)
 
     # PERF-1: cache tool_output_max_chars with an mtime key so the hot path
     # (every tool execution) stops re-reading + re-parsing the whole config.json.
@@ -4662,62 +4281,7 @@ class AgentRunner:
         return query, self.chat_api.load_his or "continuous"
 
     async def _setup_prompt(self):
-        """P1-1: Delegate prompt building to ContextBuilder.
-
-        ContextBuilder handles all layers: tool call strategy, skills injection,
-        MCP two-stage injection, standard context injection, custom hooks, and
-        anti-repetition reminder. This method only wires the result back into
-        the runner's state (tools, dynamic prefix, prompt snapshot).
-        """
-        # Capture the OLD prompt BEFORE build() writes the new one, so the diff
-        # below compares old vs new instead of new vs new (which is always empty).
-        prev_prompt = self.chat_api.get_system_prompt()
-
-        final, dynamic_prefix, llm_params, is_changed = await self._context_builder.build(
-            last_user_input=self._last_user_input,
-            current_input_source=self._current_input_source,
-            current_turn=self._current_turn,
-            current_round=self._current_round,
-            chat_api=self.chat_api,
-            current_channel=self._current_channel,
-        )
-
-        # Store tools parameter for later use in chat() call
-        self._current_tools = llm_params.get("tools")
-        self._current_tool_choice = llm_params.get("tool_choice", "auto")
-        self._dynamic_context_prefix = dynamic_prefix
-
-        # --- Compute system_prompt diff (only when changed) ---
-        diff_lines: list = []
-        if is_changed:
-            try:
-                import difflib
-
-                old_lines = (prev_prompt or "").splitlines(keepends=True)
-                new_lines = final.splitlines(keepends=True)
-                diff_lines = list(
-                    difflib.unified_diff(old_lines, new_lines, fromfile="old prompt", tofile="new prompt", lineterm="")
-                )
-            except Exception:
-                logger.warning("[Runner] failed to compute system_prompt diff", exc_info=True)
-
-        # --- Send/persist prompt snapshot only for first load or actual changes ---
-        should_emit_prompt = (not self._context_builder.has_prompt_snapshot) or is_changed
-        if should_emit_prompt:
-            prompt_payload = {
-                "system_prompt": final,
-                "dynamic_prefix": self._dynamic_context_prefix or "",
-                "changed": is_changed,
-                "diff": diff_lines,
-            }
-            await self._emit("prompt_update", prompt_payload)
-            _get_session_manager().add_event(
-                "prompt_update",
-                prompt_payload,
-                turn_id=self._current_turn,
-                round_id=self._current_round,
-            )
-            self._context_builder.mark_snapshot_emitted()
+        await TurnLifecycle(self).apply_prompt_setup(self._emit, session_manager=_get_session_manager)
 
     def _setup_event_dispatch(self):
         if not self.chat_api.stream_parser:
@@ -4872,9 +4436,13 @@ class AgentRunner:
         Before the first LLM turn, ``_last_tools`` is unset, so resumed sessions
         would under-count (missing Tool definitions). Fall back to registry.
         """
-        tools = getattr(self.chat_api, "_last_tools", None) or self._current_tools
-        if tools:
-            return tools
+        tools = getattr(self.chat_api, "_last_tools", None)
+        if tools is not None:
+            return tools  # [] is a real, zero-tool request.
+        if self._current_tools is not None:
+            return self._current_tools
+        if getattr(getattr(self.chat_api, "_prompt_window", None), "xml", False):
+            return []  # XML signatures are already part of the message.
         try:
             from opensquad.agent_mode import filter_tools_for_mode, get_current_mode
 

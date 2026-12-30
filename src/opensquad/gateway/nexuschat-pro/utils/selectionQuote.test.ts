@@ -71,7 +71,7 @@ const PAGE = read('components/AIChatPage.tsx');
 
 /** The `interface PendingMessage { … }` body. */
 const pendingMessageBody = (() => {
-  const m = code(PAGE).match(/interface PendingMessage \{([\s\S]*?)\n  \}/);
+  const m = code(PAGE).match(/interface PendingMessage(?: extends PendingDelivery)? \{([\s\S]*?)\n  \}/);
   return m ? m[1] : '';
 })();
 

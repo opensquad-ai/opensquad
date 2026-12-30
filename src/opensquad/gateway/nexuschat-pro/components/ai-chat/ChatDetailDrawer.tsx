@@ -10,9 +10,10 @@
  * how the two lists would drift apart.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { loadAgentImDirectory } from '../../utils/agentImDirectory';
 import { useTranslation } from 'react-i18next';
 import { FileText, History, RefreshCw, Search, X } from 'lucide-react';
-import { directMessageAPI, groupAPI } from '../../services/api';
+import { directMessageAPI } from '../../services/api';
 import { getLocalAvatarFallback } from '../../utils/image';
 import { AGENT_STATUS_DOT, AGENT_STATUS_LABEL_KEY } from '../../utils/agentStatus';
 import { ProjectFilesPanel } from './ProjectFilesPanel';
@@ -62,24 +63,22 @@ export const ChatDetailDrawer: React.FC<ChatDetailDrawerProps> = ({
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState(false);
   const seqRef = useRef(0);
-  /** agent_id → IM 显示名（默认协作群成员），只在首次搜索时取一次。 */
-  const imNamesRef = useRef<Record<string, string> | null>(null);
-
-  /** 私信地址 = 该 agent 注册的 IM User.name，来自群成员表；不可按目录名推导。 */
+  /**
+   * 私信地址 = 该 agent 注册的 IM User.name，来自**任意一个群**的成员表；
+   * 不能按目录名推导，也不能只看默认协作群 —— 只在项目群里的 agent 会被
+   * 误判成「还没有 IM 账号」（game_qa-001，2026-10-31）。
+   */
   const resolveDmName = useCallback(async (): Promise<string | null> => {
-    if (!imNamesRef.current) {
-      try {
-        const g = await groupAPI.getGroup('g-default');
-        const map: Record<string, string> = {};
-        for (const m of g.members || []) {
-          if (m.is_agent && m.agent_id) map[m.agent_id] = m.name;
-        }
-        imNamesRef.current = map;
-      } catch {
-        return dirName || null;
-      }
+    try {
+      const directory = await loadAgentImDirectory();
+      const hit = directory[agentId] || directory[fsAgentId];
+      if (hit?.name) return hit.name;
+      // One re-read: the agent may have joined a group since the last click.
+      const fresh = await loadAgentImDirectory({ force: true });
+      return (fresh[agentId] || fresh[fsAgentId])?.name || null;
+    } catch {
+      return dirName || null;
     }
-    return imNamesRef.current[agentId] || imNamesRef.current[fsAgentId] || null;
   }, [agentId, fsAgentId, dirName]);
 
   useEffect(() => {
@@ -146,8 +145,8 @@ export const ChatDetailDrawer: React.FC<ChatDetailDrawerProps> = ({
   if (!open) return null;
 
   return (
-    <div className="relative z-0 flex-shrink-0 h-full flex" data-testid="chat-detail-drawer">
-      <div className="h-full flex flex-col os-depth-card" style={{ width }}>
+    <div className="os-chat-detail-drawer relative z-0 flex-shrink-0 h-full flex" data-testid="chat-detail-drawer">
+      <div className="os-chat-detail-drawer-card h-full flex flex-col os-depth-card" style={{ width }}>
         <div className="h-11 px-2.5 border-b border-border box-border flex items-center gap-2 flex-shrink-0">
           <span className="flex-1 min-w-0 truncate text-[13px] font-medium text-textMuted">
             {t('aiChat.chat.detail')}

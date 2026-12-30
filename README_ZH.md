@@ -89,7 +89,46 @@ flowchart TB
 
 ---
 
+## 一行安装（推荐）
+
+不克隆仓库，直接安装已发布的 `opensquad` CLI。安装器用 [uv](https://docs.astral.sh/uv/) 在你的用户目录创建隔离环境，不需要 sudo，也不改动系统 Python。
+
+**macOS / Linux**
+```bash
+curl -fsSL https://opensquad-ai.github.io/opensquad/install.sh | bash
+```
+
+**Windows PowerShell**
+```powershell
+irm https://opensquad-ai.github.io/opensquad/install.ps1 | iex
+```
+
+**Windows CMD**
+```cmd
+curl -fsSL https://opensquad-ai.github.io/opensquad/install.cmd -o install.cmd && install.cmd
+```
+
+安装完成后：
+
+```bash
+opensquad init    # 初始化工作区
+opensquad web     # 启动服务并打开 Web UI
+```
+
+指定版本或卸载：
+
+```bash
+curl -fsSL https://opensquad-ai.github.io/opensquad/install.sh | bash -s -- --version 0.9.0
+curl -fsSL https://opensquad-ai.github.io/opensquad/install.sh | bash -s -- --uninstall
+```
+
+wheel 已内置 Web UI 静态产物、插件、技能、提示词模板和默认模型卡片，所以 CLI 与 Web UI 不需要 Node.js；Mods 宿主仍要求 Node.js 20.6+。国内网络可在命令前加 `UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple`。
+
+---
+
 ## 快速开始（约 10 分钟）
+
+这条路径面向修改源码。只想使用 CLI 请走上面的「一行安装」。
 
 1. **克隆**本仓库。
 2. **安装依赖**：`uv sync`（或运行 `install.bat` / `install.sh`）。
@@ -101,7 +140,7 @@ flowchart TB
 ### 环境要求
 
 - Python 3.11+（已在 3.11 / 3.12 / 3.13 完整测试）
-- Node.js 18+（前端开发需要）
+- 前端开发和测试建议使用与 CI 一致的 Node.js 22.22.2。Mods 宿主需要 Node.js 20.6+。
 - 兼容的 LLM API（DeepSeek、GPT-4、Claude、Gemini、GLM 等）
 
 ---
@@ -230,6 +269,8 @@ docker run -d \
 | `opensquad start [--port <port>]` | 启动全部服务 |
 | `opensquad stop` | 关闭所有 OpenSquad 服务（前端、网关、Launcher、适配器、Agent 进程） |
 | `opensquad status` | 查看 Agent 和服务状态 |
+| `opensquad code [agent]` | 打开[终端对话](doc_cn/cli_code.md)。Ctrl+J 换行，Ctrl+O 查看工具详情，Ctrl+X 查看实时输出 |
+| `opensquad code [agent] -m "任务"` | 登录后用独立会话执行单条任务，脚本可检查退出状态 |
 | `opensquad plugin list` | 列出已安装的插件 |
 | `opensquad plugin install <id>` | 从商店或 Git URL 安装插件 |
 | `opensquad plugin uninstall <id>` | 卸载插件 |
@@ -257,6 +298,7 @@ LLM API Key 在 `src/model_cards/*.json` 中配置。Agent 通过 Web UI 创建�
 |------|------|
 | [系统架构](doc_cn/ARCHITECTURE.md) | 模块与数据流 |
 | [多智能体协作](doc_cn/COLLABORATION.md) | 协作机制 |
+| [Agent Web 共享浏览器](doc_cn/shared_browser.md) | 跟随智能体的标签页，接手操作并交还 |
 | [插件生态](doc_en/PLUGIN_ECOSYSTEM.md) | 内置插件与 Registry |
 | [贡献指南](CONTRIBUTING_ZH.md) | 如何参与开发 |
 | [发布流程](RELEASING.md) | 维护者发版清单 |

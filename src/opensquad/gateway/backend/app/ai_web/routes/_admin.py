@@ -895,6 +895,20 @@ async def admin_browser_frame(
     return await _proxy_post(f"/api/agents/{name}/browser/frame", body or {}, timeout=60.0)
 
 
+@admin_router.post("/admin/agents/{name}/browser/control")
+async def admin_browser_control(
+    name: str, body: dict = Body(default={}), current_user: User = Depends(get_current_user_dep)
+):
+    return await _proxy_post(f"/api/agents/{name}/browser/control", body or {}, timeout=60.0)
+
+
+@admin_router.post("/admin/agents/{name}/browser/input")
+async def admin_browser_input(
+    name: str, body: dict = Body(default={}), current_user: User = Depends(get_current_user_dep)
+):
+    return await _proxy_post(f"/api/agents/{name}/browser/input", body or {}, timeout=60.0)
+
+
 @admin_router.post("/admin/agents/{name}/browser/close")
 async def admin_browser_close(
     name: str, body: dict = Body(default={}), current_user: User = Depends(get_current_user_dep)

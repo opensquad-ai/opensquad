@@ -1698,8 +1698,10 @@ const ModelsPage: React.FC<ModelsPageProps> = ({ onBack }) => {
             }`}
             onClick={closeDrawer}
           />
-          {/* Panel */}
-          <div className={`fixed inset-0 md:left-auto md:right-0 md:w-[440px] bg-panel border-l border-border flex flex-col shadow-2xl ${
+          {/* Panel — fullscreen on a phone, so it needs its own safe-area padding:
+              `fixed inset-0` escapes the settings shell's padding and the drawer
+              header (save / ✕) would sit under the status bar. */}
+          <div className={`fixed inset-0 md:left-auto md:right-0 md:w-[440px] bg-panel border-l border-border flex flex-col shadow-2xl mobile-safe-shell ${
             drawerMode === 'addCustomProvider' ? 'z-[60]' : 'z-50'
           }`}>
             {/* Drawer header */}

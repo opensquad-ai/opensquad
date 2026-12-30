@@ -43,8 +43,8 @@
  *   MR2 drop POPOVER_SURFACE_CLASS on the panel → R4
  *   MR3 drop the `MoreHorizontal` trigger       → R2
  */
-import React, { useEffect, useRef, useState } from 'react';
-import { Check, Compass, Hammer, MoreHorizontal, Plus } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, ChevronDown, ChevronRight, Compass, Hammer, MoreHorizontal, Plus } from 'lucide-react';
 import type { ModelCardInfo } from '../../services/api';
 import { MODES, type AgentMode } from './ModePicker';
 import {
@@ -128,6 +128,51 @@ export const MobileComposerMenu: React.FC<MobileComposerMenuProps> = ({
   const sectionCls =
     'border-t border-border/70 px-3 pt-2.5 pb-1 text-[10px] font-medium uppercase tracking-wide text-textMuted/55';
 
+  const isSelectedCard = (card: ModelCardInfo) =>
+    (!!currentCardName && card.name === currentCardName) ||
+    (!currentCardName && !!modelName && card.model_name === modelName);
+
+  /**
+   * Vendor → model, the same two levels the desktop SoloModelPicker shows.
+   * A flat list was unusable here: 661 cards scroll past in one column, and the
+   * vendor name was truncated to 76px on the right of every row — the bucket the
+   * operator thinks in ("MiniMax", "字节火山") was the one thing never visible.
+   * Grouping uses `card.provider` (exactly what the desktop picker keys on), and
+   * keeps first-seen order so both pickers list vendors in the same sequence.
+   */
+  const modelGroups = useMemo(() => {
+    const order: string[] = [];
+    const byVendor = new Map<string, ModelCardInfo[]>();
+    for (const card of modelCards) {
+      const key = card.provider?.trim() || '';
+      const bucket = byVendor.get(key);
+      if (bucket) bucket.push(card);
+      else {
+        byVendor.set(key, [card]);
+        order.push(key);
+      }
+    }
+    return order.map((vendor) => ({
+      vendor,
+      label: vendor || 'Other',
+      items: byVendor.get(vendor) as ModelCardInfo[],
+    }));
+  }, [modelCards]);
+
+  const [expandedVendor, setExpandedVendor] = useState<string | null>(null);
+  const wasOpenRef = useRef(false);
+  useEffect(() => {
+    if (open && !wasOpenRef.current) {
+      // Start on the vendor that owns the current model — not a collapsed wall.
+      const selected = modelCards.find(isSelectedCard);
+      const key = selected ? selected.provider?.trim() || '' : modelGroups[0]?.vendor;
+      setExpandedVendor(key ?? null);
+    }
+    if (!open) setExpandedVendor(null);
+    wasOpenRef.current = open;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, modelCards, modelGroups]);
+
   return (
     // Deliberately NOT `relative`: the panel must anchor to the composer card
     // (`.os-composer-input-layer`, the next positioned ancestor) instead of to
@@ -198,41 +243,69 @@ export const MobileComposerMenu: React.FC<MobileComposerMenuProps> = ({
             })}
           </div>
 
-          {/* Model */}
+          {/* Model — vendors first, that vendor's models under it */}
           <div className={sectionCls}>模型</div>
           <div className="max-h-[216px] overflow-y-auto pb-1">
-            {modelCards.length === 0 ? (
+            {modelGroups.length === 0 ? (
               <div className="px-3 py-3 text-[12px] text-textMuted">No models</div>
             ) : (
-              modelCards.map((card) => {
-                const selected =
-                  (!!currentCardName && card.name === currentCardName) ||
-                  (!currentCardName && !!modelName && card.model_name === modelName);
+              modelGroups.map((group) => {
+                const expanded = expandedVendor === group.vendor;
+                const ownsSelected = group.items.some(isSelectedCard);
                 return (
-                  <button
-                    key={card.name}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={selected}
-                    title={card.title || card.name}
-                    onClick={() => {
-                      if (!selected) onSelectModel(card.name);
-                      setOpen(false);
-                    }}
-                    className={rowCls(selected)}
-                  >
-                    <span className="w-4 shrink-0 flex items-center justify-center">
-                      {selected ? <Check size={13} /> : null}
-                    </span>
-                    <span className="flex-1 min-w-0 truncate font-medium">
-                      {card.title || card.name}
-                    </span>
-                    {card.provider ? (
-                      <span className="shrink-0 max-w-[76px] truncate text-[10px] text-textMuted/70">
-                        {card.provider}
+                  <div key={group.vendor || '__other__'}>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      aria-expanded={expanded}
+                      title={group.label}
+                      onClick={() => setExpandedVendor(expanded ? null : group.vendor)}
+                      className={rowCls(ownsSelected && !expanded)}
+                    >
+                      <span className="w-4 shrink-0 flex items-center justify-center">
+                        {expanded ? (
+                          <ChevronDown size={13} />
+                        ) : (
+                          <ChevronRight size={13} className="text-textMuted" />
+                        )}
                       </span>
+                      <span className="flex-1 min-w-0 truncate font-medium">{group.label}</span>
+                      <span className="shrink-0 text-[10px] tabular-nums text-textMuted/70">
+                        {group.items.length}
+                      </span>
+                    </button>
+                    {expanded ? (
+                      <div className="pl-3">
+                        {group.items.map((card) => {
+                          const selected = isSelectedCard(card);
+                          return (
+                            <button
+                              key={card.name}
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={selected}
+                              title={card.title || card.name}
+                              onClick={() => {
+                                if (!selected) onSelectModel(card.name);
+                                setOpen(false);
+                              }}
+                              className={rowCls(selected)}
+                            >
+                              <span className="w-4 shrink-0 flex items-center justify-center">
+                                {selected ? <Check size={13} /> : null}
+                              </span>
+                              <span className="flex-1 min-w-0 truncate">
+                                {card.title || card.name}
+                              </span>
+                              <span className="shrink-0 max-w-[86px] truncate text-[10px] text-textMuted/70">
+                                {card.model_name}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
                     ) : null}
-                  </button>
+                  </div>
                 );
               })
             )}

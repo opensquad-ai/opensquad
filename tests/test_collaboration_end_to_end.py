@@ -156,6 +156,10 @@ def test_the_whole_chain_from_start_to_delivery(tmp_path, monkeypatch):
     assert [s["status"] for s in subtasks] == ["pending", "pending"]
     assert all(s.get("id") for s in subtasks), "assign_task must give every subtask an id to move"
 
+    dispatch = _raise_gate("任务分配")
+    _approve(dispatch, "任务分配")
+    assert cb.gate_states(collab_id=COLLAB)["任务分配"] == "approved"
+
     # 5. the worker moves each subtask the way the workflow expects: doing first, then done — the
     #    board refuses pending -> done, which is the point of having a state machine at all
     moved = collab.update_task_progress(

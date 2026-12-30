@@ -301,7 +301,9 @@ describe('collab task window', () => {
 
     expect(item).toContain('<MarkdownText text={item.content}');
     // the step rows come from the same parser the board uses, so the two surfaces agree
-    expect(src).toContain('parseTaskSteps(task, t)');
+    expect(src).toContain('assignmentProgress(task, t)');
+    const shared = fs.readFileSync(path.resolve(__dirname, '../utils/assignmentProgress.ts'), 'utf8');
+    expect(shared).toContain('parseTaskSteps(item, t)');
     // approval and discussion text go through the same renderer (item rows,
     // approvals, discussion, step detail)
     expect(src.match(/<MarkdownText /g)?.length ?? 0).toBeGreaterThanOrEqual(3);

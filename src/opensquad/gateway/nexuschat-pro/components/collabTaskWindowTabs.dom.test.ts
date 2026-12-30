@@ -159,6 +159,19 @@ describe('the four gates are pages, and clicking one turns to it', () => {
     expect(text()).not.toContain('需求正文');
   });
 
+  it('keeps a superseded card for reference without offering the old decision buttons', async () => {
+    const old = summary.items.approval[0];
+    taskSummary.mockResolvedValue({
+      ...summary,
+      items: { ...summary.items, approval: [{ ...old, extra: { ...old.extra, superseded: true } }] },
+    });
+    await render();
+    await click(tab('任务分配')!);
+    const card = container.querySelector('[data-testid="collab-gate-approval"]')!;
+    expect(card.textContent).toContain('历史版本，已失效');
+    expect(card.querySelector('button')).toBeNull();
+  });
+
   it('任务验收 carries the verdict card and the products', async () => {
     await render();
     await click(tab('任务验收')!);

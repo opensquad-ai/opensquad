@@ -610,6 +610,10 @@ _DUPLICATE_WINDOW_S = 15.0
 # (host, target_type, target_id, content) -> monotonic 时间戳
 _last_send_at: dict[tuple[str, ...], float] = {}
 
+# 内置工具热重载（opensquad.agent_boot_phases）必须把去重窗口带过去：清空它
+# 等于给「刚发过的同一条消息」放行，重载后紧接着的重复发送就会漏过去。
+__reload_preserve__ = ("_last_send_at",)
+
 
 def _is_duplicate_send(target_type: str, target_id: str, content: str, has_files: bool, host: str = "") -> bool:
     """True when this exact message was sent to the same target a moment ago."""
@@ -621,6 +625,81 @@ def _is_duplicate_send(target_type: str, target_id: str, content: str, has_files
     last = _last_send_at.get(key)
     _last_send_at[key] = now
     return last is not None and (now - last) < _DUPLICATE_WINDOW_S
+
+
+def _group_targets_hint(limit: int = 8) -> str:
+    """The groups this agent can post to, for an error message that teaches.
+
+    A send that fails on "no target_id" is only useful if the caller can see
+    what to pass instead. Listing the groups turns a dead end into a retry.
+    """
+    try:
+        result = list_groups(include_remote=False)
+        rows = result.get("groups") or []
+    except Exception:
+        return ""
+    parts: list[str] = []
+    for row in rows[:limit]:
+        gid = str(row.get("id") or "").strip()
+        if not gid:
+            continue
+        name = str(row.get("name") or "").strip()
+        parts.append(f"{name} ({gid})" if name else gid)
+    return ", ".join(parts)
+
+
+def _resolve_target(target_id: str, target_type: str) -> tuple[str, dict[str, Any] | None]:
+    """Destination for a send: fill it in when possible, refuse when it is not.
+
+    A missing group id used to reach the bridge and become the request URL
+    ``/api/groups//messages``. The gateway answers 404, and the actor sees
+    "Not Found" — which reads like the group was deleted rather than "you forgot
+    the id" (reported 2026-10-31, after a turn whose tool call omitted group_id).
+
+    When the turn itself came from a group, the id is recoverable, and replying
+    to that group is what the caller meant. When it is not recoverable there is
+    nothing safe to guess: say what to pass and send nothing.
+    """
+    target = (target_id or "").strip()
+    if target:
+        return target, None
+
+    if target_type == "group":
+        try:
+            from ..collab_approval import resolve_current_group_id
+
+            current = (resolve_current_group_id("") or "").strip()
+        except Exception:
+            current = ""
+        if current:
+            logger.info("[im] target_id was empty — using this turn's group %s", current)
+            return current, None
+        available = _group_targets_hint()
+        return "", {
+            "status": "error",
+            "code": "missing_target",
+            "message": (
+                "target_id is required and this turn carries no group context. "
+                "Pass target_id=<group id>"
+                + (f" — available groups: {available}" if available else " (call im.list_groups to see them)")
+                + ". Nothing was sent."
+            ),
+        }
+
+    if target_type == "dm":
+        return "", {
+            "status": "error",
+            "code": "missing_target",
+            "message": (
+                "target_id is required for a direct message: pass the recipient's User Name. Nothing was sent."
+            ),
+        }
+
+    return "", {
+        "status": "error",
+        "code": "missing_target",
+        "message": f"target_type={target_type!r} is not one of group/dm. Nothing was sent.",
+    }
 
 
 def send_message(
@@ -648,8 +727,11 @@ def send_message(
 
     Args:
         content: Message text content.
-        target_id: Target ID. Pass group ID for groups, or recipient's username (User Name) for DMs.
-                   Ignored when `collab_id` is given.
+        target_id: Target ID — REQUIRED. Pass the group id for a group (e.g. "gf32bi"), or the
+                   recipient's username (User Name) for a DM. Leaving it empty only works
+                   while handling a group message (the current group is used then); anywhere
+                   else the call is refused instead of being sent nowhere. Ignored when
+                   `collab_id` is given.
         target_type: Target type, options: 'group' (group chat), 'dm' (direct message). Default: 'group'.
         wakeup_delay: Seconds to wait for auto-wakeup after sending a group message (float, e.g. 10.5).
                       Default 0.0 means no auto-wakeup. When set, the agent stays in interruptible
@@ -666,6 +748,13 @@ def send_message(
     """
     if not content.strip() and not file_paths:
         return {"status": "error", "message": "Content is empty and no files provided."}
+
+    if not collab_id:
+        # A task thread carries its own destination; anything else needs a real
+        # target, resolved or refused up front so no malformed URL is built.
+        target_id, target_error = _resolve_target(target_id, target_type)
+        if target_error:
+            return target_error
 
     if collab_id:
         # One tool, two destinations. Everything below this point — group-name
@@ -772,8 +861,25 @@ def send_message(
                 "message": f"Message and {len(final_files)} file(s) sent to {target_type} {target_id}.",
             }
         else:
+            # Say WHY. "Max retries exceeded" reads like the message was
+            # rejected, but the usual cause is the gateway itself being down
+            # (restart / event-loop stall). The operator needs to know that the
+            # message never left and that retrying later is the fix.
+            get_reason = getattr(bridge_inst, "last_send_error", None)
+            reason = str(get_reason() or "").strip() if callable(get_reason) else ""
+            if reason:
+                return {
+                    "status": "error",
+                    "code": "send_failed",
+                    "message": f"Failed to send the {target_type} message: {reason}",
+                    "hint": (
+                        "The message was NOT delivered. This is a gateway problem, "
+                        "not a bad target — retry once the gateway answers."
+                    ),
+                }
             return {
                 "status": "error",
+                "code": "send_failed",
                 "message": "Failed to send message via bridge (Max retries exceeded or network error). Check agent logs for details.",
             }
     except Exception as e:

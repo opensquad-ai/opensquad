@@ -197,7 +197,8 @@ class ReminderPlugin(Plugin):
                 message = task.get("message", "Continue the previous task.")
                 target_type = task.get("target_type", "agent")
                 target_id = task.get("target_id", "")
-                self._deliver(message, target_type, target_id)
+                session_id = task.get("session_id", "")
+                self._deliver(message, target_type, target_id, session_id)
             # Clear after firing so they don't fire again on next restart
             self._pending_restart_tasks = []
             self._save_persisted()
@@ -276,12 +277,16 @@ class ReminderPlugin(Plugin):
         )
         self._deliver(message, target_type, target_id)
 
-    def _deliver(self, message: str, target_type: str, target_id: str) -> None:
+    def _deliver(self, message: str, target_type: str, target_id: str, session_id: str = "") -> None:
         """
         Deliver a reminder to the target channel
         (called safely from a worker thread into asyncio/input_hub).
 
         - agent : loop.call_soon_threadsafe -> input_hub queue
+                  A session-bound reminder (``session_id`` set — the restart tasks
+                  capture the session they were registered from) is pushed straight
+                  into that session. Session-less agent reminders keep the old
+                  IngressPolicy → primary-session path.
         - group/dm : run_coroutine_threadsafe -> im.send_message
         """
         if not self._loop or self._loop.is_closed():
@@ -303,22 +308,36 @@ class ReminderPlugin(Plugin):
                     logger.error(f"[ReminderPlugin] im.send_message failed: {e}")
 
             asyncio.run_coroutine_threadsafe(_im_task(), self._loop)
+            return
 
-        else:
-            # ── Agent wake-up path: IngressPolicy → primary session ──
-            def _push_to_queue():
+        sid = (session_id or "").strip()
+        if sid:
+            # ── Session-bound wake-up: straight into the session it came from ──
+            def _push_to_session():
                 try:
-                    from opensquad.ingress_policy import push_ingress
+                    from opensquad.input_hub import get_input_hub
 
-                    push_ingress(
-                        f"[Reminder] {message}",
-                        source="reminder",
-                        channel="external",
-                    )
+                    get_input_hub().push(f"[Reminder] {message}", source="reminder", session_id=sid)
                 except Exception as e:
-                    logger.error(f"[ReminderPlugin] input_hub push failed: {e}")
+                    logger.error(f"[ReminderPlugin] input_hub session push failed: {e}")
 
-            self._loop.call_soon_threadsafe(_push_to_queue)
+            self._loop.call_soon_threadsafe(_push_to_session)
+            return
+
+        # ── Session-less agent wake-up: IngressPolicy → primary session ──
+        def _push_to_queue():
+            try:
+                from opensquad.ingress_policy import push_ingress
+
+                push_ingress(
+                    f"[Reminder] {message}",
+                    source="reminder",
+                    channel="external",
+                )
+            except Exception as e:
+                logger.error(f"[ReminderPlugin] input_hub push failed: {e}")
+
+        self._loop.call_soon_threadsafe(_push_to_queue)
 
     # ── Tool methods (exposed to the agent) ────────────────────────────────────
 
@@ -757,6 +776,13 @@ class ReminderPlugin(Plugin):
         any number of restarts — the message is delivered on the first boot after
         being registered and then automatically cleared.
 
+        The session this tool is called from is captured and the message is delivered
+        back into that same session on the next boot, so the user keeps seeing the
+        activity in the conversation they were working in. (Before 2026-10-11 the
+        restart reminder carried no session and was routed by the external-ingress
+        policy, which could land it in a different session — the user saw nothing
+        happen in their own conversation.)
+
         Use this BEFORE calling agent_factory.restart_agent() to resume interrupted work:
           1. reminder.set_on_next_restart(message="Continue the task analysis")
           2. agent_factory.restart_agent("my_agent")
@@ -776,15 +802,24 @@ class ReminderPlugin(Plugin):
                 "success": False,
                 "error": f"target_id cannot be empty when target_type='{target_type}'",
             }
+        session_id = ""
+        if target_type == "agent":
+            try:
+                from opensquad.utils.path_utils import current_session_id
+
+                session_id = (current_session_id() or "").strip()
+            except Exception:
+                session_id = ""
         task = {
             "message": message,
             "target_type": target_type,
             "target_id": target_id,
+            "session_id": session_id,
         }
         with self._lock:
             self._pending_restart_tasks.append(task)
         self._save_persisted()
-        logger.info(f"[ReminderPlugin] Registered restart task: msg={message[:60]}")
+        logger.info(f"[ReminderPlugin] Registered restart task: msg={message[:60]} session={session_id or '-'}")
         return {
             "success": True,
             "message": message,

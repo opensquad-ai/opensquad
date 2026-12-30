@@ -1,8 +1,10 @@
-"""TUI UI locale (en / zh). Default English; persisted under ~/.opensquad/."""
+"""Terminal locale. An explicit choice overrides the system language."""
 
 from __future__ import annotations
 
 import json
+import locale
+import os
 from pathlib import Path
 
 LOCALE_PREF_PATH = Path.home() / ".opensquad" / "cli_locale.json"
@@ -26,6 +28,99 @@ _LOCALE_ALIASES: dict[str, str] = {
 
 # key → {en, zh}
 _STRINGS: dict[str, dict[str, str]] = {
+    "footer_keys": {
+        "en": "Ctrl+J newline · Ctrl+O details · Ctrl+X live · Tab mode · Ctrl+P palette",
+        "zh": "Ctrl+J 换行 · Ctrl+O 详情 · Ctrl+X 实时输出 · Tab 模式 · Ctrl+P 命令",
+    },
+    "footer_short": {
+        "en": "^J newline · ^O details · ^X live · /help",
+        "zh": "^J 换行 · ^O 详情 · ^X 实时输出 · /help",
+    },
+    "footer_tiny": {"en": "^J newline · ^O details", "zh": "^J 换行 · ^O 详情"},
+    "decision_invalid": {
+        "en": "Enter a valid option number or clear the input and use the arrows.",
+        "zh": "请输入有效的选项编号，或清空输入后用方向键选择。",
+    },
+    "capture_keys": {"en": "Enter confirm · Esc cancel", "zh": "Enter 确认 · Esc 取消"},
+    "agent_ready": {"en": "ready", "zh": "已连接"},
+    "agent_offline": {"en": "offline", "zh": "离线"},
+    "model_label": {"en": "Model", "zh": "模型"},
+    "queue_merged": {"en": "Sending {n} messages in one turn", "zh": "已将 {n} 条消息合并为一轮发送"},
+    "windows_tip": {
+        "en": "Tip · Use Windows Terminal for a more stable display.",
+        "zh": "建议使用 Windows Terminal，减少窗口闪烁。",
+    },
+    "side_live": {"en": "Live", "zh": "实时输出"},
+    "side_ended": {"en": "Finished", "zh": "执行结束"},
+    "side_back": {"en": "Ctrl+X back", "zh": "Ctrl+X 返回"},
+    "side_empty": {"en": "No shell or sub-agent output yet", "zh": "暂无命令或子智能体输出"},
+    "side_wait": {"en": "Waiting for output…", "zh": "等待输出…"},
+    "send_not_ready": {"en": "Agent not ready. Try /start.", "zh": "智能体尚未就绪，可用 /start 重新连接。"},
+    "send_select_agent": {"en": "Select an agent with /agent first.", "zh": "请先用 /agent 选择智能体。"},
+    "send_no_session": {
+        "en": "No session confirmed. Try /new or /session.",
+        "zh": "尚未确认会话，请用 /new 或 /session 选择会话。",
+    },
+    "send_upload": {"en": "Uploading {name}…", "zh": "正在上传 {name}…"},
+    "send_no_url": {"en": "No file URL returned", "zh": "未收到文件地址"},
+    "send_upload_failed": {"en": "Upload failed · {name} · {error}", "zh": "上传失败 · {name} · {error}"},
+    "send_failed": {"en": "Send failed · {error}", "zh": "发送失败 · {error}"},
+    "send_timeout": {
+        "en": "Response timed out. Check the session before resending.",
+        "zh": "等待回复超时。消息可能仍在处理，请检查会话后再重发。",
+    },
+    "send_unconfirmed": {
+        "en": "No confirmed reply. Check the session before resending.",
+        "zh": "未能确认回复，重发前请先检查会话。",
+    },
+    "send_restored": {"en": "Draft restored. Review before resending.", "zh": "已恢复草稿，确认后按 Enter 重发。"},
+    "queue_added": {"en": "Queued #{n} · will send in order", "zh": "第 {n} 条消息已排队，将按顺序发送。"},
+    "queue_count": {"en": "{n} queued", "zh": "排队 {n} 条"},
+    "agent_disconnected": {
+        "en": "The agent went offline before finishing. Check the session before retrying.",
+        "zh": "智能体在完成任务前离线，请检查会话后再决定是否重试。",
+    },
+    "queue_held": {"en": "{n} held · Enter to merge", "zh": "保留 {n} 条 · 提交时合并"},
+    "queue_resume": {"en": "{n} paused · Ctrl+R resume", "zh": "暂停 {n} 条 · Ctrl+R 继续"},
+    "queue_paused": {
+        "en": "{n} pending · Ctrl+R resume · /stop discard",
+        "zh": "{n} 条待发送 · Ctrl+R 继续发送 · /stop 清空队列",
+    },
+    "queue_cleared": {"en": "Queue cleared", "zh": "已清空待发送队列"},
+    "session_ambiguous": {
+        "en": "Several sessions match. Enter a longer ID or use /session.",
+        "zh": "匹配到多个会话，请输入更长的 ID 或通过 /session 选择。",
+    },
+    "session_history_failed": {
+        "en": "Connected, but recent messages could not be loaded.",
+        "zh": "已连接到该会话，但暂时无法读取历史消息。",
+    },
+    "session_loaded": {"en": "Session opened · {n} recent messages", "zh": "已切换会话 · 显示最近 {n} 条消息"},
+    "agent_missing": {
+        "en": "Agent {name} unavailable. Check /agent or /login.",
+        "zh": "无法找到智能体 {name}，请检查 /agent 或 /login。",
+    },
+    "switch_busy": {
+        "en": "Wait for pending messages or use /stop before switching.",
+        "zh": "请等待发送完成，或用 /stop 停止并清空队列后再切换。",
+    },
+    "tool_progress": {"en": "Running", "zh": "执行中"},
+    "tools_running": {"en": "{count} running", "zh": "{count} 个工具执行中"},
+    "tool_done": {"en": "Done", "zh": "完成"},
+    "tool_error": {"en": "Failed", "zh": "失败"},
+    "tool_started": {"en": "Started", "zh": "已启动"},
+    "tool_paused": {"en": "User in control", "zh": "用户已接手"},
+    "tool_review": {"en": "Page changed", "zh": "页面已变化"},
+    "browser_handback": {"en": "Hand back in Agent Web to continue", "zh": "请在 Agent Web 点击「交还智能体」后继续"},
+    "browser_reread": {
+        "en": "Read the page again with browser_snapshot",
+        "zh": "智能体需先用 browser_snapshot 重读页面",
+    },
+    "tool_stopped": {"en": "Stopped", "zh": "已停止"},
+    "tool_interrupted": {"en": "No result", "zh": "未收到结果"},
+    "tool_input": {"en": "Input", "zh": "参数"},
+    "tool_output": {"en": "Output", "zh": "结果"},
+    "tool_details": {"en": "details", "zh": "详情"},
     "ctrl_c_copied": {
         "en": "Copied · press Ctrl+C again to exit",
         "zh": "已复制 · 再按 Ctrl+C 退出",
@@ -79,8 +174,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "zh": "提及成员",
     },
     "placeholder_group": {
-        "en": "Message {gname}…  @ · Tab · ^E ^O ^X ^p · /leave",
-        "zh": "发给 {gname}…  @ · Tab · ^E ^O ^X ^p · /leave",
+        "en": "Message {gname}…  @ · Enter send · Ctrl+J newline · /leave",
+        "zh": "发给 {gname}…  @ · Enter 发送 · Ctrl+J 换行 · /leave",
     },
     "decision_custom_title": {
         "en": "Type your own answer",
@@ -199,12 +294,12 @@ _STRINGS: dict[str, dict[str, str]] = {
         "zh": "加载 {kind}…",
     },
     "placeholder_ask": {
-        "en": "Ask anything…  Tab · ^E ^O ^X ^p",
-        "zh": "随便问…  Tab · ^E ^O ^X ^p",
+        "en": "Ask anything…  Enter send · Ctrl+J newline",
+        "zh": "随便问…  Enter 发送 · Ctrl+J 换行",
     },
     "placeholder_agent": {
-        "en": "Message {agent}…  Tab · ^E ^O ^X ^p",
-        "zh": "发给 {agent}…  Tab · ^E ^O ^X ^p",
+        "en": "Message {agent}…  Enter send · Ctrl+J newline",
+        "zh": "发给 {agent}…  Enter 发送 · Ctrl+J 换行",
     },
     "placeholder_api_key": {
         "en": "Paste API key…  Enter save · Esc cancel",
@@ -307,8 +402,8 @@ _STRINGS: dict[str, dict[str, str]] = {
         "zh": "已清空屏幕",
     },
     "not_logged_in": {
-        "en": "[yellow]Not logged in — /login[/]",
-        "zh": "[yellow]未登录 — /login[/]",
+        "en": "Not logged in · /login",
+        "zh": "未登录 · /login",
     },
     "no_autostart_agent": {
         "en": "No auto-start agent. /start <name>  or  /autostart <name>  (synced with Web)",
@@ -355,7 +450,15 @@ def load_saved_locale() -> str:
                 return code
     except Exception:
         pass
-    return DEFAULT_LOCALE
+    # Read the process locale without mutating it. On Windows Python may
+    # report e.g. "Chinese (Simplified)_China" instead of a language code.
+    try:
+        system = os.getenv("LC_ALL") or os.getenv("LC_MESSAGES") or os.getenv("LANG") or locale.getlocale()[0] or ""
+        if system.lower().startswith("chinese"):
+            return "zh"
+        return normalize_locale(system) or DEFAULT_LOCALE
+    except (ValueError, locale.Error):
+        return DEFAULT_LOCALE
 
 
 def save_locale(code: str) -> None:

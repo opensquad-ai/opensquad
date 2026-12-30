@@ -110,6 +110,7 @@ def test_tracked_check_is_skipped_without_git():
 def test_completeness_requires_defaults_and_ui():
     minimal = (
         [
+            "opensquad/cli/tui/styles.tcss",
             "opensquad/gateway/config.json",
             "opensquad/gateway/nexuschat-pro/dist/index.html",
             "opensquad/launcher/pkg_import_map.json",
@@ -130,6 +131,7 @@ def test_completeness_flags_a_wheel_without_the_defaults():
     errors = vra._check_wheel_completeness(["opensquad/cli/main.py"])
     joined = "\n".join(errors)
     for expected in (
+        "opensquad/cli/tui/styles.tcss",
         "model_cards/deepseek-v4-flash.json",
         "plugins/",
         "gateway/config.json",
@@ -249,3 +251,8 @@ def test_private_packages_are_excluded_from_discovery_and_data():
     # where the path carries no package name.
     assert "news2theme/*" in data_exclude["plugins"]
     assert "playwright/*" in data_exclude["skills"]
+
+
+def test_unavailable_packaging_rules_do_not_pass(monkeypatch):
+    monkeypatch.setattr(vra, "_manifest_selection", lambda: None)
+    assert "setuptools" in vra._tree_errors({"tracked"})[0]

@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any
 
 from opensquad.tool import logger
 
+from ._images import merge_batch_images
+
 if TYPE_CHECKING:
     from opensquad.input_hub import InputHub
     from opensquad.message_queue import MessageQueue
@@ -377,8 +379,11 @@ class InputHandler:
             if msg.images:
                 all_images.extend(msg.images)
 
+        # A batch without images must not inherit the previous batch's: the
+        # stale image was then written into the next user message as well
+        # (measured 2026-10-31: one picture repeated 6 times in one session).
+        runner._current_images = merge_batch_images(None, all_images)
         if all_images:
-            runner._current_images = all_images
             logger.info(
                 "[InputHandler] Collected %d images from queue messages",
                 len(all_images),

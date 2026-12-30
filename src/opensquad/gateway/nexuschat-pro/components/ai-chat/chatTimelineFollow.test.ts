@@ -31,14 +31,6 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ChatTimeline } from './ChatTimeline';
 
-// The follow path bails while a fold is animating. No fold is involved here, and
-// `performance.now()` right after the jsdom window boots would otherwise read as
-// "a fold was toggled just now".
-vi.mock('../Collapse', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../Collapse')>();
-  return { ...actual, isFoldAnimating: () => false };
-});
-
 declare global {
   // eslint-disable-next-line no-var
   var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;

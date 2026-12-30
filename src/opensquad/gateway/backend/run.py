@@ -321,16 +321,15 @@ if __name__ == "__main__":
         print(f"[Config] Failed to load config: {e}")
         backend_config = {}
 
-    # Frozen mode: Electron passes port and data directory via environment variables
+    # Both the CLI and Electron pass the selected instance's bind address.
+    # Reading only the bundled defaults makes a custom-port CLI wait on a
+    # different port from the one that the Python gateway actually opened.
+    port = int(os.environ.get("OPENSQUAD_PORT", backend_config.get("port", 9555)))
+    host = os.environ.get("OPENSQUAD_HOST", backend_config.get("host", "0.0.0.0"))
     if IS_FROZEN:
-        port = int(os.environ.get("OPENSQUAD_PORT", backend_config.get("port", 9555)))
-        host = os.environ.get("OPENSQUAD_HOST", backend_config.get("host", "0.0.0.0"))
         # Write userData directory to env so app/main.py can read it
         user_data = os.environ.get("OPENSQUAD_USER_DATA", BACKEND_DIR)
         os.environ.setdefault("OPENSQUAD_USER_DATA", user_data)
-    else:
-        port = backend_config.get("port", 9555)
-        host = backend_config.get("host", "0.0.0.0")
 
     print("==========================================")
     print("   OpenSquad Backend Starting...")

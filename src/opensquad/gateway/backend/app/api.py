@@ -16,11 +16,22 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, File, Header, HTTPException, Query, Request, UploadFile, status
-from sqlalchemy import and_, asc, desc, func, inspect, or_, select
+from sqlalchemy import and_, asc, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.database import get_db
+from app.message_history import (
+    _parse_before_cursor as _parse_before_cursor,
+)
+from app.message_history import (
+    _to_naive_utc,
+    _utc_aware,
+    format_message_response,
+    history_around,
+    history_page,
+    timestamp_us,
+)
 from app.models import (
     Attachment,
     DirectMessage,
@@ -37,13 +48,6 @@ from app.models import (
 )
 
 _log = logging.getLogger("app.api")
-
-
-def _utc_aware(dt: datetime) -> datetime:
-    """Per models.py policy all DB timestamps are UTC, but the DateTime columns
-    are timezone-naive so reads come back as naive datetimes. Promote them to
-    UTC-aware for arithmetic with beijing_now() (which returns UTC-aware)."""
-    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
 
 def _cli_credentials_json_default(obj: Any) -> str:
@@ -77,8 +81,6 @@ def _is_node_secret_placeholder(value: str) -> bool:
         "opensquad-gateway-simple-token",
     }
 
-
-import contextlib
 
 from app.auth import (
     authenticate_user,
@@ -852,6 +854,20 @@ async def reset_password(
 # ========== Users ==========
 
 
+@router.get("/users/search", response_model=list[UserResponse])
+async def search_users(
+    query: str = Query(..., min_length=1),
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user_dep),
+):
+    """Search users"""
+    result = await db.execute(
+        select(User).where(or_(User.name.ilike(f"%{query}%"), User.email.ilike(f"%{query}%"))).limit(20)
+    )
+    users = result.scalars().all()
+    return [UserResponse.model_validate(u) for u in users]
+
+
 @router.get("/users/{user_id}", response_model=UserResponse)
 async def get_user(
     user_id: str, db: AsyncSession = Depends(get_db), current_user: User = Depends(get_current_user_dep)
@@ -882,20 +898,6 @@ async def update_user(
         _sync_agent_name_to_config(current_user.id, user_update.name)
     # After commit in async context, the object expires; no refresh needed — validate from in-memory object directly
     return UserResponse.model_validate(current_user)
-
-
-@router.get("/users/search", response_model=list[UserResponse])
-async def search_users(
-    query: str = Query(..., min_length=1),
-    db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_user_dep),
-):
-    """Search users"""
-    result = await db.execute(
-        select(User).where(or_(User.name.ilike(f"%{query}%"), User.email.ilike(f"%{query}%"))).limit(20)
-    )
-    users = result.scalars().all()
-    return [UserResponse.model_validate(u) for u in users]
 
 
 # ========== Groups ==========
@@ -944,6 +946,13 @@ async def get_user_groups(current_user: User = Depends(get_current_user_dep), db
 
     # 4. Assemble response data
     group_list = []
+    # Sort key per group, built from the same numeric source as the payload:
+    # `last_message.timestamp` is epoch ms (int) while `created_at` is an ISO
+    # string. Comparing the two directly raised
+    # `TypeError: '<' not supported between instances of 'str' and 'int'` as soon
+    # as one group had messages and another (a just-created group) had none —
+    # the whole list 500'd and every group disappeared from the client.
+    sort_key_by_group: dict[str, float] = {}
     for group in groups_data:
         settings = settings_map.get(group.id)
         unread_count = settings.unread_count if settings else 0
@@ -960,6 +969,9 @@ async def get_user_groups(current_user: User = Depends(get_current_user_dep), db
                 "timestamp": utc_epoch_ms(last_msg.timestamp),
                 "sender_id": last_msg.sender_id,
             }
+        sort_key_by_group[group.id] = float(
+            last_message_data["timestamp"] if last_message_data else (utc_epoch_ms(group.created_at) or 0)
+        )
 
         group_list.append(
             GroupListItem(
@@ -978,7 +990,7 @@ async def get_user_groups(current_user: User = Depends(get_current_user_dep), db
         )
 
     # Sort descending by last message time; groups with no messages (e.g. just created) use created_at as fallback and appear at top
-    group_list.sort(key=lambda x: x.last_message["timestamp"] if x.last_message else (x.created_at or ""), reverse=True)
+    group_list.sort(key=lambda x: (sort_key_by_group.get(x.id, 0.0), x.id), reverse=True)
 
     return group_list
 
@@ -1848,99 +1860,30 @@ async def add_agent_to_group(
 # ========== Messages ==========
 
 
-def format_message_response(msg: Message, *, sender_name: str | None = None) -> MessageResponse:
-    """Unified message conversion logic, including recall status calculation"""
-    mentions = json.loads(msg.mentions) if msg.mentions else []
-
-    attachments_list = []
-    # Check if attachments are loaded, to avoid MissingGreenlet errors in async context
-    state = inspect(msg)
-    if "attachments" not in state.unloaded and msg.attachments:
-        for att in list(msg.attachments):
-            size_value = 0
-            if att.size:
-                try:
-                    size_value = int(att.size)
-                except ValueError:
-                    size_match = re.match(r"(\d+(?:\.\d+)?)", str(att.size))
-                    if size_match:
-                        size_value = int(float(size_match.group(1)))
-
-            attachments_list.append(
-                AttachmentResponse(
-                    id=str(att.id),
-                    message_id=str(att.message_id),
-                    name=str(att.name) if att.name else "",
-                    size=str(size_value),
-                    url=str(att.url) if att.url else "",
-                    type=str(att.type) if att.type else "",
-                    duration=getattr(att, "duration", None),
-                )
-            )
-
-    # Prefer explicit name; else use eager-loaded sender relation when available
-    resolved_name = (sender_name or "").strip() or None
-    if not resolved_name and "sender" not in state.unloaded and getattr(msg, "sender", None) is not None:
-        resolved_name = (getattr(msg.sender, "name", None) or "").strip() or None
-
-    # Compute in real-time whether recall can be undone (within 2 minutes)
-    can_undo = False
-    is_deleted = bool(msg.is_deleted) if msg.is_deleted else False
-    if is_deleted:
-        time_since_sent = beijing_now() - _utc_aware(msg.timestamp)
-        can_undo = time_since_sent.total_seconds() < 120
-
-    return MessageResponse(
-        id=str(msg.id),
-        sender_id=str(msg.sender_id),
-        group_id=str(msg.group_id),
-        content=str(msg.content) if msg.content else "",
-        timestamp=utc_epoch_ms(msg.timestamp),
-        type=msg.type,
-        sender_name=resolved_name,
-        attachments=attachments_list,
-        is_pinned=bool(msg.is_pinned) if msg.is_pinned else False,
-        reply_to_id=str(msg.reply_to_id) if msg.reply_to_id else None,
-        is_edited=bool(msg.is_edited) if msg.is_edited else False,
-        is_deleted=is_deleted,
-        can_undo=can_undo,
-        deleted_at=utc_epoch_ms(msg.deleted_at),
-        mentions=mentions,
-    )
-
-
 @router.get("/groups/{group_id}/messages", response_model=list[MessageResponse])
 async def get_messages(
     group_id: str,
     before: str | None = None,
-    limit: int = 20,
+    limit: int = Query(20, ge=1, le=100),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user_dep),
+    after: str | None = None,
 ):
-    """Get group message history"""
-    query = select(Message).where(Message.group_id == group_id)
-    if before:
-        result = await db.execute(select(Message).where(Message.id == before))
-        before_msg = result.scalar_one_or_none()
-        if before_msg:
-            query = query.where(Message.timestamp < before_msg.timestamp)
-
-    query = query.order_by(desc(Message.timestamp)).limit(limit)
-    result = await db.execute(query.options(selectinload(Message.attachments), selectinload(Message.sender)))
-    messages = result.scalars().all()
-    return [format_message_response(msg) for msg in reversed(messages)]
+    """Resolve a visible message ID to the full (timestamp, id) sort key."""
+    return await history_page(db, group_id, before, limit, after)
 
 
 @router.get("/groups/{group_id}/messages-around", response_model=list[MessageResponse])
 async def get_messages_around(
     group_id: str,
-    timestamp: str = Query(..., description="Center timestamp (ISO format)"),
+    timestamp: str = Query(..., description="Center timestamp (ISO-8601 or epoch milliseconds)"),
     before_limit: int = Query(10, ge=0, le=50, description="How many messages to load before (history)"),
     after_limit: int = Query(10, ge=0, le=50, description="How many messages to load after (newer)"),
     current_user: User = Depends(get_current_user_dep),
     db: AsyncSession = Depends(get_db),
+    message_id: str | None = None,
 ):
-    """Load messages centered on the given timestamp (bidirectional lazy loading)"""
+    """Use a precise ID when available, while supporting timestamp-only clients."""
     member_check = await db.execute(
         select(group_members).where(
             and_(group_members.c.user_id == current_user.id, group_members.c.group_id == group_id)
@@ -1949,43 +1892,26 @@ async def get_messages_around(
     if not member_check.scalar_one_or_none():
         raise HTTPException(status_code=403, detail="Not a member of this group")
 
-    try:
-        center_dt = datetime.fromisoformat(timestamp.replace("Z", "+00:00"))
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=f"Invalid timestamp format: {e}")
-
-    before_query = (
-        select(Message)
-        .where(and_(Message.group_id == group_id, Message.timestamp < center_dt))
-        .order_by(desc(Message.timestamp))
-        .limit(before_limit)
-    )
-    after_query = (
-        select(Message)
-        .where(and_(Message.group_id == group_id, Message.timestamp > center_dt))
-        .order_by(asc(Message.timestamp))
-        .limit(after_limit)
-    )
-    exact_query = select(Message).where(and_(Message.group_id == group_id, Message.timestamp == center_dt))
-
-    before_res = await db.execute(before_query.options(selectinload(Message.attachments), selectinload(Message.sender)))
-    after_res = await db.execute(after_query.options(selectinload(Message.attachments), selectinload(Message.sender)))
-    exact_res = await db.execute(exact_query.options(selectinload(Message.attachments), selectinload(Message.sender)))
-
-    all_messages = (
-        list(reversed(before_res.scalars().all())) + list(exact_res.scalars().all()) + list(after_res.scalars().all())
-    )
-    return [format_message_response(msg) for msg in all_messages]
+    return await history_around(db, group_id, timestamp, before_limit, after_limit, message_id)
 
 
 @router.get("/groups/{group_id}/pinned-messages", response_model=list[MessageResponse])
 async def get_pinned_messages(
     group_id: str,
+    limit: int = Query(200, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user_dep),
 ):
     """Get pinned messages in a group"""
-    query = select(Message).where(and_(Message.group_id == group_id, Message.is_pinned.is_(True)))
+    # A cap needs a deterministic order, otherwise which pins survive the limit
+    # depends on row order. Ascending by timestamp matches what the list already
+    # looked like (insertion order), so the cap does not reshuffle the panel.
+    query = (
+        select(Message)
+        .where(and_(Message.group_id == group_id, Message.is_pinned.is_(True)))
+        .order_by(asc(Message.timestamp), asc(Message.id))
+        .limit(limit)
+    )
     result = await db.execute(query.options(selectinload(Message.attachments), selectinload(Message.sender)))
     return [format_message_response(msg) for msg in result.scalars().all()]
 
@@ -1997,7 +1923,7 @@ async def search_messages_in_group(
     sender_id: str | None = None,
     date_from: str | None = None,
     date_to: str | None = None,
-    limit: int = 50,
+    limit: int = Query(50, ge=1, le=200),
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_user_dep),
 ):
@@ -2005,14 +1931,22 @@ async def search_messages_in_group(
     query = select(Message).where(and_(Message.group_id == group_id, Message.content.ilike(f"%{q}%")))
     if sender_id:
         query = query.where(Message.sender_id == sender_id)
+    # A date filter that cannot be parsed used to be suppressed and the search
+    # then answered *unfiltered* — the caller got results outside the range it
+    # asked for and had no way to know. Reject it instead, and normalize offsets
+    # to the naive UTC the columns hold.
     if date_from:
-        with contextlib.suppress(ValueError, TypeError):
-            query = query.where(Message.timestamp >= datetime.fromisoformat(date_from.replace("Z", "+00:00")))
+        parsed_from = _to_naive_utc(date_from)
+        if parsed_from is None:
+            raise HTTPException(status_code=400, detail=f"Invalid date_from: {date_from!r}")
+        query = query.where(Message.timestamp >= parsed_from)
     if date_to:
-        with contextlib.suppress(ValueError, TypeError):
-            query = query.where(Message.timestamp <= datetime.fromisoformat(date_to.replace("Z", "+00:00")))
+        parsed_to = _to_naive_utc(date_to)
+        if parsed_to is None:
+            raise HTTPException(status_code=400, detail=f"Invalid date_to: {date_to!r}")
+        query = query.where(Message.timestamp <= parsed_to)
 
-    query = query.order_by(desc(Message.timestamp)).limit(limit)
+    query = query.order_by(desc(Message.timestamp), desc(Message.id)).limit(limit)
     result = await db.execute(query.options(selectinload(Message.attachments), selectinload(Message.sender)))
     return [format_message_response(msg) for msg in result.scalars().all()]
 
@@ -2047,7 +1981,7 @@ async def send_message(
                 if user.id != current_user.id and user.id not in mentioned_ids:
                     mentioned_ids.append(user.id)
 
-    message_id = f"m_{datetime.now().timestamp()}"
+    message_id = f"m_{time.time_ns()}_{uuid.uuid4().hex}"
     new_message = Message(
         id=message_id,
         sender_id=current_user.id,
@@ -2065,7 +1999,7 @@ async def send_message(
     attachments_for_response = []
     if message_data.attachments:
         for i, att_data in enumerate(message_data.attachments):
-            att_id = f"a_{datetime.now().timestamp()}_{i}"
+            att_id = f"a_{message_id}_{i}"
             db.add(
                 Attachment(
                     id=att_id,
@@ -2130,6 +2064,7 @@ async def send_message(
         group_id=str(new_message.group_id),
         content=str(new_message.content) if new_message.content else "",
         timestamp=utc_epoch_ms(new_message.timestamp),
+        timestamp_us=timestamp_us(new_message.timestamp),
         type=new_message.type,
         sender_name=(current_user.name or "").strip() or None,
         attachments=attachments_for_response,
@@ -2542,7 +2477,7 @@ async def resolve_collab_approval(
         parse_approval_payload,
         patch_approval_status_in_content,
     )
-    from opensquad.collab_board import list_items, upsert_item
+    from opensquad.collab_board import board_write_lock, current_approval_cards, list_items, upsert_item
 
     action = str((body or {}).get("action") or "").strip().lower()
     note = str((body or {}).get("note") or "").strip()
@@ -2582,10 +2517,10 @@ async def resolve_collab_approval(
         raise HTTPException(status_code=400, detail="Message is not a matching approval card")
 
     prev_status = str(payload.get("status") or "pending")
-    if prev_status in ("approved", "rejected"):
-        raise HTTPException(status_code=409, detail=f"Approval already {prev_status}")
-
     kind = normalize_kind(str(payload.get("kind") or ""))
+    replay = prev_status in ("approved", "rejected")
+    if replay and (kind != KIND_COLLAB_STEP or not payload.get("collab_id") or prev_status != new_status):
+        raise HTTPException(status_code=409, detail=f"Approval already {prev_status}")
     collab_id = str(payload.get("collab_id") or "")
     agent_id = str(payload.get("agent_id") or payload.get("pm_agent_id") or "")
     agent_name = str(payload.get("agent_name") or payload.get("pm_agent_name") or agent_id)
@@ -2594,51 +2529,88 @@ async def resolve_collab_approval(
     to_mode = str(payload.get("to_mode") or "").strip().lower()
     from_mode = str(payload.get("from_mode") or "").strip().lower()
 
-    message.content = patch_approval_status_in_content(message.content or "", new_status, note)
-    message.is_edited = True
-    await db.commit()
+    if kind == KIND_COLLAB_STEP and collab_id:
+        existing_cards = list_items(collab_id=collab_id, visibility="public")
+        if any(i.get("item_key") == approval_id and i.get("item_type") == "approval" for i in existing_cards):
+            if not any(i.get("item_key") == approval_id for i in current_approval_cards(existing_cards).values()):
+                raise HTTPException(status_code=409, detail="Approval superseded. Review the current revision.")
+
+    # Only the first click wins, even if two clients read "pending" together. A matching
+    # retry can finish a board write interrupted after the durable message commit.
+    if replay:
+        note = str(payload.get("resolve_note") or "")
+    else:
+        changed = await db.execute(
+            update(Message)
+            .where(Message.id == message.id, Message.group_id == group_id, Message.content == message.content)
+            .values(content=patch_approval_status_in_content(message.content or "", new_status, note), is_edited=True)
+            .execution_options(synchronize_session=False)
+        )
+        if changed.rowcount != 1:
+            await db.rollback()
+            raise HTTPException(status_code=409, detail="Approval changed. Refresh the card.")
+        await db.commit()
     result = await db.execute(
         select(Message)
         .where(Message.id == message.id)
+        .execution_options(populate_existing=True)
         .options(selectinload(Message.attachments), selectinload(Message.sender))
     )
     message = result.scalar_one()
     formatted = format_message_response(message)
-    await notify_message_update(group_id, formatted.model_dump(mode="json"))
 
     # Collab board bookkeeping (only for collaboration gates)
     if kind == KIND_COLLAB_STEP and collab_id:
         try:
-            items = list_items(collab_id=collab_id, visibility="public")
-            target = next(
-                (i for i in items if str(i.get("item_type")) == "approval" and str(i.get("item_key")) == approval_id),
-                None,
-            )
-            board_agent = str((target or {}).get("agent_id") or agent_id or "pm")
-            extra = dict((target or {}).get("extra") or {}) if isinstance((target or {}).get("extra"), dict) else {}
-            approval_meta = dict(extra.get("approval") or payload)
-            approval_meta["status"] = new_status
-            if note:
-                approval_meta["resolve_note"] = note
-            approval_meta["resolved_by"] = current_user.id
-            approval_meta["resolved_by_name"] = current_user.name
-            extra["approval"] = approval_meta
-            extra["kind"] = "collab_step_approval"
-            extra["message_id"] = message.id
-            upsert_item(
-                collab_id=collab_id,
-                agent_id=board_agent,
-                item_type="approval",
-                item_key=approval_id,
-                title=title,
-                content=str(payload.get("summary") or ""),
-                status=new_status,
-                visibility="public",
-                task_name=str((target or {}).get("task_name") or collab_id),
-                extra=extra,
-            )
-        except Exception as e:
-            logging.getLogger(__name__).warning("[API] Failed to update collab board approval: %s", e)
+            with board_write_lock():
+                items = list_items(collab_id=collab_id, visibility="public")
+                target = next(
+                    (
+                        i
+                        for i in items
+                        if str(i.get("item_type")) == "approval" and str(i.get("item_key")) == approval_id
+                    ),
+                    None,
+                )
+                if target and target not in current_approval_cards(items).values():
+                    raise HTTPException(status_code=409, detail="Approval superseded. Review the current revision.")
+                if target and target.get("status") in ("approved", "rejected"):
+                    raise HTTPException(status_code=409, detail=f"Approval already {target['status']}")
+                board_agent = str((target or {}).get("agent_id") or agent_id or "pm")
+                extra = dict((target or {}).get("extra") or {}) if isinstance((target or {}).get("extra"), dict) else {}
+                approval_meta = dict(extra.get("approval") or payload)
+                approval_meta["status"] = new_status
+                if note:
+                    approval_meta["resolve_note"] = note
+                approval_meta["resolved_by"] = current_user.id
+                approval_meta["resolved_by_name"] = current_user.name
+                extra["approval"] = approval_meta
+                extra["kind"] = "collab_step_approval"
+                extra["message_id"] = message.id
+                extra["delivery"] = "sent"
+                extra["wake_pending"] = True
+                gate_item = upsert_item(
+                    collab_id=collab_id,
+                    agent_id=board_agent,
+                    item_type="approval",
+                    item_key=approval_id,
+                    title=title,
+                    content=str(payload.get("summary") or ""),
+                    status=new_status,
+                    visibility="public",
+                    task_name=str((target or {}).get("task_name") or collab_id),
+                    extra=extra,
+                )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logging.getLogger(__name__).exception("[API] Failed to sync approval %s", approval_id)
+            raise HTTPException(status_code=503, detail="审批已记录，看板同步失败，请重试相同决定。") from exc
+
+    try:
+        await notify_message_update(group_id, formatted.model_dump(mode="json"))
+    except Exception:
+        logging.getLogger(__name__).warning("[API] Approval broadcast failed", exc_info=True)
 
     # Mode switch: apply / deny via agent command channel
     mode_applied = False
@@ -2763,12 +2735,22 @@ async def resolve_collab_approval(
                 "channel": "gateway",
                 "sender_name": current_user.name or "User",
             }
+            if kind == KIND_COLLAB_STEP and collab_id:
+                chat_payload.update(channel="task", collab_id=collab_id)
             for cand in candidates:
                 if await agent_registry.send_to_agent(cand, chat_payload):
                     nudged = True
                     break
         except Exception as e:
             logging.getLogger(__name__).warning("[API] Failed to nudge agent after group approval: %s", e)
+
+    if nudged and kind == KIND_COLLAB_STEP and collab_id:
+        from opensquad.collab_board import acknowledge_wake
+
+        try:
+            await asyncio.to_thread(acknowledge_wake, collab_id=collab_id, item_id=gate_item["id"])
+        except Exception:
+            logging.getLogger(__name__).warning("[API] Failed to record gate delivery", exc_info=True)
 
     try:
         sys_msg_id = f"m_{datetime.now().timestamp()}_appr"
@@ -3161,15 +3143,28 @@ async def upload_file(
 
     # SEC-7: enforce a size cap and a content-type whitelist so the upload
     # endpoint cannot be used as a DoS vector or an HTML/XSS hosting point.
-    MAX_UPLOAD_BYTES = 50 * 1024 * 1024
+    # Matches the composer's client-side cap (100MB); the old 50MB limit also
+    # rejected ordinary phone clips in the 50–100MB range.
+    MAX_UPLOAD_BYTES = 100 * 1024 * 1024
     ALLOWED_UPLOAD_TYPES = {
         "image/jpeg",
         "image/png",
         "image/gif",
         "image/webp",
         "image/svg+xml",
+        # Videos are a first-class message type. Phones record .mov by default
+        # (video/quicktime) and sharing can produce 3gpp / x-m4v / mkv / avi /
+        # mpeg / ogg — the old mp4+webm-only list rejected every iPhone video
+        # with 415 "File type not allowed".
         "video/mp4",
         "video/webm",
+        "video/quicktime",
+        "video/x-msvideo",
+        "video/x-matroska",
+        "video/mpeg",
+        "video/3gpp",
+        "video/x-m4v",
+        "video/ogg",
         "audio/mpeg",
         "audio/wav",
         "application/pdf",
@@ -3180,7 +3175,7 @@ async def upload_file(
     }
     content = await file.read(MAX_UPLOAD_BYTES + 1)
     if len(content) > MAX_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="File too large (max 50MB)")
+        raise HTTPException(status_code=413, detail="File too large (max 100MB)")
     c_type = (file.content_type or "").lower()
     if c_type and c_type not in ALLOWED_UPLOAD_TYPES:
         raise HTTPException(status_code=415, detail=f"File type not allowed: {c_type}")

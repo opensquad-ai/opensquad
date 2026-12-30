@@ -35,14 +35,34 @@ const SILENT_SELF_CLOSING_RE = new RegExp(`<(${PROTOCOL_SILENT_TAG_ALT})\\b[^>]*
 const SILENT_OPEN_TAIL_RE = new RegExp(`<(${PROTOCOL_SILENT_TAG_ALT})\\b[^>]*>[\\s\\S]*$`, 'gi');
 const SILENT_ORPHAN_TAG_RE = new RegExp(`</?(?:${PROTOCOL_SILENT_TAG_ALT})\\b[^>]*>`, 'gi');
 
-/** `<system.run_session_job>cmd</…>` — tool-name-as-tag XML, not user chat. */
+/**
+ * `<ns.tool>…</ns.tool>` — tool-name-as-tag XML, not user chat.
+ *
+ * Two shapes must be covered:
+ *   - the dotted one some models emit (`<system.run_session_job>`), and
+ *   - THIS project's own tool names, `{namespace}__{function}`
+ *     (`<filesystem__replace_in_file>`) — see opensquad/registry.py.
+ *
+ * The dotted form keeps its whitelist, because a dotted tag in prose is
+ * plausible. The double-underscore form is unambiguous (that spelling is how
+ * this codebase names tools), so it matches ANY namespace: a hard-coded list
+ * of them missed every tool added later, and the leaked tag then rendered as
+ * plain text in the chat (reported 2026-10-31: 「有时工具调用还变为纯文本的」).
+ */
 const NAMESPACED_TOOL_TAG =
-  '(?:system|filesystem|websearch|browser|mcp|anysearch|bocha|sequential_think)(?:\\.[A-Za-z_][\\w]*)+';
+  '(?:(?:system|filesystem|websearch|browser|mcp|anysearch|bocha|sequential_think)(?:\\.[A-Za-z_][\\w]*)+' +
+  '|[A-Za-z_][\\w]*__[A-Za-z_][\\w]*)';
 
 // Precompiled: these run on every render of the streaming bubble, and building
 // a RegExp per call showed up as pure overhead (12 compilations per keystroke).
 const NAMESPACED_GREEDY_RE = new RegExp(`<(${NAMESPACED_TOOL_TAG})\\b[^>]*>[\\s\\S]*</\\1\\s*>`, 'gi');
-const NAMESPACED_OPEN_TAIL_RE = new RegExp(`<(${NAMESPACED_TOOL_TAG})\\b[^>]*>[\\s\\S]*$`, 'gi');
+// An unclosed open tag takes its own LINE with it, not the rest of the
+// message: the greedy variant swallowed the operator's reply after a leaked
+// tag (reported 2026-10-31).
+const NAMESPACED_OPEN_TAIL_RE = new RegExp(
+  `^[^\\S\\n]*<(${NAMESPACED_TOOL_TAG})\\b[^>]*>[^\\n]*\\n?`,
+  'gim',
+);
 const NAMESPACED_ORPHAN_TAG_RE = new RegExp(`</?(?:${NAMESPACED_TOOL_TAG})\\b[^>]*>`, 'gi');
 
 /** Drop `<ns.tool>…</ns.tool>` including inner command text (refresh leak). */
@@ -56,7 +76,7 @@ export function stripNamespacedToolXml(content: string): string {
     out = out.replace(greedy, '\n');
   }
   greedy.lastIndex = 0;
-  out = out.replace(NAMESPACED_OPEN_TAIL_RE, '\n');
+  out = out.replace(NAMESPACED_OPEN_TAIL_RE, '');
   out = out.replace(NAMESPACED_ORPHAN_TAG_RE, '');
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
@@ -1846,9 +1866,25 @@ export function timelineRichness(entries: TimelineEntry[]): number {
   return n;
 }
 
-/** Lifecycle-only info text that never paints in the workflow UI. */
-function isLifecycleInfoText(text: string): boolean {
-  return /^New session started$/i.test(text) || /^Workflow started$/i.test(text);
+/**
+ * Lifecycle-only info text that never paints in the workflow UI.
+ *
+ * SINGLE SOURCE OF TRUTH: the timeline empty-detection (`timelineHasVisibleChatContent`
+ * → `isEmptySessionDraft`) and AIChatPage's "lone agent name" guard both read this.
+ * Whenever the runner adds an `_emit("info", …)` lifecycle line, add it here —
+ * otherwise that one line counts as chat content, an otherwise-empty session stops
+ * being a draft, and 「新建」 / the landing-vs-docked composer silently go wrong.
+ */
+export function isLifecycleInfoText(text: string): boolean {
+  return /^New session started$/i.test(text)
+    || /^Workflow started$/i.test(text)
+    // `__ABANDON_CURRENT_DRAFT__` writes this into the brand-new session.
+    || /^Current session abandoned$/i.test(text)
+    // Emitted when a history session is loaded, and when the user withdraws a turn.
+    // Both leave the transcript semantically empty; as "content" they kept an empty
+    // session from being treated as a draft (dead 「新建」) and painted a stray row.
+    || /^Session loaded: /i.test(text)
+    || /^Turn withdrawn$/i.test(text);
 }
 
 /**
@@ -2135,6 +2171,26 @@ function findLastIncompleteWorkflowIdx(timeline: TimelineEntry[]): number {
     break;
   }
   return -1;
+}
+
+/**
+ * Does this timeline END inside a turn that is still running?
+ *
+ * The composer's Stop button used to hang on two per-session sources only: the
+ * agent's ``busy_sessions`` snapshot (~5s broadcast) and this client's own
+ * stream markers. A turn started from another surface — a group message, the
+ * other device, a scheduled job — appears in neither, so the operator watched a
+ * tool card still saying ``STATUS Running…`` while the composer offered a Send
+ * arrow and no way to stop it (reported 2026-10-31).
+ *
+ * The rendered timeline is evidence that exists on every surface, and it is
+ * about THIS session only — the same restriction the busy check needs. Only the
+ * tail counts (``findLastIncompleteWorkflowIdx``): a finished workflow further
+ * up must not light the button up again.
+ */
+export function timelineHasOpenTurn(entries: TimelineEntry[]): boolean {
+  if (!entries || entries.length === 0) return false;
+  return findLastIncompleteWorkflowIdx(entries) >= 0;
 }
 
 /**
@@ -3035,6 +3091,181 @@ export function dropEntriesAlreadyPresent(
     kept.push(entry);
   }
   return kept;
+}
+
+/** Newest timestamp inside one entry (message stamps and workflow events). */
+export function entryTimestampRange(entry: TimelineEntry): { first: number; last: number } | null {
+  if (entry.kind === 'message') {
+    const raw = (entry.data as { timestamp?: unknown })?.timestamp;
+    const ms = typeof raw === 'number' ? raw : typeof raw === 'string' ? Date.parse(raw) : NaN;
+    return Number.isFinite(ms) ? { first: ms, last: ms } : null;
+  }
+  if (entry.kind === 'workflow') {
+    const stamps = (entry.data.events || [])
+      .map((e) => Number(e?.timestamp))
+      .filter((n) => Number.isFinite(n));
+    if (stamps.length) return { first: Math.min(...stamps), last: Math.max(...stamps) };
+    const started = Number(entry.data.started_ms);
+    return Number.isFinite(started) ? { first: started, last: started } : null;
+  }
+  return null;
+}
+
+/**
+ * Identity of a chat message, used to recognise "the same message" across
+ * the disk snapshot and the live bucket.
+ *
+ * Lives here (not in agentWebChatHelpers) so the reconciliation below and the
+ * helpers that use it share ONE definition — two copies drifted before, which
+ * is how the same message could be "already on disk" and "new from live" at
+ * the same time.
+ */
+export function messageIdentityKey(msg: Partial<ChatMessage>): string {
+  if (msg.message_id && String(msg.message_id).trim()) {
+    return `mid:${String(msg.message_id).trim()}`;
+  }
+  const role = msg.role || '';
+  const rawContent = typeof msg.content === 'string' ? msg.content : '';
+  const normalized = rawContent
+    .replace(/\[File:.*?\]\([^)]*\)/g, '')
+    .replace(/<image>.*?<\/image>/gis, '')
+    .trim()
+    .slice(0, 200);
+  if (role && normalized) {
+    return `rc:${role}:${normalized}`;
+  }
+  return '';
+}
+
+/** Expand any legacy archived_section folds into a flat timeline. */
+export function flattenArchivedSections(entries: TimelineEntry[]): TimelineEntry[] {
+  // Almost all live timelines are already flat. Preserve identity for pane memos.
+  if (!entries.some(e => e.kind === 'archived_section')) return entries;
+  const out: TimelineEntry[] = [];
+  for (const e of entries) {
+    if (e.kind === 'archived_section') {
+      out.push(...flattenArchivedSections(e.data.entries));
+    } else {
+      out.push(e);
+    }
+  }
+  return out;
+}
+
+/** Earliest timestamp inside a list of entries (Infinity when unknown). */
+function earliestTimestamp(entries: TimelineEntry[]): number {
+  let first = Infinity;
+  for (const e of entries) {
+    const range = entryTimestampRange(e);
+    if (range && range.first < first) first = range.first;
+  }
+  return first;
+}
+
+/**
+ * THE rule for showing a session: the disk snapshot is authoritative, and the
+ * live bucket may only contribute what the snapshot does NOT already carry.
+ *
+ * Two failure modes came from the opposite rule ("keep whatever the client
+ * has, the disk is optional"):
+ *
+ *   - After a compression the snapshot holds the folded transcript (the old
+ *     turns now sit inside an archived section) while the live bucket still
+ *     holds those same turns unfolded. Rendering both showed the whole
+ *     conversation twice, and every session switch replayed it once more
+ *     (reported 2026-10-31: 「切换下别的再切回来，疯狂重复上下文」 — a page
+ *     refresh looked fine, because it starts from disk).
+ *   - Switching agents mid-turn showed only the frames that arrived after the
+ *     switch, because the live bucket replaced the disk head instead of
+ *     joining it (same day: 「只能看到刚切换时才展示出来的」).
+ *
+ * So rows the snapshot already knows — the folded ones included — are dropped,
+ * and only the genuinely new ones survive. The disk rows the live tail does
+ * not reach are prepended, so the head of the conversation is never lost.
+ */
+export function reconcileLiveWithSnapshot(
+  live: TimelineEntry[],
+  snapshot: TimelineEntry[],
+): TimelineEntry[] {
+  if (snapshot.length === 0) return live;
+  if (live.length === 0) return snapshot;
+
+  const snapFlat = flattenArchivedSections(snapshot);
+  const liveFlat = flattenArchivedSections(live);
+
+  // The snapshot keeps its STRUCTURE: an archived section is the folded
+  // 「上下文已压缩」 block and must stay folded. Flattening it away made the
+  // pre-compression turns reappear as ordinary rows — that is what the
+  // operator saw as "the whole conversation again" (2026-10-31).
+  const archivedParts = snapshot.filter((e) => e.kind === 'archived_section');
+  const plainSnapshot = snapshot.filter((e) => e.kind !== 'archived_section');
+
+  // What the snapshot already carries — the archived turns included.
+  const snapKeys = new Set<string>();
+  for (const e of snapFlat) {
+    if (e.kind !== 'message') continue;
+    const k = messageIdentityKey(e.data as ChatMessage);
+    if (k) snapKeys.add(k);
+  }
+
+  // The live rows that survive: anything the snapshot does not know yet.
+  const keptLive: TimelineEntry[] = [];
+  for (const e of liveFlat) {
+    if (e.kind === 'message') {
+      const k = messageIdentityKey(e.data as ChatMessage);
+      if (k && snapKeys.has(k)) continue; // already shown (or folded away)
+      keptLive.push(e);
+      if (k) snapKeys.add(k);
+      continue;
+    }
+    if (e.kind === 'workflow') {
+      // Keep only the events the snapshot does not carry: that preserves a
+      // turn still in flight AND drops the blocks the snapshot already has.
+      const filtered = e.data.events.filter((evt) => !timelineHasWorkflowEvent(snapFlat, evt));
+      if (filtered.length === 0) continue;
+      keptLive.push({
+        kind: 'workflow',
+        data: { ...e.data, events: filtered },
+        _uid: e._uid || genTimelineUID(),
+      });
+      continue;
+    }
+    // Anything else (prompts, status hints) belongs to the snapshot.
+  }
+
+  // The disk head the live tail does not reach stays in front of it.
+  const liveStart = earliestTimestamp(liveFlat);
+  const prefix = Number.isFinite(liveStart)
+    ? plainSnapshot.filter((entry) => {
+        const range = entryTimestampRange(entry);
+        return range ? range.last < liveStart : true;
+      })
+    : plainSnapshot;
+  const overlap = plainSnapshot.slice(prefix.length);
+  const seam = dropEntriesAlreadyPresent(overlap, keptLive);
+  return mergeAdjacentWorkflowEntries([...archivedParts, ...prefix, ...seam, ...keptLive]);
+}
+
+/**
+ * Disk history + the live tail of a turn this client joined halfway through.
+ *
+ * WHY: the pane used to render *whichever* of the two it had — and "live" won as
+ * soon as one frame arrived, which also cancelled the in-flight history fetch.
+ * So switching agents (or opening the app) in the middle of a turn painted only
+ * the frames that arrived after the switch: 「只能看到刚切换时才展示出来的，
+ * 之前的都看不见」. The head of that turn was on disk the whole time.
+ *
+ * Disk rows that end before the first live row are prepended as-is; rows that
+ * overlap the live window are kept only when live does not already show them,
+ * and adjacent folds are stitched so one turn stays one fold.
+ */
+export function mergeDiskHistoryWithLiveTail(
+  disk: TimelineEntry[],
+  live: TimelineEntry[],
+): TimelineEntry[] {
+  // One implementation, shared with the compression hydration: "the snapshot
+  // wins, the live bucket only adds what it does not know".
+  return reconcileLiveWithSnapshot(live, disk);
 }
 
 export function buildTimelineFromSession(

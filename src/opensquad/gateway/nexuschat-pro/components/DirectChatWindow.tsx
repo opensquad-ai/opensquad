@@ -9,7 +9,7 @@
  * 绝不是 dir_name 推导出来的），见 App 的 `resolveDmContact`。
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { FolderUp, Image as ImageIcon, Paperclip, Reply, Send, X } from 'lucide-react';
+import { ArrowLeft, FolderUp, Image as ImageIcon, Paperclip, Reply, Send, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { directMessageAPI, messageAPI, uploadAPI, type DirectMessageItem } from '../services/api';
 import { getLocalAvatarFallback } from '../utils/image';
@@ -49,6 +49,7 @@ export const DirectChatWindow: React.FC<DirectChatWindowProps> = ({
   contactLabel,
   contactAvatar,
   currentUser = null,
+  onBack,
   onOpenDetail,
 }) => {
   const { t } = useTranslation();
@@ -278,6 +279,17 @@ export const DirectChatWindow: React.FC<DirectChatWindowProps> = ({
   return (
     <div className="flex-1 min-w-0 min-h-0 flex flex-col os-depth-card overflow-hidden">
       <div className="h-11 px-3 border-b border-border box-border flex items-center gap-2 shrink-0">
+        {onBack ? (
+          <button
+            type="button"
+            onClick={onBack}
+            data-testid="dm-back"
+            aria-label={t('common.back')}
+            className="md:hidden -ml-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-textMain hover:bg-black/[0.06] active:scale-95 dark:hover:bg-white/10"
+          >
+            <ArrowLeft size={18} />
+          </button>
+        ) : null}
         <img
           src={contactAvatar || getLocalAvatarFallback(contactName, contactLabel)}
           alt=""

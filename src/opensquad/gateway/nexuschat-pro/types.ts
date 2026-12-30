@@ -34,6 +34,7 @@ export interface Message {
   senderId: string;
   content: string; // HTML/Rich text content
   timestamp: number;
+  timestampUs?: number;
   type: MessageType;
   attachments?: Attachment[];
   status?: MessageStatus; // 消息发送状态

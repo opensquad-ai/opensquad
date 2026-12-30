@@ -36,6 +36,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from contextlib import asynccontextmanager
 
 from opensquad.tasks.goal_runner import (
     KIND_GOAL,
@@ -71,9 +72,9 @@ def _resolve_base_dir(task: Task) -> str:
     base_dir = (task.base_dir or "").strip()
     if not base_dir:
         try:
-            from opensquad.utils.path_utils import get_session_cwd_override
+            from opensquad.utils.path_utils import get_workspace_root
 
-            base_dir = get_session_cwd_override() or ""
+            base_dir = get_workspace_root()
         except Exception:
             base_dir = ""
     if not base_dir:
@@ -96,13 +97,14 @@ def _prepare_worktree(task: Task, base_dir: str) -> str:
         from opensquad.workspace.worktree_manager import prepare_task_workspace
 
         prep = prepare_task_workspace(base_dir, task.task_id)
-        path = prep.get("path") or base_dir
+        path = prep["path"]
+        if not os.path.isdir(path):
+            raise FileNotFoundError(path)
         if prep.get("worktree"):
             task.worktree_path = path
         return path
-    except Exception:
-        logger.warning("[tasks] worktree prepare failed; using base dir", exc_info=True)
-        return base_dir
+    except Exception as exc:
+        raise TaskBlockedError(f"Could not prepare task directory {base_dir}: {exc}") from exc
 
 
 def _create_session(task: Task) -> str:
@@ -114,13 +116,20 @@ def _create_session(task: Task) -> str:
     return sid
 
 
-def _bind_cwd(path: str) -> None:
-    try:
-        from opensquad.utils.path_utils import set_session_cwd_override
+def _bind_cwd(sid: str, path: str) -> None:
+    """Make the task folder visible both now and on subsequent turn-start checks."""
+    from opensquad.input_hub import input_hub
+    from opensquad.tools.filesystem import set_session_cwd
+    from opensquad.utils.session_cwd import write_session_cwd
 
-        set_session_cwd_override(path)
-    except Exception:
-        logger.warning("[tasks] set session cwd failed", exc_info=True)
+    if not sid or not os.path.isdir(path):
+        raise TaskBlockedError(f"Invalid task working directory: {path}")
+    if input_hub.agent_dir:
+        # Like a Web project choice, persist only the session signal for later history/resume.
+        write_session_cwd(input_hub.agent_dir, path, sid)
+    result = set_session_cwd(path, session_id=sid)
+    if result.get("status") != "success":
+        raise TaskBlockedError(result.get("message") or "Could not bind task directory")
 
 
 def _active_runner():
@@ -208,18 +217,18 @@ async def run_session_turn(session_id: str, content: str, task: Task | None = No
     ok = True
     error = ""
     try:
-        coro = turn_fn(session_id, item)
         if sched is not None:
-            # Occupies a parallel slot and shows the pane as busy; the awaited
-            # task is the completion signal.
-            await asyncio.wait_for(sched.acquire_slot(session_id, timeout=TURN_START_TIMEOUT), TURN_START_TIMEOUT)
-            fut = sched.start(session_id, coro)
+            if not await sched.acquire_slot(session_id, timeout=TURN_START_TIMEOUT):
+                return TurnOutcome(ok=False, error="session busy or parallel slots exhausted")
             try:
-                await asyncio.wait_for(asyncio.shield(fut), timeout=TURN_MAX_SECONDS)
-            finally:
+                fut = sched.start(session_id, turn_fn(session_id, item))
+            except BaseException:
                 sched.finish(session_id)
+                raise
+            # A timed-out turn must stop before its slot is recycled.
+            await asyncio.wait_for(fut, timeout=TURN_MAX_SECONDS)
         else:
-            await asyncio.wait_for(coro, timeout=TURN_MAX_SECONDS)
+            await asyncio.wait_for(turn_fn(session_id, item), timeout=TURN_MAX_SECONDS)
     except asyncio.TimeoutError:
         ok, error = False, "turn timed out"
     except asyncio.CancelledError:
@@ -250,22 +259,33 @@ async def _prepare_task_env(task: Task) -> tuple[str, str]:
         sid = _create_session(task)
     except Exception as exc:
         raise RuntimeError(f"failed to create task session: {exc}") from exc
-    _bind_cwd(worktree_path)
+    _bind_cwd(sid, worktree_path)
     logger.info("[tasks] task=%s kind=%s session=%s cwd=%s", task.task_id, task.kind, sid, worktree_path)
     return sid, worktree_path
 
 
+@asynccontextmanager
+async def _task_env(task: Task):
+    from opensquad.utils.path_utils import clear_session_cwd_for
+
+    sid, path = await _prepare_task_env(task)
+    try:
+        yield sid, path
+    finally:
+        clear_session_cwd_for(sid)
+
+
 async def default_task_executor(task: Task) -> str:
     """Execute one task turn (M2 path: a plain task is a single turn)."""
-    sid, worktree_path = await _prepare_task_env(task)
-    outcome = await run_session_turn(sid, task.prompt, task)
-    task.cost["tokens"] = int(task.cost.get("tokens", 0) or 0) + max(0, outcome.tokens)
-    if not outcome.ok:
-        raise RuntimeError(outcome.error or "task turn failed")
-    bits = [f"session={sid}"]
-    if worktree_path:
-        bits.append(f"worktree={os.path.basename(worktree_path)}")
-    return "; ".join(bits)
+    async with _task_env(task) as (sid, worktree_path):
+        outcome = await run_session_turn(sid, task.prompt, task)
+        task.cost["tokens"] = int(task.cost.get("tokens", 0) or 0) + max(0, outcome.tokens)
+        if not outcome.ok:
+            raise RuntimeError(outcome.error or "task turn failed")
+        bits = [f"session={sid}"]
+        if worktree_path:
+            bits.append(f"worktree={os.path.basename(worktree_path)}")
+        return "; ".join(bits)
 
 
 def _checkpoint(task: Task, plan: GoalPlan) -> None:
@@ -289,35 +309,34 @@ def _checkpoint(task: Task, plan: GoalPlan) -> None:
 
 async def goal_task_executor(task: Task) -> str:
     """M3 — drive a budgeted, resumable milestone run in one session."""
-    sid, worktree_path = await _prepare_task_env(task)
+    async with _task_env(task) as (sid, worktree_path):
+        plan = GoalPlan.from_dict(task.plan)
+        if not plan.milestones:
+            # A goal submitted without explicit milestones still has to mean
+            # something: treat the goal text itself as the single milestone.
+            plan.goal = plan.goal or task.prompt or task.title
+            plan.milestones = [Milestone(id="m1", title=plan.goal or task.title, prompt=plan.goal or task.prompt)]
+        if not plan.goal:
+            plan.goal = task.title or task.prompt
 
-    plan = GoalPlan.from_dict(task.plan)
-    if not plan.milestones:
-        # A goal submitted without explicit milestones still has to mean
-        # something: treat the goal text itself as the single milestone.
-        plan.goal = plan.goal or task.prompt or task.title
-        plan.milestones = [Milestone(id="m1", title=plan.goal or task.title, prompt=plan.goal or task.prompt)]
-    if not plan.goal:
-        plan.goal = task.title or task.prompt
+        async def _turn(prompt: str, milestone) -> TurnOutcome:
+            content = prompt
+            if milestone.verify:
+                content = f"{prompt}\n\nAcceptance criteria:\n{milestone.verify}"
+            return await run_session_turn(sid, content, task)
 
-    async def _turn(prompt: str, milestone) -> TurnOutcome:
-        content = prompt
-        if milestone.verify:
-            content = f"{prompt}\n\nAcceptance criteria:\n{milestone.verify}"
-        return await run_session_turn(sid, content, task)
+        final = await run_goal(plan, _turn, on_update=lambda p: _checkpoint(task, p))
+        done, total = final.progress()
 
-    final = await run_goal(plan, _turn, on_update=lambda p: _checkpoint(task, p))
-    done, total = final.progress()
+        if final.status == PLAN_DONE:
+            bits = [f"session={sid}", f"milestones={done}/{total}"]
+            if worktree_path:
+                bits.append(f"worktree={os.path.basename(worktree_path)}")
+            return "; ".join(bits)
 
-    if final.status == PLAN_DONE:
-        bits = [f"session={sid}", f"milestones={done}/{total}"]
-        if worktree_path:
-            bits.append(f"worktree={os.path.basename(worktree_path)}")
-        return "; ".join(bits)
-
-    if final.status == PLAN_BLOCKED:
-        raise TaskBlockedError(final.blocked_reason or f"goal blocked at {done}/{total} milestones")
-    raise TaskBlockedError(f"goal ended {final.status} at {done}/{total} milestones")
+        if final.status == PLAN_BLOCKED:
+            raise TaskBlockedError(final.blocked_reason or f"goal blocked at {done}/{total} milestones")
+        raise TaskBlockedError(f"goal ended {final.status} at {done}/{total} milestones")
 
 
 async def task_executor(task: Task) -> str:

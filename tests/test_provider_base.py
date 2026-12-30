@@ -977,3 +977,93 @@ def _run_one_turn(*, emit_usage: bool = True, reject_stream_options: bool = Fals
     result = asyncio.run(api.chat("hi"))
     assert result["text"] == "Hello", result
     return api, client
+
+
+# ── Cache-hit diagnostics ────────────────────────────────────────────────────
+# The context panel's hit rate is read/(read+miss). A provider that renames or
+# drops the cache field made every turn read as 0.0% with nothing in any log to
+# say why — the reason this probe exists. These lock both halves: a real field
+# is still found, and a missing one is explained exactly once.
+
+
+def test_cache_probe_names_every_candidate_path_for_a_missing_field():
+    usage = {"prompt_tokens": 1200, "completion_tokens": 30}
+    probe = pb.cache_usage_probe(usage)
+    assert probe == {
+        "prompt_tokens_details.cached_tokens": None,
+        "prompt_cache_hit_tokens": None,
+        "cached_content_token_count": None,
+        "cache_read_input_tokens": None,
+    }
+    assert pb.extract_cached_tokens(usage) == 0
+
+
+def test_cache_probe_reads_a_present_field_and_stays_quiet(caplog):
+    pb._cache_usage_seen.clear()
+    usage = {"prompt_tokens": 1200, "prompt_tokens_details": {"cached_tokens": 900}}
+    assert pb.cache_usage_probe(usage) == {
+        "prompt_tokens_details.cached_tokens": 900,
+        "prompt_cache_hit_tokens": None,
+        "cached_content_token_count": None,
+        "cache_read_input_tokens": None,
+    }
+    with caplog.at_level("INFO"):
+        assert pb.extract_cached_tokens(usage) == 900
+    # No *miss* complaint…
+    assert not [r for r in caplog.records if "no cache-hit field" in r.getMessage()]
+    # …but a positive line naming the path that worked (proof the field is read).
+    hits = [r.getMessage() for r in caplog.records if "cache-hit field read" in r.getMessage()]
+    assert len(hits) == 1, hits
+    assert "via=['prompt_tokens_details.cached_tokens']" in hits[0]
+
+
+def test_missing_cache_field_is_explained_once_per_shape(caplog):
+    pb._cache_usage_seen.clear()
+    usage = {"prompt_tokens": 1200, "prompt_tokens_details": {"audio_tokens": 0}}
+    with caplog.at_level("WARNING"):
+        pb.extract_cached_tokens(usage)
+        pb.extract_cached_tokens(dict(usage))  # same shape, second turn
+    lines = [r.getMessage() for r in caplog.records if "CACHE-USAGE" in r.getMessage()]
+    assert len(lines) == 1, lines
+    # The line has to answer "absent or renamed?" on its own.
+    assert "MISSING" in lines[0]
+    assert "audio_tokens" in lines[0]
+
+
+def test_cache_probe_is_forced_by_the_debug_env(monkeypatch, caplog):
+    pb._cache_usage_seen.clear()
+    monkeypatch.setenv("OPENSQUAD_DEBUG_CACHE_USAGE", "1")
+    usage = {"prompt_tokens": 10}
+    with caplog.at_level("WARNING"):
+        pb.extract_cached_tokens(usage)
+        pb.extract_cached_tokens(dict(usage))
+    lines = [r.getMessage() for r in caplog.records if "CACHE-USAGE" in r.getMessage()]
+    assert len(lines) == 2
+
+
+def test_cache_probe_survives_a_non_mapping_usage(caplog):
+    # A provider returning a string/None must not take the turn down.
+    pb._cache_usage_seen.clear()
+    with caplog.at_level("WARNING"):
+        assert pb.extract_cached_tokens("n/a") == 0
+        assert pb.extract_cached_tokens(None) == 0
+
+
+def test_cache_probe_reads_the_claude_style_field_a_local_relay_reports():
+    # Measured against trae2api-web (127.0.0.1:7864) on 2026-10-31: an
+    # OpenAI-compatible /v1/chat/completions response carrying Claude-style
+    # usage. Before this path existed every such turn read as a 0.0% cache hit.
+    usage = {
+        "cache_creation_input_tokens": 0,
+        "cache_creation_input_tokens_total": 0,
+        "cache_read_input_tokens": 1200,
+        "cache_read_input_tokens_total": 1200,
+        "cluster": "normal_context",
+        "completion_tokens": 2,
+        "prompt_tokens": 3934,
+        "total_tokens": 3936,
+    }
+    assert pb.extract_cached_tokens(usage) == 1200
+    assert pb.cache_usage_probe(usage)["cache_read_input_tokens"] == 1200
+    # The hit is still a subset of prompt tokens, so "miss = input - hit" holds.
+    assert pb.cache_miss_tokens(3934, 1200) == 2734

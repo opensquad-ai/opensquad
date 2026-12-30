@@ -33,6 +33,7 @@ logger = logging.getLogger("plugins.sensevoice")
             "pyyaml",
             "flask",
             "flask-cors",
+            "imageio-ffmpeg",
         ]
     },
     tags=["audio", "asr"],

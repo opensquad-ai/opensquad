@@ -7,7 +7,7 @@
  * raw plan text *and* a second list of the same subtasks underneath it.
  */
 import React from 'react';
-import { CheckCircle2, Circle } from 'lucide-react';
+import { CheckCircle2, Circle, CircleAlert } from 'lucide-react';
 
 import { OpenSquadLoader } from '../components/OpenSquadLoader';
 import type { CollabBoardItem } from '../services/api';
@@ -15,6 +15,7 @@ import type { CollabBoardItem } from '../services/api';
 export const PlanStatusIcon: React.FC<{ status: string }> = ({ status }) => {
   if (status === 'done') return <CheckCircle2 size={15} className="text-emerald-400 shrink-0" />;
   if (status === 'doing') return <OpenSquadLoader size={16} className="shrink-0" />;
+  if (status === 'blocked') return <CircleAlert size={15} className="text-rose-600 dark:text-rose-400 shrink-0" />;
   return <Circle size={15} className="text-textMuted shrink-0" />;
 };
 

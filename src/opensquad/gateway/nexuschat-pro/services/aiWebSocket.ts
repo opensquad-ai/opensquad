@@ -27,6 +27,7 @@
  */
 
 import { WS_BASE_URL, getAuthToken } from './api';
+import { settleCommandReceipts } from '../utils/commandReceipt';
 
 // ---- Types ----
 
@@ -214,6 +215,7 @@ class AIWebSocketService {
     if (opts?.client_id) {
       msg.client_id = opts.client_id;
       msg.message_id = opts.client_id;
+      msg.receipt = true;
     }
     if (opts?.session_id) {
       msg.session_id = opts.session_id;
@@ -221,7 +223,7 @@ class AIWebSocketService {
     if (opts?.model_card) {
       msg.model_card = opts.model_card;
     }
-    this._send(msg);
+    return this._send(msg);
   }
 
   /** Create a new session */
@@ -581,8 +583,7 @@ class AIWebSocketService {
 
     this._updateStatus('connecting');
 
-    const wsUrl = `${WS_BASE_URL}/ai-web/ws/${this.agentId}?token=${token}`;
-    console.log(`[AIWebSocket] Connecting to ${wsUrl}`);
+    const wsUrl = `${WS_BASE_URL}/ai-web/ws/${this.agentId}?token=${encodeURIComponent(token)}`;
 
     this.wasEverOpen = false;
     this.intentionalDisconnect = false;
@@ -603,7 +604,7 @@ class AIWebSocketService {
     try {
       this.ws = new WebSocket(wsUrl);
     } catch (err) {
-      console.error('[AIWebSocket] Failed to create WebSocket:', err);
+      console.error('[AIWebSocket] Failed to create WebSocket');
       this._updateStatus('error');
       this._scheduleReconnect();
       return;
@@ -638,9 +639,10 @@ class AIWebSocketService {
       this.wasEverOpen = true;
       this._clearReconnectTimer();
       this._clearConnectWatchdog();
+      this._flushPendingOutbound();
+      if (this.pendingOutbound.length) return;
       this._updateStatus('connected');
       this._startHeartbeat();
-      this._flushPendingOutbound();
     };
 
     this.ws.onmessage = (event) => {
@@ -648,12 +650,12 @@ class AIWebSocketService {
         const msg: AIWSMessage = JSON.parse(event.data);
         this._handleMessage(msg);
       } catch (err) {
-        console.error('[AIWebSocket] Failed to parse message:', err);
+        console.error('[AIWebSocket] Failed to parse message');
       }
     };
 
     this.ws.onclose = (event) => {
-      console.log(`[AIWebSocket] Disconnected, code=${event.code} reason=${event.reason}`);
+      console.log(`[AIWebSocket] Disconnected, code=${event.code}`);
       this._clearConnectWatchdog();
       this._stopHeartbeat();
 
@@ -688,10 +690,10 @@ class AIWebSocketService {
       this._scheduleReconnect();
     };
 
-    this.ws.onerror = (err) => {
+    this.ws.onerror = () => {
       // Only log if this wasn't an intentional disconnect (StrictMode cleanup)
       if (!this.intentionalDisconnect) {
-        console.error('[AIWebSocket] Error:', err);
+        console.error('[AIWebSocket] Connection error');
         // Keep status as connecting while handshake may still complete / retry.
         // Setting `error` here used to drop outbound chat (canQueue excluded error).
         if (this.ws?.readyState === WebSocket.OPEN) {
@@ -721,42 +723,38 @@ class AIWebSocketService {
         (m) => !(m?.type === 'command' && m?.command === 'new_session'),
       );
     }
-    this.pendingOutbound.push(data);
-    while (this.pendingOutbound.length > AIWebSocketService.PENDING_MAX) {
-      this.pendingOutbound.shift();
+    if (this.pendingOutbound.length >= AIWebSocketService.PENDING_MAX) {
+      console.warn('[AIWebSocket] Send queue full', { type: data?.type });
+      return false;
     }
+    this.pendingOutbound.push(data);
+    return true;
   }
 
   private _flushPendingOutbound() {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    if (this.pendingOutbound.length === 0) return;
-    const batch = this.pendingOutbound.splice(0, this.pendingOutbound.length);
-    console.info(`[AIWebSocket] Flushing ${batch.length} queued message(s) after connect`);
-    for (const data of batch) {
+    while (this.pendingOutbound.length) {
+      if (this.ws.readyState !== WebSocket.OPEN) return;
       try {
-        this.ws.send(JSON.stringify(data));
-      } catch (e) {
-        console.warn('[AIWebSocket] Failed to flush queued message:', e);
-        this._enqueuePending(data);
-        break;
+        this.ws.send(JSON.stringify(this.pendingOutbound[0]));
+        this.pendingOutbound.shift();
+      } catch {
+        // Never detach the tail. The next connection will retry the failed head first.
+        console.warn('[AIWebSocket] Queued send interrupted');
+        this.ws.close();
+        return;
       }
     }
   }
 
-  private _send(data: any) {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+  private _send(data: any): boolean {
+    if (this.ws?.readyState === WebSocket.OPEN && !this.pendingOutbound.length) {
       try {
-        const cmd = data?.type === 'command' ? data?.command : (data?.command || data?.type || '');
-        if (cmd === 'new_session' || cmd === 'switch_model' || cmd === 'stop_task' || cmd === 'chat') {
-          console.info('[AIWebSocket] send', {
-            cmd,
-            sid: data?.session_id || data?.data?.session_id,
-            active: this.activeSessionId,
-          });
-        }
-      } catch { /* ignore */ }
-      this.ws.send(JSON.stringify(data));
-      return;
+        this.ws.send(JSON.stringify(data));
+        return true;
+      } catch {
+        this.ws.close();
+      }
     }
 
     // Queue while connecting / agent-starting / brief reconnect; drop only if
@@ -773,22 +771,22 @@ class AIWebSocketService {
             this.ws.readyState === WebSocket.CLOSING)));
 
     if (canQueue) {
-      this._enqueuePending(data);
+      if (!this._enqueuePending(data)) return false;
       console.warn('[AIWebSocket] Not connected yet — queued:', {
         type: data?.type,
         command: data?.command,
         status: this.status,
         queue: this.pendingOutbound.length,
-        wsUrl: WS_BASE_URL,
       });
       // Ensure a connect attempt is in flight.
       if (!this.ws || this.ws.readyState === WebSocket.CLOSED) {
         this._scheduleReconnect({ startupFast: true, force: true });
       }
-      return;
+      return true;
     }
 
-    console.warn('[AIWebSocket] Not connected, message not sent:', data);
+    console.warn('[AIWebSocket] Not connected, message not sent', { type: data?.type });
+    return false;
   }
 
   /** Send a `command` frame to the agent. The gateway forwards any command name
@@ -808,6 +806,11 @@ class AIWebSocketService {
   private _handleMessage(msg: AIWSMessage) {
     // pong from heartbeat
     if (msg.type === 'pong') return;
+
+    // Settle command receipts BEFORE any session filtering below: the frame
+    // proves the command reached the agent, even when this client drops it
+    // because it belongs to another pane.
+    settleCommandReceipts(msg.type, msg);
 
     // Normalize EventBus-wrapped payloads: { sid, data } -> content
     if (!msg.content && msg.data && typeof msg.data === 'object' && 'data' in msg.data) {

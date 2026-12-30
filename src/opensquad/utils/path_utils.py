@@ -128,15 +128,60 @@ def clear_session_cwd_for(session_id: str) -> None:
     _SESSION_CWD_BY_SID.pop((session_id or "").strip(), None)
 
 
-def set_allowed_dirs(dirs: list[str]) -> None:
-    """Set the extra allowed working directory whitelist (called at startup)."""
-    global _EXTRA_ALLOWED_DIRS
-    resolved = []
+def session_cwd_dirs() -> list[str]:
+    """Every live per-session working directory, normalised.
+
+    These folders were picked in the UI and are *not* written to config.json —
+    ``_SESSION_CWD_BY_SID`` is their only home. A config re-apply must therefore
+    union them back in, or the pick silently loses its whitelist entry.
+    """
+    return [p for p in _SESSION_CWD_BY_SID.values() if p]
+
+
+def resolve_allowed_dirs(dirs: list[str]) -> list[str]:
+    """Return the effective whitelist for a batch of config-derived *dirs*.
+
+    Two lifecycles, deliberately not merged:
+
+    * **config-derived** — replaced wholesale. Removing a directory from
+      config.json must revoke access; a blanket union would make that removal a
+      no-op and let the write surface only ever grow.
+    * **session picks** — unioned in. ``set_session_cwd`` records a folder the
+      user chose in the current process, with no durable copy anywhere, so a
+      config re-apply that dropped it (an unrelated config edit, a plugin
+      reload) would silently reject later writes from any other context
+      (a sibling pane, a scheduled task) with ``Path outside project root``.
+
+    Kept here, on the module that owns ``_SESSION_CWD_BY_SID``, so there is a
+    single source of truth for the policy rather than one per caller.
+    """
+    root = get_workspace_root()
+    resolved: list[str] = []
+    seen: set[str] = set()
     for d in dirs:
-        if d:
-            p = d if os.path.isabs(d) else os.path.join(get_workspace_root(), d)
-            resolved.append(os.path.normcase(os.path.abspath(p)))
-    _EXTRA_ALLOWED_DIRS = resolved
+        if not d:
+            continue
+        p = d if os.path.isabs(d) else os.path.join(root, d)
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm not in seen:
+            seen.add(norm)
+            resolved.append(norm)
+    for p in session_cwd_dirs():
+        norm = os.path.normcase(os.path.abspath(p))
+        if norm not in seen:
+            seen.add(norm)
+            resolved.append(norm)
+    return resolved
+
+
+def set_allowed_dirs(dirs: list[str]) -> None:
+    """Set the extra allowed working directory whitelist (called at startup).
+
+    Config dirs are replaced; live session picks are unioned. See
+    :func:`resolve_allowed_dirs` for why the two are not merged.
+    """
+    global _EXTRA_ALLOWED_DIRS
+    _EXTRA_ALLOWED_DIRS = resolve_allowed_dirs(dirs)
 
 
 def get_workspace_root() -> str:

@@ -40,19 +40,44 @@ describe('workflowExpandPref', () => {
       plan: true,
       process: true,
       tools: false,
+      toolResults: false,
     });
     expect(workflowExpandFlags('thoughts')).toEqual({
       thoughts: true,
       plan: true,
       process: true,
       tools: false,
+      toolResults: false,
+    });
+    expect(workflowExpandFlags('tools')).toEqual({
+      thoughts: true,
+      plan: true,
+      process: true,
+      tools: true,
+      toolResults: false,
     });
     expect(workflowExpandFlags('full')).toEqual({
       thoughts: true,
       plan: true,
       process: true,
       tools: true,
+      toolResults: true,
     });
+  });
+
+  it('the tools level is the ONLY level that opens tools but hides results', () => {
+    const levels = ['collapsed', 'thoughts', 'tools', 'full'] as const;
+    const middle = levels
+      .map((l) => ({ level: l, ...workflowExpandFlags(l) }))
+      .filter((f) => f.tools && !f.toolResults);
+    expect(middle.map((m) => m.level)).toEqual(['tools']);
+  });
+
+  it('toolResults never exceeds tools (cannot show results on a folded tool)', () => {
+    for (const l of ['collapsed', 'thoughts', 'tools', 'full'] as const) {
+      const f = workflowExpandFlags(l);
+      expect(f.toolResults && !f.tools).toBe(false);
+    }
   });
 
   it('migrates legacy hide-workflow to collapsed', () => {
@@ -69,6 +94,7 @@ describe('workflowExpandPref', () => {
     expect(localStorage.getItem(WORKFLOW_EXPAND_LEVEL_KEY)).toBe('full');
     expect(readWorkflowExpandLevel()).toBe('full');
     expect(isWorkflowExpandLevel('full')).toBe(true);
+    expect(isWorkflowExpandLevel('tools')).toBe(true);
     expect(isWorkflowExpandLevel('nope')).toBe(false);
   });
 });

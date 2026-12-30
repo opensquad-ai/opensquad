@@ -1839,7 +1839,7 @@ wheels = [
 
 [[package]]
 name = "opensquad"
-version = "0.8.50b1"
+version = "0.9.1.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },

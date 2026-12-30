@@ -476,6 +476,18 @@ class BaseHandlerMixin:
             name = path.split("/")[3]
             body = self._read_body() or {}
             return self._handle_browser_frame(name, body)
+        elif path.startswith("/api/agents/") and path.endswith(
+            (
+                "/browser/control",
+                "/browser/input",
+                "/browser/plugin",
+                "/browser/scroll",
+                "/browser/select",
+                "/browser/wait",
+                "/browser/tabs",
+            )
+        ):
+            return self._handle_browser_action(path.split("/")[3], path.rsplit("/", 1)[1], self._read_body() or {})
         elif path.startswith("/api/agents/") and path.endswith("/browser/close"):
             name = path.split("/")[3]
             body = self._read_body() or {}

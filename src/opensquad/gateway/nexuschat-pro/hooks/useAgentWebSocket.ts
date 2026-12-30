@@ -1,5 +1,6 @@
 // @ts-nocheck mechanical extract from AIChatPage — ctx is an untyped runtime bag
 import { useEffect, useRef } from 'react';
+import { notifyCommandFailure } from '../utils/commandReceipt';
 import { getAiWsService, releaseAiWsService, type AIWSMessage } from '../services/aiWebSocket';
 import { agentSessionAPI } from '../services/api';
 import {
@@ -64,6 +65,7 @@ import {
 import { requestSessionListRefresh } from '../utils/sessionProjectMeta';
 import { mergeBusySnapshot } from '../utils/sessionBusy';
 import { compressionHydrateSid } from '../utils/compressionHydrate';
+import { replaySessionHydration, type HydrationReplayItem } from '../utils/sessionHydrationReplay';
 import { hydrateOptionsProposalsFromEvents } from '../components/ai-chat/OptionsApprovalCard';
 import {
   hydrateFollowupsFromEvents,
@@ -141,9 +143,8 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
       newSessionPendingRef,
       pageActiveRef,
       pendingFilePushesRef,
-      pendingHydrationFinalsRef,
       pendingHydrationMediaRef,
-      pendingHydrationWorkflowEventsRef,
+      pendingHydrationReplayRef,
       pendingPrimarySessionIdRef,
       pendingSessionTitleRef,
       pinComposerLanding,
@@ -269,6 +270,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
 
     const unsubStatus = aiWsService.onStatusChange((status) => {
       setWsStatus(status);
+      if (status !== 'connected') ctxRef.current.setQueueReady?.(false);
       if (status === 'connected') {
         cancelBackendLost();
         setAgentStatus('connected');
@@ -302,6 +304,16 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
       }
     });
 
+    // Record ownership at receipt, while onWs still holds the frame's sid.
+    // Delivery is NOT suspended: sibling panes and failed/superseded hydrates
+    // keep all live output. Only the eventual snapshot needs this replay log.
+    const recordHydrationReplay = (sid: string, item: HydrationReplayItem) => {
+      if (!isHydratingSessionRef.current || !sid) return;
+      const items = pendingHydrationReplayRef.current.get(sid) || [];
+      items.push(item);
+      pendingHydrationReplayRef.current.set(sid, items);
+    };
+
     // ---- Message handlers ----
     // Route every live WS event into the correct per-session timeline bucket
     // via eventSidRef (see setTimeline wrapper above). Without this, parallel
@@ -331,6 +343,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
           // delegate — never let them stamp the parent's row.
           const endedMs = type === 'thought' ? undefined : readThoughtMs(msg);
           if (endedMs != null && !(msg as any).data?.sub_agent) {
+            recordHydrationReplay(sid, { kind: 'thought_duration', ms: endedMs });
             setTimeline((prev) => stampThoughtDuration(prev, endedMs));
           }
         } finally {
@@ -370,6 +383,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
           return !isUiOnlyToolName(name);
         });
         let commitText = '';
+        let commitTimestamp: number | undefined;
         if (hasParentTool) {
           const focused = currentSessionIdRef.current || '';
           const raw =
@@ -378,6 +392,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
             || '';
           if (String(raw).trim()) {
             commitText = composeAssistantDisplayContent(raw).trim();
+            commitTimestamp = items[0]?.event.timestamp;
             if (streamUiFlushTimerRef.current) {
               clearTimeout(streamUiFlushTimerRef.current);
               streamUiFlushTimerRef.current = null;
@@ -393,6 +408,13 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
               setStreamingText('');
             }
           }
+        }
+        if (commitText) {
+          recordHydrationReplay(sid, {
+            kind: 'workflow',
+            event: { type: 'thought', content: commitText, timestamp: (commitTimestamp || Date.now()) - 1 },
+            status: 'Thinking...',
+          });
         }
         setTimeline((prev) => {
           const appended = appendLiveWorkflowBatch(prev, items, {
@@ -425,6 +447,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
         console.warn('[AIChatPage] live workflow event dropped: no session id', event.type);
         return;
       }
+      recordHydrationReplay(sid, { kind: 'workflow', event, status });
       pendingLiveWorkflowEvents.push({ event, status, sid });
       if (immediate) {
         flushLiveWorkflowEvents();
@@ -489,7 +512,14 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
     // Ready-stage notifications: chat is usable once WS connects; extensions /
     // MCP finishing arrive later as agent_ready_stage (extensions_ready / full_ready).
     const unsubReadyStage = onWs('agent_ready_stage', (msg: AIWSMessage) => {
-      const stage = ((msg as any).data?.stage) || '';
+      // The agent emits `{agent_id, stage}` straight onto the bus, so
+      // gateway_adapter's generic relay sends it as the frame's `content`
+      // (see gateway_adapter._unwrap + api.py's "fields MUST live under data"
+      // note). Reading `msg.data?.stage` alone found nothing, so `toolsStage`
+      // stayed '' forever and the "tools loading" line never appeared — the
+      // agent looked silently stuck while MCP was still warming up.
+      const payload = ((msg as any).content ?? (msg as any).data ?? {}) as { stage?: unknown };
+      const stage = typeof payload?.stage === 'string' ? payload.stage : '';
       if (stage === 'extensions_ready') setToolsStage('loading');
       else if (stage === 'full_ready') setToolsStage('ready');
     });
@@ -596,13 +626,9 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
           chatMsg.message_id = messageId;
         }
 
-        // During hydrate, buffer finals so the disk full-replace cannot wipe
-        // a to_user that arrived mid-refresh (disk flush lag is common).
-        if (isHydratingSessionRef.current) {
-          pendingHydrationFinalsRef.current.push(chatMsg);
-          return;
-        }
-
+        recordHydrationReplay(finalSid, { kind: 'final', message: chatMsg });
+        // Commit preceding tools before the final, even if their rAF is pending.
+        flushLiveWorkflowEvents();
         if (finalSid) finalizingBySidRef.current[finalSid] = true;
 
         setTimeline(prev => {
@@ -755,6 +781,8 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
           chatMsg.message_id = messageId;
         }
 
+        recordHydrationReplay(endSid, { kind: 'final', message: chatMsg });
+        flushLiveWorkflowEvents();
         setTimeline(prev => {
           const absorbed = absorbAssistantFinalText(prev, finalText, messageId);
           if (absorbed) {
@@ -851,10 +879,6 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
           // number verbatim instead of ticking a wall clock.
           thoughtMs: readThoughtMs(msg),
         };
-        if (isHydratingSessionRef.current) {
-          pendingHydrationWorkflowEventsRef.current.push({ event, status: 'Thinking...' });
-          return;
-        }
         enqueueLiveWorkflowEvent(event, 'Thinking...');
         sniffMarkupTool(text);
         // Background sub-agents (self-learn / delegate) must not flip the parent
@@ -887,12 +911,8 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
         subTaskLabel: typeof data === 'object' ? (data.sub_task_label || '') : '',
         jobId: typeof data === 'object' && data?.job_id ? String(data.job_id) : undefined,
       };
-      if (isHydratingSessionRef.current) {
-        pendingHydrationWorkflowEventsRef.current.push({ event, status: `Calling ${toolName}...` });
-      } else {
-        enqueueLiveWorkflowEvent(event, `Calling ${toolName}...`);
-        setShellStreams((prev) => seedShellStreamFromToolCall(prev, event));
-      }
+      enqueueLiveWorkflowEvent(event, `Calling ${toolName}...`);
+      setShellStreams((prev) => seedShellStreamFromToolCall(prev, event));
       // Parent tool_call commits in-flight stream text inside flushLiveWorkflowEvents
       // so the tool row lands below the reply instead of discarding the buffer.
     });
@@ -917,13 +937,6 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
         subAgent: !!data.sub_agent,
         subTaskLabel: data.sub_task_label || '',
       };
-      if (isHydratingSessionRef.current) {
-        pendingHydrationWorkflowEventsRef.current.push({
-          event,
-          status: `Writing ${toolName}...`,
-        });
-        return;
-      }
       enqueueLiveWorkflowEvent(event, `Writing ${toolName}...`);
       if (!data.sub_agent) {
         setAgentStatus('thinking');
@@ -957,10 +970,6 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
           : '';
       if (callId && resultText) {
         setShellStreams((prev) => sealShellStreamFromResult(prev, callId, resultText));
-      }
-      if (isHydratingSessionRef.current) {
-        pendingHydrationWorkflowEventsRef.current.push({ event, status: `${toolName} completed` });
-        return;
       }
       enqueueLiveWorkflowEvent(event, `${toolName} completed`, true);
       // Live-update session change stats / files panel after mutations (no page reload)
@@ -2040,6 +2049,11 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
       const targetSid = (opts?.targetSid || '').trim();
       hydrateCurrentSessionRef.current = hydrateCurrentSession;
       const seq = ++sessionReloadSeqRef.current;
+      // A newer request inherits the log: it may replace the same sid with a
+      // snapshot predating frames received by the superseded request.
+      const isCompressionHydration = compressionHydrationPendingRef.current;
+      compressionHydrationPendingRef.current = false;
+      flushLiveWorkflowEvents();
       isHydratingSessionRef.current = true;
       sessionBootstrapDoneRef.current = false;
       // Only clear chrome-ready on explicit loading hydrates (refresh/connect).
@@ -2048,8 +2062,6 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
         setSessionBootstrapped(false);
       }
       pendingHydrationMediaRef.current = [];
-      pendingHydrationWorkflowEventsRef.current = [];
-      pendingHydrationFinalsRef.current = [];
       diskSessionLoadedRef.current = false;
 
       (async () => {
@@ -2393,36 +2405,22 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
 
             nextEntries = flushBufferedFilePushes(nextEntries);
 
-            const isCompressionHydration = compressionHydrationPendingRef.current;
-            compressionHydrationPendingRef.current = false;
+            // Drain before scheduling a React updater: updaters may be deferred
+            // or invoked twice. Only this snapshot's sid is allowed into it.
+            flushLiveWorkflowEvents();
+            const replay = pendingHydrationReplayRef.current.get(viewedSid) || [];
+            pendingHydrationReplayRef.current.delete(viewedSid);
+            const withBuffered = replaySessionHydration(nextEntries, replay);
+            const priorEventSid = eventSidRef.current;
 
             if (isCompressionHydration) {
-              // Keep live message order + in-flight tool stream; disk snapshot
-              // already has archived turns flattened into the normal timeline.
-              eventSidRef.current = currentSid || '';
-              setTimeline((prev) => {
-                let merged = mergeCompressionHydration(prev, nextEntries);
-                const bufferedWf = pendingHydrationWorkflowEventsRef.current;
-                pendingHydrationWorkflowEventsRef.current = [];
-                for (const { event, status } of bufferedWf) {
-                  merged = appendWorkflowEvent(merged, event, status);
-                }
-                const bufferedFinals = pendingHydrationFinalsRef.current;
-                pendingHydrationFinalsRef.current = [];
-                for (const chatMsg of bufferedFinals) {
-                  const mid = chatMsg.message_id;
-                  const already = merged.some((e) => {
-                    if (e.kind !== 'message') return false;
-                    const d = e.data as ChatMessage;
-                    if (mid && d.message_id && d.message_id === mid) return true;
-                    return d.role === 'assistant' && d.content === chatMsg.content;
-                  });
-                  if (already) continue;
-                  merged = finalizeWorkflowAndAddMessage(merged, chatMsg);
-                }
-                return stabilizeHydratedTimeline(prev, merged);
-              });
-              eventSidRef.current = '';
+              // Preserve the existing archive/live merge, with this session's
+              // concurrent frames already reconciled into the snapshot.
+              eventSidRef.current = viewedSid;
+              setTimeline((prev) => stabilizeHydratedTimeline(
+                prev, mergeCompressionHydration(prev, withBuffered),
+              ));
+              eventSidRef.current = priorEventSid;
               // Restore CMD panels from disk; keep any live streams preferred.
               setShellStreams((live) => ({
                 ...rebuildShellStreamsFromTimeline(nextEntries),
@@ -2430,32 +2428,8 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
               }));
             } else {
               // Full replace path (connect / session switch / refresh).
-              const bufferedWf = pendingHydrationWorkflowEventsRef.current;
-              pendingHydrationWorkflowEventsRef.current = [];
-              let withBuffered = nextEntries;
-              for (const { event, status } of bufferedWf) {
-                withBuffered = appendWorkflowEvent(withBuffered, event, status);
-              }
-              const bufferedFinals = pendingHydrationFinalsRef.current;
-              pendingHydrationFinalsRef.current = [];
-              for (const chatMsg of bufferedFinals) {
-                // Dedup against disk/Gateway-merged timeline before sealing.
-                const mid = chatMsg.message_id;
-                const already = withBuffered.some((e) => {
-                  if (e.kind !== 'message') return false;
-                  const d = e.data as ChatMessage;
-                  if (mid && d.message_id && d.message_id === mid) return true;
-                  return d.role === 'assistant' && d.content === chatMsg.content;
-                });
-                if (already) continue;
-                withBuffered = finalizeWorkflowAndAddMessage(withBuffered, chatMsg);
-              }
-              if (bufferedFinals.length > 0) {
-                // Finals that landed during hydrate replace the streaming bubble.
-                streamingTextRef.current = '';
-                setStreamingText('');
-                setIsStreaming(false);
-              }
+              // Stream cleanup happened when each live final arrived. Replaying
+              // it here must not clear a newer turn or a different pane's stream.
               // If disk snapshot lags (common right after new session / early tools),
               // keep any already-rendered live workflow so the Worked/Working fold
               // does not vanish mid-turn. Also keep optimistic user bubbles that
@@ -2469,7 +2443,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
               // solo-mirror condition (eventSidRef === currentSessionIdRef)
               // then fails and the hydrated timeline never reaches the chat
               // pane -> blank chat after service restart.
-              currentSessionIdRef.current = viewedSid || currentSessionIdRef.current;
+              if (!targetSid) currentSessionIdRef.current = viewedSid || currentSessionIdRef.current;
               eventSidRef.current = viewedSid || '';
               setTimeline((prev) => {
                 let merged = withBuffered;
@@ -2527,10 +2501,13 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
                 }
                 return stabilizeHydratedTimeline(prev, merged);
               });
-              eventSidRef.current = '';
-              setShellStreams(rebuildShellStreamsFromTimeline(withBuffered));
-              nextEntries = withBuffered;
+              eventSidRef.current = priorEventSid;
+              setShellStreams((live) => ({ ...rebuildShellStreamsFromTimeline(withBuffered), ...live }));
             }
+            nextEntries = withBuffered;
+            // Background targeted hydrates must not move focus or its run chrome.
+            const affectsFocused = !targetSid || viewedSid === currentSessionIdRef.current;
+            if (affectsFocused) {
             // Restore pending propose_options cards after refresh / session switch.
             const allEvents = [
               ...(session.archived_events || []),
@@ -2561,7 +2538,6 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
               }
               setTurnStartedMs(restoredStart);
             }
-            sessionBootstrapDoneRef.current = true;
             currentSessionIdRef.current = viewedSid;
             wsServiceRef.current?.setActiveSession(viewedSid);
             setCurrentSessionId(viewedSid);
@@ -2577,6 +2553,8 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
             viewingHistorySessionRef.current = false;
             setViewingHistorySession(false);
             loadingSessionIdRef.current = viewedSid;
+            }
+            sessionBootstrapDoneRef.current = true;
             setPagingCursor(viewedSid, {
               offset: session.messages?.length || 0,
               anchor: sessionMessageIdentity(session.messages?.[0]) || null,
@@ -2615,6 +2593,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
             }
           }
         } catch (err: any) {
+          if (seq !== sessionReloadSeqRef.current) return;
           console.warn('[AIChatPage] getCurrentSession failed, fallback to WS history:', err?.message || err);
           diskSessionLoadedRef.current = false;
           // Restore any buffered WS history that arrived during hydration
@@ -2653,41 +2632,11 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
             if (!sessionBootstrapDoneRef.current) {
               sessionBootstrapDoneRef.current = true;
             }
-            // Flush any workflow events that arrived between setTimeline and this
-            // finally (race window while isHydratingSessionRef was still true).
-            const lateWf = pendingHydrationWorkflowEventsRef.current;
-            if (lateWf.length > 0) {
-              pendingHydrationWorkflowEventsRef.current = [];
-              setTimeline((prev) => {
-                let next = prev;
-                for (const { event, status } of lateWf) {
-                  next = appendWorkflowEvent(next, event, status);
-                }
-                return next;
-              });
-            }
-            const lateFinals = pendingHydrationFinalsRef.current;
-            if (lateFinals.length > 0) {
-              pendingHydrationFinalsRef.current = [];
-              setTimeline((prev) => {
-                let next = prev;
-                for (const chatMsg of lateFinals) {
-                  const mid = chatMsg.message_id;
-                  const already = next.some((e) => {
-                    if (e.kind !== 'message') return false;
-                    const d = e.data as ChatMessage;
-                    if (mid && d.message_id && d.message_id === mid) return true;
-                    return d.role === 'assistant' && d.content === chatMsg.content;
-                  });
-                  if (already) continue;
-                  next = finalizeWorkflowAndAddMessage(next, chatMsg);
-                }
-                return next;
-              });
-              streamingTextRef.current = '';
-              setStreamingText('');
-              setIsStreaming(false);
-            }
+            // All sessions received their live frames already, including late
+            // frames after snapshot commit and failures. Flush deferred rAF work
+            // under its captured sid; never replay against the current focus.
+            flushLiveWorkflowEvents();
+            pendingHydrationReplayRef.current.clear();
             // Allow WS history events to flow through when disk session is unavailable
             if (!diskSessionLoadedRef.current) {
               sessionBootstrapDoneRef.current = true;
@@ -2719,7 +2668,8 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
       if (!sessionBootstrapDoneRef.current) {
         console.warn('[AIChatPage] session bootstrap failsafe — clearing stuck loading overlay');
         setIsLoadingSession(false);
-        isHydratingSessionRef.current = false;
+        // Release only the overlay. HTTP may still succeed after a retry;
+        // keep recording concurrent frames until that snapshot settles.
         setSessionBootstrapped(true);
         sessionBootstrapDoneRef.current = true;
       } else {
@@ -2734,6 +2684,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
     // session_id and history_count. This is the initial session info.
     // The message shape is: {type:"connected", agent_id, agent_name, session_id, history_count}
     // (all fields at top level, no content/data wrapper)
+    const unsubReceipt = aiWsService.on('chat_receipt', (msg: AIWSMessage) => ctxRef.current.onChatReceipt?.(msg));
     const unsubConnected = aiWsService.on('connected', (msg: AIWSMessage) => {
       // Fields are at top level of the message object
       const raw = msg as any;
@@ -2770,6 +2721,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
         busySessionsRef.current = seededBusy;
         setBusySessions(seededBusy);
       }
+      ctxRef.current.setQueueReady?.(true);
 
       // connected fires on WS reconnection (NOT after __NEW_SESSION__ command).
       // Capture the flag now; the finally block uses it to decide whether to
@@ -3206,6 +3158,9 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
         : String(data?.message || data?.error || data?.detail || '');
       if (message) {
         console.warn('[AIChatPage] ws error frame sid=%s message=%s', errSid || '-', message.slice(0, 200));
+        // A command that failed on the agent side used to die in this console
+        // line, which made it look like the click never registered.
+        notifyCommandFailure(message);
       }
       if (errSid) {
         clearSessionRunState(errSid);
@@ -3245,14 +3200,32 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
       if (reason === 'withdraw') {
         // Agent truncated messages+events on disk; apply payload immediately so
         // chat / tool-stream rewind without waiting for HTTP hydrate races.
-        setIsStreaming(false);
-        setAgentStatus('idle');
-        setTurnStartedMs(undefined);
-        clearOutboundTurnPending();
-        setStreamingText('');
-        streamingTextRef.current = '';
+        //
+        // This handler bypasses `onWs`, so `eventSidRef` is NOT set for it — and
+        // `setTimeline` falls back to the FOCUSED session when that ref is empty.
+        // The payload belongs to the session it names, which is frequently a
+        // different pane: the old code called setTimeline first and only then
+        // assigned the sid, so another pane's rewind painted itself over the
+        // chat on screen and the run state below was cleared out from under it.
+        const withdrawSid = typeof data.session_id === 'string' ? data.session_id.trim() : '';
+        const affectsFocused = !withdrawSid || withdrawSid === (currentSessionIdRef.current || '');
+        // Only the pane actually showing this session loses its live stream.
+        if (affectsFocused) {
+          setIsStreaming(false);
+          setAgentStatus('idle');
+          setTurnStartedMs(undefined);
+          clearOutboundTurnPending();
+          setStreamingText('');
+          streamingTextRef.current = '';
+        }
+        if (withdrawSid && streamingTextBySessionRef.current[withdrawSid]) {
+          const st = { ...streamingTextBySessionRef.current };
+          delete st[withdrawSid];
+          streamingTextBySessionRef.current = st;
+          setStreamingTextBySession(st);
+        }
         pendingHydrationMediaRef.current = [];
-        pendingHydrationWorkflowEventsRef.current = [];
+        pendingHydrationReplayRef.current.delete(withdrawSid);
         try {
           const msgs = Array.isArray(data.messages) ? data.messages : [];
           const evts = Array.isArray(data.events) ? data.events : [];
@@ -3268,17 +3241,24 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
             archivedMsgs,
             archivedEvts,
           );
-          setTimeline(entries);
-          if (data.session_id) {
-            currentSessionIdRef.current = data.session_id;
+          // Route into the bucket this frame names, and let the mirror into the
+          // rendered timeline fire only when that IS the focused session.
+          const prevSid = eventSidRef.current;
+          eventSidRef.current = withdrawSid;
+          try {
+            setTimeline(entries);
+          } finally {
+            eventSidRef.current = prevSid;
           }
           sessionBootstrapDoneRef.current = true;
           diskSessionLoadedRef.current = true;
         } catch (err) {
           console.warn('[AIChatPage] withdraw history apply failed', err);
         }
-        // Verify against disk shortly after (Gateway cache already invalidated)
-        scheduleCurrentSessionHydration(120);
+        // Verify against disk shortly after (Gateway cache already invalidated).
+        // Name the session: `/current` is the agent's pointer and answers with a
+        // different session whenever another pane is focused.
+        scheduleCurrentSessionHydration(120, withdrawSid);
         // Refresh file panel so withdrawn creates show as red tombstones
         scheduleRefreshSessionChanges();
         return;
@@ -3410,6 +3390,7 @@ export function useAgentWebSocket(agentId: string, ctx: AgentWebWsCtx) {
       setVoiceRealtimeStatus('idle');
       setVoiceRealtimeError('');
       setVoicePanelOpen(false);
+      unsubReceipt();
       unsubConnected();
       unsubHistory();
       unsubCurrentSession();

@@ -15,7 +15,12 @@
       "token_budget": {
         "type": "integer",
         "default": 3000,
-        "description": "Maximum token count for memory injected into the prompt per conversation turn. Higher values recall more information but consume more context window."
+        "description": "Maximum token count for an explicit memory_query result. Higher values return more detail but consume more context window."
+      },
+      "auto_recall_token_budget": {
+        "type": "integer",
+        "default": 600,
+        "description": "Maximum token count for the automatic per-turn recall injection. Much tighter than memory_query on purpose: the recalled tail is filler. At roughly 140 tokens per entry this fits about four entries."
       },
       "window_size": {
         "type": "integer",
@@ -63,7 +68,12 @@
     "token_budget": {
       "type": "integer",
       "default": 3000,
-      "description": "Maximum token count for memory injected into the prompt per conversation turn. Higher values recall more information but consume more context window."
+      "description": "Maximum token count for an explicit memory_query result. Higher values return more detail but consume more context window."
+    },
+    "auto_recall_token_budget": {
+      "type": "integer",
+      "default": 600,
+      "description": "Maximum token count for the automatic per-turn recall injection. Much tighter than memory_query on purpose: the recalled tail is filler. At roughly 140 tokens per entry this fits about four entries."
     },
     "window_size": {
       "type": "integer",

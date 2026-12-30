@@ -12,8 +12,8 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { Bot, Layers, MoreHorizontal, RefreshCw, UserPlus, Users } from 'lucide-react';
-import { groupAPI, type GroupListItem } from '../services/api';
+import { Bot, Layers, MoreHorizontal, RefreshCw, Search, StickyNote, UserPlus, Users, X } from 'lucide-react';
+import { groupAPI, type AdminAgent, type GroupListItem } from '../services/api';
 import { SOFT_PRESENCE_MS, useSoftPresence } from '../utils/useSoftPresence';
 import { getLocalAvatarFallback } from '../utils/image';
 import { agentAvatar, agentLabel, agentRowKey, agentStatusOf, AGENT_STATUS_DOT } from '../utils/agentStatus';
@@ -23,13 +23,14 @@ import { POPOVER_SURFACE_CLASS } from './ai-chat/popoverSurface';
 import { AccountRailFooter, type AccountUser } from './AccountRailFooter';
 import { Collapse, FoldChevron } from './Collapse';
 import { OpenSquadLoader } from './OpenSquadLoader';
+import { openNotesTab } from '../utils/notesTab';
 
 export interface ContactsRailProps {
   uiMode: UiMode;
-  onUiModeChange?: (mode: UiMode) => void;
+  onUiModeChange?: (mode: UiMode, agents: AdminAgent[]) => void;
   /** 聊天（通讯录）版面是否开启。 */
   chatUi: boolean;
-  onChatUiChange?: (on: boolean) => void;
+  onChatUiChange?: (on: boolean, agents: AdminAgent[]) => void;
   isOpen: boolean;
   /** 右侧正在看的会话，用于高亮（群 / agent 二选一）。 */
   activeGroupId?: string | null;
@@ -46,7 +47,6 @@ export interface ContactsRailProps {
   onOpenSettings?: () => void;
 }
 
-const RAIL_WIDTH = 264;
 /** 群行小菜单宽度，用于右对齐到「···」按钮、以及贴边时的夹取。 */
 const GROUP_MENU_W = 148;
 
@@ -85,9 +85,11 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
 
   const { mounted: softMounted, visible: softVisible } = useSoftPresence(isOpen, SOFT_PRESENCE_MS);
 
+  const query = groupFilter.trim().toLowerCase();
   const buckets = useMemo(() => {
     const map = new Map<string, typeof agents>();
     for (const a of agents) {
+      if (query && ![agentLabel(a), a.dir_name, a.agent_id].some(field => field?.toLowerCase().includes(query))) continue;
       const key = bucketOf(agentLabel(a));
       const list = map.get(key);
       if (list) list.push(a);
@@ -99,13 +101,12 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
         letter,
         list: [...list].sort((a, b) => agentLabel(a).localeCompare(agentLabel(b))),
       }));
-  }, [agents]);
+  }, [agents, query]);
 
-  const visibleGroups: GroupListItem[] = useMemo(() => {
-    const q = groupFilter.trim().toLowerCase();
-    if (!q) return groups;
-    return groups.filter((g) => g.name.toLowerCase().includes(q));
-  }, [groups, groupFilter]);
+  const visibleGroups: GroupListItem[] = useMemo(
+    () => query ? groups.filter(g => g.name.toLowerCase().includes(query)) : groups,
+    [groups, query],
+  );
 
   /** 折叠的群不进主列表 —— 它们只出现在「折叠的群聊」里。 */
   const openGroups = useMemo(() => visibleGroups.filter((g) => !g.folded), [visibleGroups]);
@@ -218,7 +219,7 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
           e.preventDefault();
           setGroupMenu({ groupId: g.id, x: e.clientX, y: e.clientY });
         }}
-        className={`group/row flex items-center gap-2.5 mx-1.5 px-2 py-2 rounded-xl cursor-pointer transition-colors ${
+        className={`group/row flex items-center gap-2.5 mx-1.5 px-2 py-2.5 md:py-2 rounded-xl cursor-pointer transition-colors ${
           active ? 'bg-primary/10' : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
         }`}
       >
@@ -226,7 +227,7 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
           <img
             src={g.avatar || getLocalAvatarFallback(g.id, g.name)}
             alt=""
-            className="h-9 w-9 rounded-full object-cover bg-border"
+            className="h-10 w-10 md:h-9 md:w-9 rounded-full object-cover bg-border"
             loading="lazy"
             onError={(e) => {
               const img = e.currentTarget;
@@ -249,11 +250,26 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
           ) : null}
         </div>
         <div className="min-w-0 flex-1">
-          <div className="truncate text-[13px] text-textMain">{g.name}</div>
-          <div className="mt-0.5 truncate text-[11px] text-textMuted">
-            {g.last_message?.content || t('aiChat.chat.noPreview')}
+          <div className="truncate text-[14px] font-medium text-textMain">{g.name}</div>
+          <div className="mt-0.5 truncate text-[12px] text-textMuted">
+              {g.last_message?.content?.match(/^\[MessageType\.SYSTEM\]$/i)
+                ? t('aiChat.groupUpdate')
+                : g.last_message?.content || t('aiChat.chat.noPreview')}
           </div>
         </div>
+        <button
+          type="button"
+          data-testid="contacts-rail-group-notes"
+          aria-label={t('notes.openGroup', { defaultValue: '群便签' })}
+          title={t('notes.openGroup', { defaultValue: '群便签' })}
+          onClick={(e) => {
+            e.stopPropagation();
+            openNotesTab(`group:${g.id}`, g.name);
+          }}
+          className="shrink-0 rounded-lg p-1 text-textMuted/70 transition-colors hover:bg-black/[0.06] hover:text-textMain dark:hover:bg-white/10"
+        >
+          <StickyNote size={14} />
+        </button>
         <button
           type="button"
           data-testid="contacts-rail-group-more"
@@ -281,53 +297,55 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
 
   return (
     <div
-      className={`os-soft-rail ${softVisible ? 'is-open' : ''}`}
-      style={{ width: softVisible ? RAIL_WIDTH : 0 }}
+      className={`os-soft-rail os-chat-rail ${softVisible ? 'is-open' : ''}`}
+      style={{ width: softVisible ? 'var(--os-chat-rail-w)' : 0 }}
       aria-hidden={!softVisible}
+      data-testid="contacts-rail"
     >
       <div
         className="relative h-full flex flex-col os-depth-card os-soft-rail-inner"
-        style={{ width: RAIL_WIDTH }}
+        style={{ width: 'var(--os-chat-rail-w)' }}
       >
-        <div className="h-11 px-2 border-b border-border box-border flex items-center shrink-0">
+        <div className="h-12 px-2 flex items-center shrink-0">
           <UiModeSwitch
             uiMode={uiMode}
-            onUiModeChange={onUiModeChange}
+            onUiModeChange={(mode) => onUiModeChange?.(mode, agents)}
             chatUi={chatUi}
-            onChatUiChange={onChatUiChange}
+            onChatUiChange={(on) => onChatUiChange?.(on, agents)}
           />
         </div>
 
-        <div className="px-3 py-1.5 flex items-center gap-1 border-b border-border/60 shrink-0">
-          <span className="min-w-0 flex-1 truncate text-[10px] font-semibold uppercase tracking-wide text-textMuted">
+        <div className="px-3 pt-3 pb-2 flex items-center gap-1 shrink-0">
+          <span className="min-w-0 flex-1 truncate text-base font-semibold text-textMain">
             {t('aiChat.chat.contacts')}
           </span>
           <button
             type="button"
             onClick={requestJoinGroup}
-            className="p-1 rounded text-textMuted hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+            className="p-1.5 rounded-lg text-textMuted hover:bg-primary/10 hover:text-primary shrink-0"
             title={t('aiChat.chat.joinGroup')}
             aria-label={t('aiChat.chat.joinGroup')}
           >
-            <Users size={13} />
+            <Users size={15} />
           </button>
           <button
             type="button"
+            data-testid="contacts-rail-create"
             onClick={requestCreateGroup}
-            className="p-1 rounded text-textMuted hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+            className="p-1.5 rounded-lg text-textMuted hover:bg-primary/10 hover:text-primary shrink-0"
             title={t('aiChat.chat.createGroup')}
             aria-label={t('aiChat.chat.createGroup')}
           >
-            <UserPlus size={13} />
+            <UserPlus size={15} />
           </button>
           <button
             type="button"
             onClick={() => void reload()}
-            className="p-1 rounded text-textMuted hover:bg-black/5 dark:hover:bg-white/10 shrink-0"
+            className="p-1.5 rounded-lg text-textMuted hover:bg-primary/10 hover:text-primary shrink-0"
             title={t('aiChat.agentRefresh')}
             aria-label={t('aiChat.agentRefresh')}
           >
-            {loading ? <OpenSquadLoader size={13} /> : <RefreshCw size={13} />}
+            {loading ? <OpenSquadLoader size={13} /> : <RefreshCw size={15} />}
           </button>
         </div>
 
@@ -368,20 +386,21 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
           </div>
         ) : null}
 
-        <div className="flex-1 min-h-0 overflow-y-auto os-depth-nest os-depth-nest--flush">
-          <div className="px-3 pt-2 pb-1 flex items-center gap-2">
-            <span className="text-[10px] font-semibold uppercase tracking-wide text-textMuted">
-              {t('aiChat.chat.groups')}
-            </span>
-            <input
-              value={groupFilter}
-              onChange={(e) => setGroupFilter(e.target.value)}
-              placeholder={t('aiChat.chat.searchGroups')}
-              className="min-w-0 flex-1 bg-transparent text-[10px] text-textMain outline-none placeholder:text-textMuted/50"
-            />
+        <div className="os-contact-search">
+          <Search size={15} className="shrink-0 text-textMuted" />
+          <input type="text" value={groupFilter}
+            aria-label={t('aiChat.searchContacts')} placeholder={t('aiChat.searchContacts')}
+            className="min-w-0 flex-1 bg-transparent outline-none text-[13px] placeholder:text-textMuted"
+            onChange={(e) => setGroupFilter(e.target.value)} />
+          {groupFilter && <button type="button" className="text-textMuted hover:text-primary p-0.5"
+            aria-label={t('common.clear')} onClick={() => setGroupFilter('')}><X size={14} /></button>}
+        </div>
+        <div className="flex-1 min-h-0 overflow-y-auto pb-3">
+          <div className="os-contact-heading">
+            {t('aiChat.chat.groups')} <span>{visibleGroups.length}</span>
           </div>
           {visibleGroups.length === 0 ? (
-            <div className="px-3 py-1 text-[10px] text-textMuted/50">{t('aiChat.none')}</div>
+            <div className="px-4 py-2 text-xs text-textMuted">{query ? t('aiChat.emptyResult') : t('aiChat.none')}</div>
           ) : (
             <>
               {openGroups.map((g) => renderGroupRow(g, false))}
@@ -393,14 +412,14 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
                       data-testid="contacts-rail-fold-toggle"
                       aria-expanded={foldExpanded}
                       onClick={() => setFoldOpen((o) => !o)}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2 py-2 text-left transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
+                      className="flex w-full items-center gap-2.5 rounded-xl px-2 py-2.5 md:py-2 text-left transition-colors hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"
                     >
                       {/* 堆叠图标而不是迷你头像：1~4 个群时头像格子会参差不齐，
                           且缩略头像没有 onError 兜底，坏图会漏成空白。 */}
-                      <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-black/[0.06] dark:bg-white/[0.1]">
+                      <span className="flex h-10 w-10 md:h-9 md:w-9 shrink-0 items-center justify-center rounded-full bg-black/[0.06] dark:bg-white/[0.1]">
                         <Layers size={16} strokeWidth={1.75} className="text-textMuted" />
                       </span>
-                      <span className="min-w-0 flex-1 truncate text-[13px] text-textMain">
+                      <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-textMain">
                         {t('aiChat.chat.foldedChats')}
                       </span>
                       {foldedUnread > 0 ? (
@@ -422,19 +441,21 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
             </>
           )}
 
-          <div className="px-3 pt-3 pb-1 text-[10px] font-semibold uppercase tracking-wide text-textMuted">
-            {t('aiChat.chat.agents')}
+          <div className="os-contact-heading">
+            {t('aiChat.chat.agents')} <span>{buckets.reduce((count, bucket) => count + bucket.list.length, 0)}</span>
           </div>
-          {agents.length === 0 ? (
-            <div className="px-3 py-1 text-[10px] text-textMuted/50">
-              {loading ? t('common.loading') : t('aiChat.agentEmpty')}
+          {buckets.length === 0 ? (
+            <div className="px-4 py-2 text-xs text-textMuted">
+              {loading ? t('common.loading') : query ? t('aiChat.emptyResult') : t('aiChat.agentEmpty')}
             </div>
           ) : (
             buckets.map(({ letter, list }) => (
               <div key={`rail-bucket-${letter}`}>
-                <div className="sticky top-0 z-10 bg-panel/90 px-3 py-0.5 text-[10px] font-semibold text-textMuted backdrop-blur">
-                  {letter}
-                </div>
+                {buckets.length > 1 && (
+                  <div className="sticky top-0 z-10 bg-rail px-4 pt-1 pb-0.5 text-[11px] font-semibold text-textMuted">
+                    {letter}
+                  </div>
+                )}
                 {list.map((a) => {
                   const st = agentStatusOf(a);
                   const label = agentLabel(a);
@@ -443,8 +464,9 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
                     <div
                       key={`rail-agent-${a.agent_id || a.dir_name}`}
                       data-testid="contacts-rail-agent-row"
+                      data-agent-id={a.agent_id}
                       onClick={() => pickAgent(a.agent_id, a.dir_name, st, !!a.ready)}
-                      className={`flex items-center gap-2.5 mx-1.5 px-2 py-2 rounded-xl cursor-pointer transition-colors ${
+                      className={`group/row flex items-center gap-2.5 mx-1.5 px-2 py-2.5 md:py-2 rounded-xl cursor-pointer transition-colors ${
                         isCurrent ? 'bg-primary/[0.07]' : 'hover:bg-black/[0.04] dark:hover:bg-white/[0.06]'
                       }`}
                     >
@@ -452,7 +474,7 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
                         <img
                           src={agentAvatar(a) || getLocalAvatarFallback(agentRowKey(a), label)}
                           alt=""
-                          className="h-9 w-9 rounded-full object-cover bg-border"
+                          className="h-10 w-10 md:h-9 md:w-9 rounded-full object-cover bg-border"
                           loading="lazy"
                           onError={(e) => {
                             const img = e.currentTarget;
@@ -469,14 +491,14 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="truncate text-[13px] text-textMain">{label}</span>
+                          <span className="truncate text-[14px] font-medium text-textMain">{label}</span>
                           {isCurrent ? (
                             <span className="shrink-0 rounded-full bg-primary/10 px-1.5 py-[1px] text-[9px] text-primary">
                               {t('aiChat.agentCurrent')}
                             </span>
                           ) : null}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1 truncate text-[11px] text-textMuted">
+                        <div className="mt-0.5 flex items-center gap-1 truncate text-[12px] text-textMuted">
                           {a.agent_type ? (
                             <span className="inline-flex items-center gap-0.5">
                               <Bot size={10} strokeWidth={1.75} className="shrink-0" />
@@ -485,6 +507,19 @@ export const ContactsRail: React.FC<ContactsRailProps> = ({
                           ) : null}
                         </div>
                       </div>
+                      <button
+                        type="button"
+                        data-testid="contacts-rail-agent-notes"
+                        aria-label={t('notes.openAgent', { defaultValue: '智能体便签' })}
+                        title={t('notes.openAgent', { defaultValue: '智能体便签' })}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openNotesTab(`agent:${a.agent_id || a.dir_name}`, label);
+                        }}
+                        className="shrink-0 rounded-lg p-1 text-textMuted/70 transition-colors hover:bg-black/[0.06] hover:text-textMain dark:hover:bg-white/10"
+                      >
+                        <StickyNote size={14} />
+                      </button>
                     </div>
                   );
                 })}

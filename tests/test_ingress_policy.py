@@ -102,3 +102,51 @@ def test_session_parallel_reexports():
     assert sp.is_external_ingress("wake", "")
     assert callable(sp.resolve_primary_session_id)
     assert "chatpro_dm" in sp.EXTERNAL_CHANNELS
+
+
+def test_unaddressed_task_and_callback_stay_on_owner_session(tmp_path, monkeypatch):
+    from opensquad import ingress_policy
+
+    sm = SessionManager(save_dir=str(tmp_path / "sessions"), history_dir=str(tmp_path / "history"))
+    primary = sm.get_primary_session_id()
+    sm.start_new_session()
+    pane = sm.get_current_session_id()
+    monkeypatch.setattr(sm, "create_parallel_session", lambda **kw: "unexpected")
+    assert resolve_session_id(source="gateway", channel="task", sm=sm) == primary
+    assert resolve_session_id(source="gateway", channel="task", session_id=pane, sm=sm) == pane
+    monkeypatch.setattr(ingress_policy, "_collab_sessions", ingress_policy.OrderedDict())
+    ingress_policy.bind_collaboration_session("one", pane)
+    ingress_policy.bind_collaboration_session("one", primary)
+    assert ingress_policy.collaboration_session("one") == pane
+    assert ingress_policy.collaboration_session("two") == ""
+    assert sm.get_current_session_id() == pane
+
+
+def test_one_invitation_two_transports_both_orders(tmp_path, monkeypatch):
+    from opensquad import ingress_policy
+
+    monkeypatch.setattr(ingress_policy, "_recent_invites", ingress_policy.OrderedDict())
+    duplicate = ingress_policy.duplicate_collab_invite
+    body = '@engine\n[Collaboration Started] Service\nTask ID: A1\njoin_collaboration(card="team")'
+    group = "[[COLLAB_TASK]]{...}\n" + body
+    assert not duplicate(body, "direct")
+    assert duplicate(group, "group")
+    assert not duplicate(group, "group")
+    assert duplicate(body, "direct")
+    assert not duplicate("收到", "direct")
+    assert not duplicate("收到", "group")
+    assert not duplicate(group, "group")
+    assert not duplicate(body.replace("A1", "A2"), "direct")
+    assert not duplicate("[Task window] @pm check this", "direct")
+
+
+def test_early_session_manager_keeps_simultaneous_boot_data_separate(tmp_path, monkeypatch):
+    from opensquad.session_manager import _initial_session_manager
+
+    for who in ("first", "second"):
+        d = tmp_path / who
+        d.mkdir()
+        monkeypatch.setenv("OPENSQUAD_AGENT_DIR", str(d))
+        sm = _initial_session_manager()
+        assert Path(sm.current_session_file).parent == d / "data" / "sessions"
+        assert Path(sm.history_dir) == d / "data" / "history"

@@ -121,6 +121,13 @@ class MemoryRetriever:
         long_threshold=80,
         core_ratio=0.2,
         important_ratio=0.4,
+        include_detail=None,
+        cluster_overlap=0.6,
+        max_per_cluster=2,
+        min_relevance_share=0.0,
+        require_exact_match=False,
+        require_distinctive_term=False,
+        distinctive_share=0.1,
     ):
         """
         Multi-level memory retrieval.
@@ -129,6 +136,32 @@ class MemoryRetriever:
             user_input:    str | None -- raw user input text (keywords auto-extracted)
             keywords:      list[str] | None -- keywords given directly by AI (higher priority)
             depth:         str -- "fast" / "standard" / "deep"
+            include_detail: bool | None -- inject each hit's full ``body`` as "Detail".
+                Defaults to ``depth != "fast"``: auto-recall (fast) injects
+                topic/keywords/summary only, while an explicit memory_query may
+                carry the full text. Recovered detail is what blew the injection
+                budget (one 500-token body crowded out nine other hits).
+            cluster_overlap: float -- keyword containment at/above which two hits
+                are treated as the same event cluster (default 0.6).
+            max_per_cluster: int -- how many hits one cluster may occupy in the
+                final list (default 2).
+            min_relevance_share: float -- fraction of the best hit's relevance a
+                hit must reach to be kept (default 0.0 = keep all). Opt-in by the
+                caller, NOT derived from ``depth``: only automatic recall passes
+                it, so an explicit ``memory_query`` — at any depth — always keeps
+                the long tail.
+            require_exact_match: bool -- drop hits with no exact keyword match
+                (default False). Also auto-recall only: fuzzy substring matching
+                will otherwise invent hits for a topic the store knows nothing
+                about (measured: 10 hits, zero keyword overlap, on a query whose
+                terms do not exist in the corpus at all).
+            require_distinctive_term: bool -- keep only hits sharing at least one
+                *distinctive* query term (default False). Auto-recall only: a term
+                carried by a tenth of the corpus pulls its whole cluster in, which
+                the relative floor cannot cut (measured: "任务" df=14/81 dragged ten
+                unrelated entries into an answer about the memory system).
+            distinctive_share: float -- a term is distinctive when its document
+                frequency is at most this share of the corpus (default 0.1).
             token_budget:  int -- max tokens for prompt injection
             time_range:    tuple(start_ts, end_ts) | None -- exact time-range filter
             time_recent:   float | None -- last N hours
@@ -150,6 +183,9 @@ class MemoryRetriever:
                 "search_stats":      dict,       # search statistics
             }
         """
+        if include_detail is None:
+            include_detail = depth != "fast"
+
         t_start = time.time()
         stats = {
             "depth_used": depth,
@@ -158,6 +194,11 @@ class MemoryRetriever:
             "exact_hits": 0,
             "fuzzy_hits": 0,
             "assoc_hits": 0,
+            "superseded_filtered": 0,
+            "cluster_dupes_dropped": 0,
+            "weak_exact_filtered": 0,
+            "exact_less_dropped": 0,
+            "unselective_dropped": 0,
             "long_text_mode": False,
             "time_ms": 0,
         }
@@ -249,11 +290,19 @@ class MemoryRetriever:
                 else:
                     stats["time_filtered"] = len(self.store) - len(allowed_ids)
 
-        # === Step 2: Tier 0 exact matching ===
-        exact_hits = self.store.search_exact(tier0_keywords)
+        # === Step 2: Tier 0 exact matching (df-weighted) ===
+        exact_weighted = self.store.match_exact_weighted(tier0_keywords)
         if allowed_ids is not None:
-            exact_hits = {eid: n for eid, n in exact_hits.items() if eid in allowed_ids}
+            exact_weighted = {eid: v for eid, v in exact_weighted.items() if eid in allowed_ids}
+        exact_hits = {eid: weight for eid, (weight, _kws) in exact_weighted.items()}
         stats["exact_hits"] = len(exact_hits)
+
+        # Terms selective enough that matching one is evidence of relevance.
+        selective_ids: set = set()
+        if require_distinctive_term:
+            cutoff = max(1, int(len(self.store) * distinctive_share))
+            selective_ids = self.store.selective_match_ids(tier0_keywords, max_df=cutoff)
+            stats["selective_cutoff"] = cutoff
 
         # === Step 3: Tier 1 fuzzy matching ===
         fuzzy_hits = self.store.search_fuzzy(tier1_keywords)
@@ -313,34 +362,72 @@ class MemoryRetriever:
 
         # === Step 6: Combined scoring ===
         all_entry_ids = set(exact_hits.keys()) | set(fuzzy_hits.keys()) | set(assoc_hits.keys())
+        if require_exact_match:
+            # Fuzzy-only candidates share no query keyword; for auto-recall they
+            # are noise (see the param docstring), but an explicit query keeps
+            # them — that is what makes "trade" -> "trade war" work.
+            exact_only = all_entry_ids & set(exact_hits)
+            stats["exact_less_dropped"] = len(all_entry_ids) - len(exact_only)
+            all_entry_ids = exact_only
+        if require_distinctive_term:
+            # Only entries reachable by a selective term; a common term matching
+            # on its own is not evidence.
+            kept = all_entry_ids & selective_ids
+            stats["unselective_dropped"] = len(all_entry_ids) - len(kept)
+            all_entry_ids = kept
         if not all_entry_ids:
             return self._empty_result(stats, t_start, expanded_keywords, chain_result)
 
+        # Superseded entries are stale by construction — a newer entry replaced
+        # them. Drop them before scoring so the correction takes the slot
+        # instead of competing with its own predecessor.
+        superseded = self.store.superseded_ids()
+        if superseded:
+            before = len(all_entry_ids)
+            all_entry_ids -= superseded
+            stats["superseded_filtered"] = before - len(all_entry_ids)
+            if not all_entry_ids:
+                return self._empty_result(stats, t_start, expanded_keywords, chain_result)
+
         now = time.time()
-        scored_entries = []
         by_id = self.store.get_many(all_entry_ids)
+
+        # Pass 1: relevance, so the auto-recall floor can be relative. An absolute
+        # floor is not portable: ``exact`` is df-weighted, and on a small corpus
+        # every term is common, so 1/df collapses and a fixed cut would drop the
+        # whole corpus (broken in the time-filter test at N=3).
+        candidates = []
+        max_relevance = 0.0
         for eid in all_entry_ids:
             entry = by_id.get(eid)
             if entry is None:
                 continue
-
-            # Relevance dimension
-            exact_score = exact_hits.get(eid, 0)
-            fuzzy_score = fuzzy_hits.get(eid, 0)
-            assoc_score = assoc_hits.get(eid, 0)
-            relevance = exact_score * 1.0 + fuzzy_score * 0.6 + assoc_score * 0.4
+            # The exact component is df-weighted, so a hit on one generic term
+            # scores far below a hit on a specific one.
+            relevance = exact_hits.get(eid, 0) + fuzzy_hits.get(eid, 0) * 0.6 + assoc_hits.get(eid, 0) * 0.4
 
             # Long-text mode: supplement-word secondary verification (bonus only, no penalty)
             if supplement_words:
                 entry_kws = set(entry.get("keywords") or [])
                 entry_text = (entry.get("summary") or "") + (entry.get("body") or "")
-                supplement_match = 0
-                for sw in supplement_words:
-                    if sw in entry_kws or sw in entry_text:
-                        supplement_match += 1
+                supplement_match = sum(1 for sw in supplement_words if sw in entry_kws or sw in entry_text)
                 # Verification multiplier: 1.0 ~ 1.5 (1.5 when all supplement words hit)
-                verify_bonus = 1.0 + 0.5 * (supplement_match / len(supplement_words))
-                relevance *= verify_bonus
+                relevance *= 1.0 + 0.5 * (supplement_match / len(supplement_words))
+
+            candidates.append((eid, entry, relevance))
+            max_relevance = max(max_relevance, relevance)
+
+        # Automatic recall runs every turn, so it keeps only hits in the same
+        # league as the best one — unrelated entries ride in on a single shared
+        # phrase and otherwise occupy slots. Callers that want the long tail
+        # (any explicit query) leave the share at 0.
+        floor = max_relevance * min_relevance_share
+
+        scored_entries = []
+        for eid, entry, relevance in candidates:
+            if relevance < floor:
+                stats["weak_exact_filtered"] += 1
+                continue
 
             # Time dimension (inverse decay, importance-aware)
             entry_importance = entry.get("importance", 3)
@@ -368,10 +455,18 @@ class MemoryRetriever:
 
         # Sort by combined score descending
         scored_entries.sort(key=lambda x: x["final_score"], reverse=True)
-        scored_entries = scored_entries[:top_n_entries]
+
+        # One case often yields several entries (original + correction + …). Let
+        # at most `max_per_cluster` of them occupy slots, so a single event can't
+        # monopolise the injection.
+        ranked = self._dedupe_clusters(scored_entries, cluster_overlap, max_per_cluster)
+        stats["cluster_dupes_dropped"] = len(scored_entries) - len(ranked)
+        scored_entries = ranked[:top_n_entries]
 
         # === Step 7: Layered loading (within token budget) ===
-        prompt_text, loaded_info = self._layered_load(scored_entries, token_budget, expanded_keywords, chain_result)
+        prompt_text, loaded_info = self._layered_load(
+            scored_entries, token_budget, expanded_keywords, chain_result, include_detail=include_detail
+        )
 
         stats["time_ms"] = round((time.time() - t_start) * 1000, 2)
 
@@ -445,13 +540,57 @@ class MemoryRetriever:
     # Layered loading
     # ========================
 
-    def _layered_load(self, scored_entries, token_budget, expanded_keywords=None, chain_result=None):
+    def _dedupe_clusters(self, scored_entries, overlap=0.6, max_per_cluster=2):
+        """Collapse near-duplicate hits, keeping the best-ranked ones.
+
+        Two hits belong to the same cluster when they share a topic, or when one
+        entry's keyword set is largely contained in the other's (containment, not
+        Jaccard, so a correction that merely adds keywords still clusters with its
+        original). Entries with no keywords fall back to topic-only matching.
+        """
+        clusters = []  # {"kws": set, "topic": str, "count": int}
+        kept = []
+        for se in scored_entries:
+            entry = se["entry"]
+            kws = {str(k).lower() for k in (entry.get("keywords") or []) if k}
+            topic = (entry.get("topic") or "").strip().lower()
+
+            bucket = None
+            for cluster in clusters:
+                if topic and topic == cluster["topic"]:
+                    bucket = cluster
+                    break
+                inter = len(kws & cluster["kws"])
+                if inter:
+                    denom = min(len(kws), len(cluster["kws"])) or 1
+                    if inter / denom >= overlap:
+                        bucket = cluster
+                        break
+
+            if bucket is None:
+                clusters.append({"kws": kws, "topic": topic, "count": 1})
+                kept.append(se)
+            elif bucket["count"] < max_per_cluster:
+                bucket["count"] += 1
+                kept.append(se)
+            # else: cluster is full — drop this hit, its slot goes to a distinct one
+
+        return kept
+
+    def _layered_load(
+        self, scored_entries, token_budget, expanded_keywords=None, chain_result=None, include_detail=False
+    ):
         """
         Layered loading of memory entries within the token budget.
 
         Load priority: topic -> keywords -> summary -> body (truncated)
         Missing fields are skipped automatically.
         Association word hints are appended at the end if budget allows.
+
+        Args:
+            include_detail: inject the top-ranked entry's full ``body`` as
+                "Detail". Only for explicit queries — the body is unbounded and
+                can consume the whole remaining budget, starving other hits.
 
         Returns:
             tuple(str, dict) -- (assembled prompt text, {entry_id: [loaded layer names]})
@@ -546,8 +685,8 @@ class MemoryRetriever:
                         remaining -= t
                         loaded_info[eid].append("summary(truncated)")
 
-            # Layer 4: body (only for the top-ranked entry, and only with sufficient budget)
-            if i == 0 and entry.get("body") and remaining > 50:
+            # Layer 4: body (explicit queries only, top-ranked entry, sufficient budget)
+            if include_detail and i == 0 and entry.get("body") and remaining > 50:
                 body_text = f"Detail: {entry['body']}\n"
                 t = count_tokens(body_text)
                 if t <= remaining:

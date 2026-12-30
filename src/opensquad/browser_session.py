@@ -30,8 +30,18 @@ import os
 import queue
 import socket
 import threading
+import time
 import uuid
-from typing import Any, Callable
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
+from typing import TYPE_CHECKING, Any, Callable
+
+from opensquad.browser_control import BrowserControl, ControlError
+from opensquad.browser_inputs import PanelTargets, position, send_input, wheel
+from opensquad.browser_observation import PageObservation
+
+if TYPE_CHECKING:
+    from playwright.sync_api import BrowserContext, ElementHandle, Page, Playwright, ViewportSize
 
 logger = logging.getLogger(__name__)
 
@@ -40,11 +50,10 @@ logger = logging.getLogger(__name__)
 # method here, so nothing would ever mark it dirty and the panel would freeze on a stale picture.
 # A poll whose frame is older than this re-captures. See BrowserSession.frame_now.
 FRAME_TTL_S = 0.5
-MAX_SNAPSHOT_CHARS = 20_000
 DEFAULT_TIMEOUT_MS = 20_000
 # How long a caller waits to learn whether the session got a window (see BrowserSession.ready).
 START_TIMEOUT_S = 30.0
-VIEWPORT = {"width": 1280, "height": 800}
+VIEWPORT: ViewportSize = {"width": 1280, "height": 800}
 
 
 def _free_port() -> int:
@@ -66,6 +75,7 @@ class _Job:
         self.done = threading.Event()
         self.result: Any = None
         self.error: BaseException | None = None
+        self.cancelled = False
 
 
 class BrowserSession:
@@ -88,6 +98,17 @@ class BrowserSession:
         self.error = ""
         self.frame: str = ""  # last screenshot, base64 (what the panel shows)
         self.frame_at: float = 0.0
+        self._frame_id = ""
+        self._frame_format = "png"
+        self._captured_document = ""
+        self._document_id = uuid.uuid4().hex
+        self._tabs: dict[Any, str] = {}
+        self._next_tab = 1
+        self._last_action: dict[str, Any] = {}
+        self._control = BrowserControl()
+        self._targets = PanelTargets()
+        self._take_requested = threading.Event()
+        self._observation = PageObservation()
         self.closed = False
         # Set once the launch has resolved (a window, or the headless fallback, or an error):
         # a headed launch can take seconds to fail, and until it has, "which shape did we get"
@@ -96,9 +117,10 @@ class BrowserSession:
         self.ready = threading.Event()
         self._jobs: queue.Queue[_Job | None] = queue.Queue()
         self._thread: threading.Thread | None = None
-        self._pw = None
-        self._context = None
-        self._page = None
+        self._lifecycle = threading.Lock()
+        self._pw: Playwright | None = None
+        self._context: BrowserContext | None = None
+        self._page: Page | None = None
 
     # ── the worker thread ───────────────────────────────────────────────────
     def _run(self) -> None:
@@ -107,9 +129,12 @@ class BrowserSession:
 
             self._pw = sync_playwright().start()
             self._launch()
+            if self._page is None:
+                raise RuntimeError("No page was created")
             self._page.set_default_timeout(DEFAULT_TIMEOUT_MS)
         except Exception as exc:  # noqa: BLE001 - reported through the first call
             self.error = f"could not start a browser: {exc}"
+            self._stop()
             logger.warning("[Browser] %s failed to start: %s", self.id, exc)
             self._close_resources()
             return
@@ -120,6 +145,8 @@ class BrowserSession:
             if job is None:  # stop signal
                 break
             try:
+                if self.closed or job.cancelled:
+                    raise RuntimeError("Browser job cancelled")
                 job.result = job.fn()
             except BaseException as exc:  # noqa: BLE001 - handed to the caller
                 job.error = exc
@@ -152,35 +179,41 @@ class BrowserSession:
             # Playwright drives this browser over its own pipe; the port is a second, additive
             # door so the Playwright MCP can drive the very same page.
             args.append(f"--remote-debugging-port={self.cdp_port}")
+        assert self._pw is not None
         self._context = self._pw.chromium.launch_persistent_context(
             user_data_dir=self.profile_dir,
             headless=headless,
             viewport=VIEWPORT,
             args=args,
         )
-        self._page = self._context.pages[0] if self._context.pages else self._context.new_page()
+        self._context.on("page", self._track_page)
+        for page in self._context.pages or [self._context.new_page()]:
+            self._track_page(page)
         self.headless = headless
 
     def _close_resources(self) -> None:
-        for closer in (
-            lambda: self._page and self._page.close(),
-            lambda: self._context and self._context.close(),
-            lambda: self._pw and self._pw.stop(),
-        ):
-            try:
-                closer()
-            except Exception:
-                pass
+        self._observation.clear()
+        with suppress(Exception):
+            if self._page:
+                self._page.close()
+        with suppress(Exception):
+            if self._context:
+                self._context.close()
+        with suppress(Exception):
+            if self._pw:
+                self._pw.stop()
         self._page = self._context = self._pw = None
 
     def _call(self, fn: Callable[[], Any]) -> Any:
-        if self.closed:
-            raise RuntimeError("browser session is closed")
-        if self.error:
-            raise RuntimeError(self.error)
         job = _Job(fn)
-        self._jobs.put(job)
+        with self._lifecycle:
+            if self.error:
+                raise RuntimeError(self.error)
+            if self.closed:
+                raise RuntimeError("browser session is closed")
+            self._jobs.put(job)
         if not job.done.wait(timeout=(DEFAULT_TIMEOUT_MS / 1000) + 30):
+            job.cancelled = True
             raise TimeoutError("the browser did not answer in time")
         if job.error is not None:
             raise job.error
@@ -191,42 +224,189 @@ class BrowserSession:
             self._thread = threading.Thread(target=self._run, name=f"browser-{self.id}", daemon=True)
             self._thread.start()
 
-    def close(self) -> dict[str, Any]:
-        if not self.closed:
+    def _stop(self) -> None:
+        with self._lifecycle:
+            if self.closed:
+                return
             self.closed = True
+            # Do not strand callers behind the stop signal, even on failed launch.
+            while True:
+                try:
+                    pending = self._jobs.get_nowait()
+                except queue.Empty:
+                    break
+                if pending is not None:
+                    pending.error = RuntimeError(self.error or "browser session is closed")
+                    pending.done.set()
             self._jobs.put(None)
-            if self._thread is not None:
-                self._thread.join(timeout=10)
+
+    def close(self, *, force: bool = False) -> dict[str, Any]:
+        def guard() -> None:
+            self._control.check_agent(reading=True)
+            self._stop()
+
+        if force:
+            self._stop()
+        elif not self.closed:
+            self._call(guard)
+        if self._thread is not None:
+            self._thread.join(timeout=10)
         return {"ok": True, "session_id": self.id}
 
-    # ── actions ─────────────────────────────────────────────────────────────
-    def _sync_state(self, *, retry: bool = True) -> None:
-        """Read url + title, retrying briefly: during a navigation a title can still be empty.
+    # ── tabs and observations (worker thread only) ──────────────────────────
+    def _track_page(self, page: Any) -> None:
+        if page in self._tabs:
+            return
+        self._tabs[page] = f"t{self._next_tab}"
+        self._next_tab += 1
+        page.set_default_timeout(DEFAULT_TIMEOUT_MS)
+        page.on("close", lambda: self._forget_page(page))
+        page.on("framenavigated", lambda frame: self._navigated(page, frame))
+        self._activate(page)
 
-        The url comes from the document (`location.href`), not from `page.url`: when the
-        Playwright MCP drives this same browser over CDP, Playwright's cached url is not always
-        refreshed by a navigation it did not initiate — the title is live, the cache is not.
+    def _forget_page(self, page: Any) -> None:
+        self._tabs.pop(page, None)
+        if self._page is page:
+            self._activate(next(reversed(self._tabs), None))
 
-        ``retry=False`` is the poll's path: one attempt, no 2 s wait for a title. A page with no
-        `<title>` would otherwise make every poll of the panel take two seconds.
-        """
-        import time as _time
+    def _navigated(self, page: Page, frame: Any) -> None:
+        if self._page is page and frame == page.main_frame:
+            self._new_document()
 
-        deadline = _time.time() + (2.0 if retry else 0.0)
-        while True:
+    def _new_document(self) -> None:
+        self._targets.clear()
+        self._document_id = uuid.uuid4().hex
+        self.frame_at = 0
+        self.title = self.url = ""
+        self._last_action = {}
+
+    def _activate(self, page: Any) -> None:
+        if self._page is not page:
+            self._page = page
+            self._new_document()
+
+    def _current(self) -> Page:
+        # Pump Playwright events even when a different CDP client owns the navigation.
+        if self._page is not None and not self._page.is_closed():
             try:
-                try:
-                    self.url = str(self._page.evaluate("() => location.href"))
-                except Exception:
-                    self.url = str(self._page.url)
-                title = str(self._page.title())
-                self.title = title
-                if title or _time.time() >= deadline:
-                    return
+                self._page.wait_for_timeout(0)
             except Exception:
-                if _time.time() >= deadline:
-                    return
-            _time.sleep(0.05)
+                if self._page is not None and not self._page.is_closed():
+                    raise
+        if self._page is None or self._page.is_closed():
+            if self._context is None:
+                raise RuntimeError("No active browser context")
+            pages = [p for p in self._context.pages if not p.is_closed()]
+            self._activate(pages[-1] if pages else self._context.new_page())
+        assert self._page is not None
+        return self._page
+
+    def _sync_state(self) -> None:
+        # Resolving an evaluate call can dispatch a popup or a main-frame navigation.
+        # Only publish metadata if it still belongs to the document we just inspected.
+        for _ in range(3):
+            page = self._current()
+            document = self._document_id
+            try:
+                url, title = page.evaluate("() => [location.href, document.title]")
+            except Exception:
+                url, title = page.url, ""
+            if document == self._document_id and page is self._page:
+                self.url, self.title = url, title
+                return
+        raise ControlError("stale_document", "The page is still navigating")
+
+    def _observe(self, *, brief: bool = False, query: str = "") -> dict[str, Any]:
+        for _ in range(2):
+            self._sync_state()
+            document = self._document_id
+            data = self._observation.read(self._page, brief=brief, query=query)
+            if self._document_id == document:
+                return {**self._state(), **data}
+        raise ControlError("stale_document", "The page changed. Read browser_snapshot again.")
+
+    def _state(self) -> dict[str, Any]:
+        if self._page is None:
+            raise ControlError("stale_document", "Tab closed")
+        return {
+            "ok": True,
+            "session_id": self.id,
+            "url": self.url,
+            "title": self.title,
+            "active_tab": self._tabs.get(self._page),
+            "tab_count": len(self._tabs),
+            "viewport": self._page.viewport_size or VIEWPORT,
+        }
+
+    def _tab_list(self) -> list[dict[str, Any]]:
+        return [
+            {"id": tab, "url": p.url, "active": p is self._page} for p, tab in self._tabs.items() if not p.is_closed()
+        ]
+
+    def _switch_tab(self, tab: str, *, close: bool = False) -> None:
+        target = next((p for p, key in self._tabs.items() if key == tab), None)
+        if not target or target.is_closed():
+            raise ControlError("stale_tab", "Tab closed. Refresh the list of tabs.")
+        if close:
+            if len(self._tabs) <= 1:
+                raise ValueError("Cannot close the last tab")
+            target.close()
+            self._current().bring_to_front()
+        else:
+            target.bring_to_front()
+            self._activate(target)
+
+    def _after_action(self, kind: str, *, brief: bool = True) -> dict[str, Any]:
+        """Do not report a completed click as failed if its page is still changing."""
+        self.frame_at = 0
+        try:
+            page = self._current()
+            # Let pending popup, input, animation-frame and focus events arrive.
+            page.wait_for_timeout(45)
+            if page is not self._page and self._page is not None:
+                self._page.wait_for_load_state("domcontentloaded", timeout=1500)
+            result = self._observe(brief=brief)
+            self._last_action = {"kind": kind, "at": time.time()}
+            return result
+        except Exception:
+            return {
+                "ok": True,
+                "session_id": self.id,
+                "notice": "Action sent. The page changed during observation. Read browser_snapshot before retrying.",
+            }
+
+    def _perform(self, kind: str, action: Callable[[Any], Any]) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            self._control.check_agent()
+            self.frame_at = 0
+            page = self._current()
+            document = self._document_id
+            point = action(page)
+            result = self._after_action(kind)
+            if kind == "click" and point and document == self._document_id:
+                self._last_action["point"] = point
+            return result
+
+        return self._call(run)
+
+    @contextmanager
+    def _target(self, page: Page, selector: str, ref: str) -> Iterator[ElementHandle]:
+        if selector and ref:
+            raise ValueError("Use either ref or selector")
+        if ref or selector.startswith("@e"):
+            target = self._observation.resolve(page, ref or selector)
+        elif selector:
+            locator = page.locator(selector)
+            if locator.count() > 1:
+                raise ValueError("Ambiguous selector. Read browser_snapshot, then choose a single ref.")
+            target = locator.element_handle(timeout=5000)
+        else:
+            raise ValueError("Select a control by its snapshot ref")
+        try:
+            yield target
+        finally:
+            with suppress(Exception):
+                target.dispose()
 
     def navigate(self, url: str) -> dict[str, Any]:
         target = str(url or "").strip()
@@ -234,70 +414,114 @@ class BrowserSession:
             return {"ok": False, "error": "url is required"}
         if "://" not in target:
             target = ("http://" + target) if target.startswith(("localhost", "127.0.0.1")) else ("https://" + target)
-
-        def _go():
-            self._page.goto(target, wait_until="domcontentloaded")
-            self._sync_state()
-            self._capture()
-            return True
-
-        self._call(_go)
-        return {"ok": True, "session_id": self.id, "url": self.url, "title": self.title}
+        return self._perform("navigate", lambda p: p.goto(target, wait_until="domcontentloaded"))
 
     def back(self) -> dict[str, Any]:
-        def _back():
-            self._page.go_back(wait_until="domcontentloaded")
-            self._sync_state()
-            self._capture()
-            return True
+        return self._perform("back", lambda p: p.go_back(wait_until="domcontentloaded"))
 
-        self._call(_back)
-        return {"ok": True, "session_id": self.id, "url": self.url, "title": self.title}
+    def click(
+        self, *, selector: str = "", x: float | None = None, y: float | None = None, ref: str = ""
+    ) -> dict[str, Any]:
+        def run(page: Page) -> dict[str, float] | None:
+            if not (selector or ref):
+                px, py = position(page, x, y)
+                page.mouse.click(px, py)
+                return {"x": px, "y": py}
 
-    def click(self, *, selector: str = "", x: float | None = None, y: float | None = None) -> dict[str, Any]:
-        def _click():
-            if selector:
-                self._page.click(selector)
-            elif x is not None and y is not None:
-                self._page.mouse.click(float(x), float(y))
+            with self._target(page, selector, ref) as target:
+                blank = target.evaluate("el => el.closest('a,form')?.target === '_blank'")
+                box = target.bounding_box()
+                target.click(timeout=5000)
+            if blank:
+                # A popup may arrive after click() returns. A blocked popup must never replay it.
+                with suppress(Exception):
+                    if page is self._page:
+                        page.wait_for_event("popup", timeout=800)
+                    if page is not self._page and self._page is not None:
+                        self._page.wait_for_load_state("domcontentloaded", timeout=1500)
+            if box:
+                return {"x": box["x"] + box["width"] / 2, "y": box["y"] + box["height"] / 2}
+            return None
+
+        return self._perform("click", run)
+
+    def type_text(self, *, selector: str, text: str, submit: bool = False, ref: str = "") -> dict[str, Any]:
+        def run(page: Any) -> None:
+            if selector or ref:
+                with self._target(page, selector, ref) as target:
+                    target.fill(str(text or ""), timeout=5000)
             else:
-                raise ValueError("click needs a selector or x/y")
-            self._sync_state()
-            self._capture()
-            return True
+                page.keyboard.insert_text(str(text or ""))
+            if submit:
+                page.keyboard.press("Enter")
 
-        self._call(_click)
-        return {"ok": True, "session_id": self.id, "url": self.url, "title": self.title}
+        return self._perform("type", run)
 
-    def type_text(self, *, selector: str, text: str, submit: bool = False) -> dict[str, Any]:
-        def _type():
-            page = self._page
-            if selector:
-                page.fill(selector, str(text or ""))
-                if submit:
-                    page.press(selector, "Enter")
+    def press(self, key: str, ref: str = "") -> dict[str, Any]:
+        def run(page: Any) -> None:
+            if ref:
+                with self._target(page, "", ref) as target:
+                    target.press(key, timeout=5000)
             else:
-                page.keyboard.type(str(text or ""))
-                if submit:
-                    page.keyboard.press("Enter")
+                page.keyboard.press(key or "Enter")
+
+        return self._perform("press", run)
+
+    def scroll(self, dy: float, dx: float = 0, ref: str = "") -> dict[str, Any]:
+        def run(page: Any) -> None:
+            if ref:
+                with self._target(page, "", ref) as target:
+                    target.hover(timeout=5000)
+            else:
+                viewport = page.viewport_size or VIEWPORT
+                page.mouse.move(viewport["width"] / 2, viewport["height"] / 2)
+            wheel(page, dx, dy)
+
+        return self._perform("scroll", run)
+
+    def select(self, ref: str, label: str) -> dict[str, Any]:
+        def run(page: Page) -> None:
+            with self._target(page, "", ref) as target:
+                target.select_option(label=label, timeout=5000)
+
+        return self._perform("select", run)
+
+    def wait(self, text: str, selector: str, timeout_ms: int) -> dict[str, Any]:
+        def run(page: Any) -> None:
+            if not (text or selector):
+                raise ValueError("Specify text or selector")
+            target = page.get_by_text(text) if text else page.locator(selector)
+            from playwright.sync_api import TimeoutError as WaitTimeout
+
+            deadline = time.monotonic() + max(100, min(timeout_ms, 15000)) / 1000
+            while True:
+                if self.closed or self._take_requested.is_set():
+                    raise ControlError("user_in_control", "Browser wait interrupted for user control")
+                try:
+                    target.first.wait_for(
+                        state="visible", timeout=max(1, min(120, (deadline - time.monotonic()) * 1000))
+                    )
+                    return
+                except WaitTimeout:
+                    if time.monotonic() >= deadline:
+                        raise
+
+        return self._perform("wait", run)
+
+    def tabs(self, action: str, tab: str) -> dict[str, Any]:
+        def run() -> dict[str, Any]:
+            self._control.check_agent()
             self._sync_state()
-            self._capture()
-            return True
+            if action == "list":
+                return {**self._state(), "tabs": self._tab_list()}
+            if action not in ("select", "close"):
+                raise ValueError("Use list, select or close")
+            self._switch_tab(tab, close=action == "close")
+            return {**self._after_action("tabs"), "tabs": self._tab_list()}
 
-        self._call(_type)
-        return {"ok": True, "session_id": self.id, "url": self.url, "title": self.title}
+        return self._call(run)
 
-    def press(self, key: str) -> dict[str, Any]:
-        def _press():
-            self._page.keyboard.press(str(key or "Enter"))
-            self._sync_state()
-            self._capture()
-            return True
-
-        self._call(_press)
-        return {"ok": True, "session_id": self.id, "url": self.url, "title": self.title}
-
-    def add_cookies(self, cookies: list[dict[str, Any]]) -> dict[str, Any]:
+    def add_cookies(self, cookies: list[Any]) -> dict[str, Any]:
         """Merge imported cookies into this profile and report what took.
 
         Through the context, never by editing the profile's files: Chromium holds the
@@ -312,6 +536,7 @@ class BrowserSession:
             return {"ok": False, "error": "no cookies to import"}
 
         def _add() -> dict[str, Any]:
+            self._control.check_agent(reading=True)
             context = self._context
             if context is None:
                 raise RuntimeError("the browser is not running")
@@ -330,105 +555,192 @@ class BrowserSession:
         result = self._call(_add)
         return {"ok": True, "session_id": self.id, "url": self.url, "title": self.title, **result}
 
-    def snapshot(self) -> dict[str, Any]:
-        """What is on the page, as text — the cheap thing for a model to read."""
+    def snapshot(self, query: str = "") -> dict[str, Any]:
+        def read() -> dict[str, Any]:
+            self._control.check_agent(reading=True)
+            result = self._observe(query=query)
+            self._control.needs_review = False
+            return result
 
-        def _snap():
-            body = ""
-            for getter in (
-                lambda: self._page.inner_text("body"),
-                lambda: self._page.content(),
-            ):
-                try:
-                    body = str(getter() or "").strip()
-                except Exception:
-                    body = ""
-                if body:
-                    break
-            links = []
-            try:
-                links = [str(el) for el in self._page.eval_on_selector_all("a[href]", "els => els.map(e => e.href)")][
-                    :40
-                ]
-            except Exception:
-                links = []
-            self._sync_state()
-            return body, links
+        return self._call(read)
 
-        body, links = self._call(_snap)
-        return {
-            "ok": True,
-            "session_id": self.id,
-            "url": self.url,
-            "title": self.title,
-            "text": body[:MAX_SNAPSHOT_CHARS],
-            "truncated": len(body) > MAX_SNAPSHOT_CHARS,
-            "links": links,
-        }
-
-    def _capture(self, full_page: bool = False) -> str:
-        """Take a frame and remember it (the panel's view is this image)."""
-        png = self._page.screenshot(full_page=full_page, type="png")
-        self.frame = base64.b64encode(png).decode("ascii")
-        import time as _time
-
-        self.frame_at = _time.time()
-        return self.frame
+    def _capture(self, full_page: bool = False, *, interactive: bool = False) -> str:
+        """Only viewport images can be used for panel input."""
+        page = self._page
+        if page is None:
+            raise ControlError("stale_document", "Tab closed")
+        document = self._document_id
+        options: dict[str, Any] = {"type": "jpeg", "quality": 85} if interactive else {"type": "png"}
+        guard = self._targets.prepare(page) if interactive else None
+        captured_id = ""
+        try:
+            data = page.screenshot(full_page=full_page, timeout=10000 if full_page else 3500, **options)
+            if document != self._document_id:
+                raise ControlError("stale_document", "The active page changed during capture")
+            encoded = base64.b64encode(data).decode("ascii")
+            if not full_page:
+                if self.frame != encoded or self._captured_document != document:
+                    self._frame_id = uuid.uuid4().hex
+                    self.frame = encoded
+                self._captured_document = document
+                self._frame_format = options["type"]
+                self.frame_at = time.time()
+                captured_id = self._frame_id
+            return encoded
+        finally:
+            if guard is not None:
+                self._targets.retain(guard, captured_id)
 
     def screenshot(self, *, full_page: bool = False) -> dict[str, Any]:
-        png_b64 = self._call(lambda: self._capture(full_page))
-        return {
-            "ok": True,
-            "session_id": self.id,
-            "url": self.url,
-            "title": self.title,
-            "png": png_b64,
-            "bytes": len(png_b64),
-        }
+        def capture() -> dict[str, Any]:
+            self._control.check_agent(reading=True)
+            self._sync_state()
+            image = self._capture(full_page)
+            self._control.needs_review = False
+            return {**self._state(), "png": image, "bytes": len(image)}
 
-    def _frame_is_stale(self) -> bool:
-        """True when the panel should be shown a fresh render rather than the cached one."""
-        import time as _time
+        return self._call(capture)
 
-        return (not self.frame) or (_time.time() - self.frame_at) > FRAME_TTL_S
-
-    def frame_now(self) -> dict[str, Any]:
-        """The panel's poll: the last frame, re-captured once it has gone stale.
-
-        `navigate`/`click`/`type_text`/`press` refresh the cache themselves, but the Playwright
-        MCP drives this same page over CDP and calls none of them — with the cache as the only
-        source, a plugin's work would never appear in the panel. Hence the TTL: a poll older than
-        `FRAME_TTL_S` re-reads the url and renders again, so whoever is driving, the preview keeps
-        up. The cache still does its job — a burst of polls inside the TTL renders once, not once
-        per tick.
-        """
-        if self._frame_is_stale():
-            try:
-                self._call(lambda: (self._sync_state(retry=False), self._capture()))
-            except Exception as exc:  # noqa: BLE001 - a poll must not raise
-                # Only a poll with nothing to show reports the failure. A render can lose the race
-                # with a navigation (the plugin's, or the agent's) and throw for one tick; turning
-                # that into an error would flash the panel amber every time the page moves.
-                if not self.frame:
-                    return {"ok": False, "error": str(exc), "session_id": self.id}
-        return {
-            "ok": True,
-            "session_id": self.id,
-            "url": self.url,
-            "title": self.title,
-            "png": self.frame,
+    def _read_frame(self, known: str, owner: str, *, force: bool = False) -> dict[str, Any]:
+        control = self._control.status(owner)
+        if control["paused"] and not control["mine"]:
+            # Do not broadcast a login in progress to other browser panels.
+            return {"ok": True, "session_id": self.id, "control": control}
+        interactive = control["mine"]
+        ttl = 0.15 if interactive else FRAME_TTL_S
+        if force or not self.frame or time.time() - self.frame_at > ttl:
+            self._sync_state()
+            self._capture(interactive=interactive)
+        result = {
+            **self._state(),
+            "frame_id": self._frame_id,
+            "document_id": self._captured_document,
             "captured_at": self.frame_at,
-            # carried on the poll so the panel keeps showing the right mode even when the agent
-            # is the one that opened the browser
             "headed": self.headed,
             "window_note": self.window_note,
+            "control": control,
+            "tabs": self._tab_list(),
+            "last_action": self._last_action,
         }
+        if known == self._frame_id:
+            result["unchanged"] = True
+        else:
+            result[self._frame_format] = self.frame
+        return result
+
+    def frame_now(self, known: str = "", owner: str = "") -> dict[str, Any]:
+        return self._call(lambda: self._read_frame(known, owner))
+
+    def panel_control(self, op: str, owner: str) -> dict[str, Any]:
+        def change() -> dict[str, Any]:
+            if op == "take":
+                if self.headed:
+                    raise ControlError("headed", "Use the existing desktop browser window for this session")
+                self._control.take(owner)
+            elif op in ("release", "detach"):
+                self._control.release(owner, detach=op == "detach")
+            else:
+                raise ValueError("Unknown control request")
+            self._observation.clear()
+            self._new_document()
+            return {"ok": True, "session_id": self.id, "control": self._control.status(owner)}
+
+        if op != "take":
+            return self._call(change)
+        self._take_requested.set()
+        try:
+            return self._call(change)
+        finally:
+            self._take_requested.clear()
+
+    def panel_input(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Validate, apply and return the immediate frame in a single worker job."""
+
+        def send() -> dict[str, Any]:
+            owner = str(body.get("owner") or "")
+            self._control.check_owner(owner, int(body.get("sequence") or 0))
+            events = body.get("events")
+            if not isinstance(events, list) or not 1 <= len(events) <= 32:
+                raise ValueError("Expected 1–32 panel events")
+            self.frame_at = 0
+            for index, event in enumerate(events):
+                page = self._current()
+                if self._document_id != body.get("document_id"):
+                    raise ControlError(
+                        "stale_document", "The displayed document has changed. Refresh before interacting."
+                    )
+                if not isinstance(event, dict):
+                    raise ValueError("Invalid panel event")
+                kind = event.get("kind")
+                if kind == "resize":
+                    width, height = int(event["width"]), int(event["height"])
+                    if not (300 <= width <= 1920 and 240 <= height <= 1440):
+                        raise ValueError("Invalid viewport size")
+                    page.set_viewport_size({"width": width, "height": height})
+                    self._new_document()  # points from the previous layout no longer apply
+                elif kind in ("tab", "close_tab"):
+                    self._switch_tab(str(event.get("tab")), close=kind == "close_tab")
+                else:
+                    # A click within a single batch may intentionally move keyboard focus.
+                    if kind in ("click", "drag") or index == 0:
+                        try:
+                            self._targets.validate(page, str(body.get("frame_id") or ""), event)
+                        except ControlError:
+                            self.frame = ""  # an identical-looking replacement needs a fresh guard too
+                            raise
+                    send_input(page, event)
+            try:
+                return self._read_frame(str(body.get("frame_id") or ""), owner, force=True)
+            except Exception:
+                # Never retry a submitted form because a screenshot lost a navigation race.
+                return {"ok": True, "refresh": True}
+
+        return self._call(send)
+
+    def plugin(self, body: dict[str, Any]) -> dict[str, Any]:
+        """Bracket a shared Playwright MCP call with an exclusive reservation."""
+
+        def run() -> dict[str, Any]:
+            if body.get("op") == "begin":
+                page = self._current()
+                target = ""
+                if body.get("target") and self._context is not None:
+                    cdp = self._context.new_cdp_session(page)
+                    try:
+                        target = cdp.send("Target.getTargetInfo")["targetInfo"]["targetId"]
+                    finally:
+                        cdp.detach()
+                key = self._control.begin_plugin(
+                    reading=bool(body.get("reading")), timeout=float(body.get("timeout", 30))
+                )
+                return {
+                    "ok": True,
+                    "reservation": key,
+                    "index": list(self._tabs).index(page),
+                    "tab_count": len(self._tabs),
+                    "active_tab": self._tabs.get(page),
+                    "target_id": target,
+                }
+            if body.get("op") != "end":
+                raise ValueError("Invalid plugin operation")
+            valid = self._control.end_plugin(str(body.get("reservation") or ""), reviewed=bool(body.get("reviewed")))
+            if valid:
+                self._current()
+                index = body.get("index")
+                if isinstance(index, int) and 0 <= index < len(self._tabs):
+                    self._activate(list(self._tabs)[index])
+                self.frame_at = 0
+            return {"ok": valid}
+
+        return self._call(run)
 
     def info(self) -> dict[str, Any]:
         return {
             "session_id": self.id,
-            "url": self.url,
-            "title": self.title,
+            "url": "" if self._control.paused else self.url,
+            "title": "" if self._control.paused else self.title,
+            "user_in_control": self._control.paused,
+            "refresh_required": self._control.needs_review,
             "running": not self.closed and not self.error,
             "error": self.error,
             "has_frame": bool(self.frame),
@@ -450,18 +762,14 @@ _LOCK = threading.Lock()
 
 def _profile_dir(session_id: str) -> str:
     """Where this session's cookies live. Persistent, so a login survives a restart."""
-    base = str(os.environ.get("OPENSQUAD_WORKSPACE") or os.environ.get("OPENSQUAD_USER_DATA") or "")
-    if not base:
-        try:
-            from opensquad.system_config import syscfg
-
-            base = str(syscfg.workspace_dir() or "")
-        except Exception:
-            base = ""
-    if not base:
-        base = os.path.join(os.path.expanduser("~"), ".opensquad")
+    base = (
+        os.environ.get("OPENSQUAD_WORKSPACE")
+        or os.environ.get("OPENSQUAD_USER_DATA")
+        or os.environ.get("OPENSQUAD_APP_DATA")
+        or os.path.join(os.path.expanduser("~"), ".opensquad")
+    )
     safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(session_id or "default"))[:64]
-    return os.path.join(base, "browser_profiles", safe or "default")
+    return os.path.join(base, "browser_profiles", safe.strip(".") or "default")
 
 
 def _env_prefers_headless() -> bool:
@@ -485,20 +793,22 @@ def open_session(*, session_id: str = "", headless: bool | None = None) -> dict[
         headless = True
     with _LOCK:
         existing = _SESSIONS.get(sid)
-        if existing is not None and not existing.closed:
-            return {"ok": True, "session_id": sid, "reused": True, **existing.info()}
-        session = BrowserSession(sid, headless=headless)
-        _SESSIONS[sid] = session
-    session.start()
-    # Wait for the launch to resolve: the caller (panel or tool) is told which shape this session
-    # got, and "preview only" while Chromium is still starting would be a lie. Headless comes up
-    # in about a second; a headed launch that cannot show a window takes a few seconds to fail.
-    session.ready.wait(timeout=START_TIMEOUT_S)
-    if session.error:
+        reused = existing is not None and not existing.closed
+        if existing is not None and reused:
+            session = existing
+        else:
+            session = BrowserSession(sid, headless=headless)
+            _SESSIONS[sid] = session
+            session.start()
+    # Two clients can open simultaneously. Both must wait for the same launch.
+    if not session.ready.wait(timeout=START_TIMEOUT_S):
+        return {"ok": False, "session_id": sid, "error": "Browser startup timed out"}
+    if session.error or session.closed:
         with _LOCK:
-            _SESSIONS.pop(sid, None)
-        return {"ok": False, "session_id": sid, "error": session.error}
-    return {"ok": True, "session_id": sid, **session.info()}
+            if _SESSIONS.get(sid) is session:
+                _SESSIONS.pop(sid, None)
+        return {"ok": False, "session_id": sid, "error": session.error or "Session closed"}
+    return {"ok": True, "reused": reused, **session.info()}
 
 
 def _get(session_id: str) -> BrowserSession:
@@ -517,6 +827,8 @@ def _action(session_id: str, fn: Callable[[BrowserSession], dict[str, Any]]) -> 
         return {"ok": False, "error": str(exc)}
     try:
         return fn(session)
+    except ControlError as exc:
+        return {"ok": False, "session_id": session.id, "code": exc.code, "error": str(exc)}
     except Exception as exc:  # noqa: BLE001 - the panel/tool gets the reason
         return {"ok": False, "session_id": session.id, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -529,28 +841,58 @@ def back(session_id: str) -> dict[str, Any]:
     return _action(session_id, lambda s: s.back())
 
 
-def click(session_id: str, selector: str = "", x: float | None = None, y: float | None = None) -> dict[str, Any]:
-    return _action(session_id, lambda s: s.click(selector=selector, x=x, y=y))
+def click(
+    session_id: str, selector: str = "", x: float | None = None, y: float | None = None, ref: str = ""
+) -> dict[str, Any]:
+    return _action(session_id, lambda s: s.click(selector=selector, x=x, y=y, ref=ref))
 
 
-def type_text(session_id: str, selector: str, text: str, submit: bool = False) -> dict[str, Any]:
-    return _action(session_id, lambda s: s.type_text(selector=selector, text=text, submit=submit))
+def type_text(session_id: str, selector: str, text: str, submit: bool = False, ref: str = "") -> dict[str, Any]:
+    return _action(session_id, lambda s: s.type_text(selector=selector, text=text, submit=submit, ref=ref))
 
 
-def press(session_id: str, key: str) -> dict[str, Any]:
-    return _action(session_id, lambda s: s.press(key))
+def press(session_id: str, key: str, ref: str = "") -> dict[str, Any]:
+    return _action(session_id, lambda s: s.press(key, ref))
 
 
-def snapshot(session_id: str) -> dict[str, Any]:
-    return _action(session_id, lambda s: s.snapshot())
+def scroll(session_id: str, dy: float, dx: float = 0, ref: str = "") -> dict[str, Any]:
+    return _action(session_id, lambda s: s.scroll(dy, dx, ref))
+
+
+def select(session_id: str, ref: str, label: str) -> dict[str, Any]:
+    return _action(session_id, lambda s: s.select(ref, label))
+
+
+def wait(session_id: str, text: str = "", selector: str = "", timeout_ms: int = 5000) -> dict[str, Any]:
+    return _action(session_id, lambda s: s.wait(text, selector, timeout_ms))
+
+
+def tabs(session_id: str, action: str = "list", tab: str = "") -> dict[str, Any]:
+    return _action(session_id, lambda s: s.tabs(action, tab))
+
+
+def snapshot(session_id: str, query: str = "") -> dict[str, Any]:
+    return _action(session_id, lambda s: s.snapshot(query))
 
 
 def screenshot(session_id: str, full_page: bool = False) -> dict[str, Any]:
     return _action(session_id, lambda s: s.screenshot(full_page=full_page))
 
 
-def frame(session_id: str) -> dict[str, Any]:
-    return _action(session_id, lambda s: s.frame_now())
+def frame(session_id: str, known: str = "", owner: str = "") -> dict[str, Any]:
+    return _action(session_id, lambda s: s.frame_now(known, owner))
+
+
+def panel_control(session_id: str, op: str, owner: str) -> dict[str, Any]:
+    return _action(session_id, lambda s: s.panel_control(op, owner))
+
+
+def panel_input(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    return _action(session_id, lambda s: s.panel_input(body))
+
+
+def plugin(session_id: str, body: dict[str, Any]) -> dict[str, Any]:
+    return _action(session_id, lambda s: s.plugin(body))
 
 
 def add_cookies(session_id: str, cookies: list[dict[str, Any]]) -> dict[str, Any]:
@@ -563,7 +905,7 @@ def add_cookies(session_id: str, cookies: list[dict[str, Any]]) -> dict[str, Any
     with _LOCK:
         live = _SESSIONS.get(sid)
     if live is None or live.closed:
-        opened = open_session(session_id=sid)
+        opened = open_session(session_id=sid, headless=True if sid.startswith("agent-") else None)
         if not opened.get("ok"):
             return {"ok": False, "session_id": sid, "error": opened.get("error")}
         with _LOCK:
@@ -585,11 +927,17 @@ def cdp_endpoint(session_id: str) -> str:
 
 
 def close_session(session_id: str) -> dict[str, Any]:
+    def stop(session: BrowserSession) -> dict[str, Any]:
+        result = session.close()
+        with _LOCK:
+            if _SESSIONS.get(session.id) is session:
+                _SESSIONS.pop(session.id, None)
+        return result
+
     with _LOCK:
-        session = _SESSIONS.pop(str(session_id or "").strip(), None)
-    if session is None:
-        return {"ok": True, "already_closed": True}
-    return session.close()
+        if str(session_id or "").strip() not in _SESSIONS:
+            return {"ok": True, "already_closed": True}
+    return _action(session_id, stop)
 
 
 def list_sessions() -> list[dict[str, Any]]:
@@ -604,7 +952,7 @@ def close_all() -> int:
         _SESSIONS.clear()
     for session in sessions:
         try:
-            session.close()
+            session.close(force=True)
         except Exception:
             logger.debug("[Browser] close_all: %s failed", session.id, exc_info=True)
     return len(sessions)

@@ -24,11 +24,16 @@ describe('setting the working directory', () => {
   });
 
   it('does it from every call site, not just the workspace switch', () => {
-    // The remaining four wrote the shared agent-level file, which every session without a file of
+    // The remaining calls wrote the shared agent-level file, which every session without a file of
     // its own then reads — so a folder picked anywhere re-rooted the others.
     const calls = PAGE.match(/adminAPI\.setWorkingDirectory\([^;]*/g) || [];
 
-    expect(calls.length).toBeGreaterThanOrEqual(6);
+    // Five call sites: workspace switch, folder-scoped new session, worktree
+    // bind/unbind, and the agent-cwd save. The sixth used to be the empty-draft
+    // reuse branch in handleNewSession — that branch is gone (an empty draft is
+    // abandoned so 「新建」 always mints), and its folder binding survives in the
+    // new-session path above.
+    expect(calls.length).toBeGreaterThanOrEqual(5);
     for (const call of calls) {
       expect(call).toMatch(/(currentSessionId \|\| undefined|\bsid\b|sid\))/);
     }

@@ -6,7 +6,9 @@ import json
 import os
 import sys
 import threading
-from typing import Any
+import uuid
+from dataclasses import replace
+from typing import TYPE_CHECKING, Any, Callable
 
 from opensquad.cli.api_client import GatewayClient, handle_api_error, load_credentials, pick_default_agent
 from opensquad.cli.banner import render_banner
@@ -21,6 +23,11 @@ from opensquad.cli.media import (
     upload_for_group,
 )
 from opensquad.cli.slash_dispatch import dispatch_slash
+
+if TYPE_CHECKING:
+    from websockets.sync.client import ClientConnection
+
+    from opensquad.cli.tui.tool_feedback import ToolEvent
 
 
 def run_chat(args) -> None:
@@ -77,13 +84,28 @@ def _pick_default_agent(client: GatewayClient) -> str | None:
     return pick_default_agent(client)
 
 
-def _oneshot(client: GatewayClient, agent: str, message: str) -> None:
-    bridge = AgentBridge(client, agent, interactive=False)
+def _oneshot(client: GatewayClient, agent: str, message: str, *, isolated: bool = False) -> None:
+    bridge = AgentBridge(client, agent, interactive=False, require_session=isolated)
     try:
         bridge.connect()
-        bridge.wait_connected(timeout=15)
+        if isolated:
+            from opensquad.cli.api_client import bind_launch_directory
+
+            sid = bridge.open_cli_session()
+            try:
+                actual = bind_launch_directory(client, agent, sid, os.getcwd())
+            except Exception as exc:
+                raise AgentWsError(f"Working directory sync failed: {exc}") from exc
+            print(f"[{agent}] {actual or 'Remote workspace'}", file=sys.stderr)
+        bridge.turn_reset()
         bridge.send_chat(message)
-        bridge.wait_turn(timeout=300)
+        if not bridge.wait_turn(timeout=300):
+            raise AgentWsError("No completion received within 300s. The message was not resent.")
+        if bridge.turn_error:
+            raise AgentWsError(bridge.turn_error)
+    except AgentWsError as exc:
+        print(f"[{agent}] {exc}", file=sys.stderr)
+        raise SystemExit(1) from exc
     finally:
         bridge.close()
 
@@ -221,7 +243,7 @@ class InteractiveShell:
         if not self.agent or not self.bridge or self._agent_paused:
             if self.agent and (not self.bridge or self._agent_paused):
                 self._connect_agent(self.agent)
-            if not self.bridge:
+            if not self.bridge or not self.agent:
                 print("Select an agent: /agent <name>")
                 return
         images: list[str] = []
@@ -394,6 +416,7 @@ class InteractiveShell:
 
     def attach_image(self, path: str | None = None) -> None:
         try:
+            media: PendingMedia | None
             if path:
                 media = attach_from_path(path)
             else:
@@ -584,15 +607,26 @@ class AgentWsError(RuntimeError):
 
 
 class AgentBridge:
-    def __init__(self, client: GatewayClient, agent: str, interactive: bool = True):
+    def __init__(self, client: GatewayClient, agent: str, interactive: bool = True, *, require_session: bool = False):
         self.client = client
         self.agent = agent
         self.interactive = interactive
-        self._ws = None
+        self.require_session = require_session
+        self._ws: ClientConnection | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._connected = threading.Event()
         self._turn_done = threading.Event()
+        self._round_id = ""
+        self._last_round_id = ""
+        self._started_ms = ""
+        self._last_started_ms = ""
+        self._saw_turn_start = False
+        self.turn_error = ""
+        self.session_id = ""
+        self._session_request = ""
+        self._session_ready = threading.Event()
+        self._session_error = ""
         self._streaming = False
         self._paused = False
         self._close_reason = ""
@@ -611,7 +645,6 @@ class AgentBridge:
         self.on_context_compressed: Any = None  # Callable[[], None] — clear TUI after compress
         # Side streams (sub-agent / shell) — do not dump into main chat
         self.on_side_chunk: Any = None  # Callable[[str, str, str, str], None] or with fresh kw
-        self.on_side_summary: Any = None  # Callable[[str], None] — one-line main chat summary
         self.on_side_done: Any = None  # Callable[[str], None] — key done
         # Decision cards (propose_options / mode_switch_approval) — TUI picker
         self.on_decision: Any = None  # Callable[[str, dict], None] — event name + payload
@@ -619,17 +652,17 @@ class AgentBridge:
         self.on_file_diff: Any = None
         # Plan / Todos (OpenCode-style) — Callable[[Any], None] raw WS payload
         self.on_plan: Any = None
-        # Full tool result body for TUI ^O expand (name, call_id, text)
-        self.on_tool_detail: Any = None  # Callable[[str, str, str], None]
-        # call_ids that already painted a diff from tool_call (avoid double on result)
+        # Pass a whole event to the UI. Splitting the label, id and result
+        # between a rendered string and a second callback races parallel calls.
+        self.on_tool_event: Callable[[ToolEvent], None] | None = None
+        self._turn_calls_seen: set[str] = set()
+        self._tool_calls: dict[str, ToolEvent] = {}
+        self._job_reports: dict[str, ToolEvent] = {}
         self._file_diff_painted: set[str] = set()
-        # call_ids that already painted a ✓ tool_result (avoid duplicate green lamps)
-        self._tool_result_painted: set[str] = set()
+        self._tool_result_painted: dict[str, None] = {}
         # Per-side-channel section state (coalesce tokens; start new blocks cleanly)
         self._side_thought_open: set[str] = set()
         self._side_reply_open: set[str] = set()
-        # Avoid double green lines: tool_result + job_status both used to emit ✓ Shell
-        self._shell_result_summarized: bool = False
 
     def _emit(self, text: str) -> None:
         if self.on_line:
@@ -744,13 +777,20 @@ class AgentBridge:
 
     def turn_reset(self) -> None:
         self._turn_done.clear()
+        self._last_round_id, self._round_id = self._round_id, ""
+        self._last_started_ms, self._started_ms = self._started_ms, ""
+        self._saw_turn_start = False
+        self.turn_error = ""
         self._streaming = False
         self._thought_open = False
         self._thought_buf = ""
         self._stream_acc = ""
-        self._shell_result_summarized = False
-        # Keep _tool_result_painted across turns — call_ids stay unique enough;
-        # clear only when oversized (handled on add).
+        self._tool_calls.clear()
+        self._job_reports.clear()
+        self._file_diff_painted.clear()
+        # A new tool_call may reuse an id, but a replayed result alone should
+        # still be ignored across a turn boundary.
+        self._turn_calls_seen.clear()
 
     def turn_done(self) -> None:
         self._turn_done.set()
@@ -779,16 +819,17 @@ class AgentBridge:
         from websockets.exceptions import ConnectionClosed, InvalidStatus
 
         self.close()
-        self._stop.clear()
-        self._connected.clear()
-        self._close_reason = ""
         url = self.client.ai_ws_url(self.agent)
         last_err: Exception | None = None
 
         for attempt in range(1, retries + 1):
+            self._stop.clear()
+            self._connected.clear()
+            self._close_reason = ""
+            self.turn_reset()
             try:
                 self._ws = ws_sync.connect(url, open_timeout=15)
-                self._thread = threading.Thread(target=self._recv_loop, daemon=True)
+                self._thread = threading.Thread(target=self._recv_loop, args=(self._ws,), daemon=True)
                 self._thread.start()
                 # Wait briefly for either 'connected' event or immediate 1013 close
                 if self._connected.wait(timeout=2.0):
@@ -832,6 +873,10 @@ class AgentBridge:
             self._ws = None
         self._thread = None
         self._connected.clear()
+        self._session_ready.set()
+        if not self._turn_done.is_set():
+            self.turn_error = self._close_reason or "WebSocket closed"
+        self._turn_done.set()
 
     def wait_connected(self, timeout: float = 15) -> bool:
         return self._connected.wait(timeout)
@@ -839,13 +884,50 @@ class AgentBridge:
     def wait_turn(self, timeout: float = 300) -> bool:
         return self._turn_done.wait(timeout)
 
+    def open_cli_session(self, timeout: float = 10.0) -> str:
+        """Request a non-focused pane and wait for *this* terminal's receipt."""
+        request_id = uuid.uuid4().hex
+        self._session_ready.clear()
+        self._session_error = ""
+        self._session_request = request_id
+        try:
+            self.send_command("open_cli_session", {"request_id": request_id})
+            if not self._session_ready.wait(timeout) or not self.is_open:
+                raise AgentWsError("CLI session unconfirmed. Update the agent or select /session <id>.")
+            if self._session_error or not self.session_id:
+                raise AgentWsError(self._session_error or "Missing terminal session id")
+            return self.session_id
+        finally:
+            self._session_request = ""
+
+    def watch_session(self, session_id: str) -> None:
+        sid = session_id.strip()
+        if not sid:
+            raise AgentWsError("Missing session id")
+        old = self.session_id
+        self.session_id = sid
+        try:
+            self.send_command("watch_session", {"session_id": sid})
+            if old != sid:
+                self._round_id = self._last_round_id = ""
+                self._started_ms = self._last_started_ms = ""
+                self._side_thought_open.clear()
+                self._side_reply_open.clear()
+        except Exception:
+            self.session_id = old
+            raise
+
     def send_chat(
         self,
         content: str,
         images: list[str] | None = None,
         attachments: list[dict] | None = None,
     ) -> None:
+        if self.require_session and not self.session_id:
+            raise AgentWsError("No confirmed terminal session")
         msg: dict[str, Any] = {"type": "chat", "content": content}
+        if self.session_id:
+            msg["session_id"] = self.session_id
         if images:
             msg["images"] = images
         if attachments:
@@ -853,7 +935,13 @@ class AgentBridge:
         self._send(msg)
 
     def send_command(self, command: str, data: dict | None = None) -> None:
+        if self.require_session and not self.session_id and command != "open_cli_session":
+            raise AgentWsError("No confirmed terminal session")
         msg: dict[str, Any] = {"type": "command", "command": command}
+        if self.session_id and command not in ("open_cli_session", "new_session"):
+            data = {**(data or {}), "session_id": self.session_id}
+            if command == "stop_task":
+                data.pop("all", None)
         if data:
             msg["data"] = data
         self._send(msg)
@@ -870,18 +958,20 @@ class AgentBridge:
             self._close_reason = str(e)
             raise AgentWsError(f"Send failed: {e}. Agent may still be starting or offline.") from e
 
-    def _recv_loop(self) -> None:
-        assert self._ws is not None
+    def _recv_loop(self, ws: ClientConnection) -> None:
         try:
-            for raw in self._ws:
-                if self._stop.is_set():
+            for raw in ws:
+                if self._stop.is_set() or self._ws is not ws:
                     break
                 try:
                     msg = json.loads(raw)
                 except json.JSONDecodeError:
                     continue
-                self._handle_message(msg)
+                if isinstance(msg, dict):
+                    self._handle_message(msg)
         except Exception as e:
+            if self._ws is not ws:
+                return
             reason = str(e).strip() if e is not None else ""
             if not reason or reason == "None":
                 reason = self._close_reason or "connection closed"
@@ -893,15 +983,41 @@ class AgentBridge:
                 else:
                     self._emit(f"[ws] closed: {reason}")
         finally:
-            self._connected.clear()
-            self._turn_done.set()
+            # A delayed close from an earlier connection cannot complete a
+            # new request after reconnect.
+            if self._ws is ws:
+                self._connected.clear()
+                self._session_ready.set()
+                if not self._turn_done.is_set():
+                    self.turn_error = self._close_reason or "WebSocket closed"
+                self._turn_done.set()
 
     def _handle_message(self, msg: dict) -> None:
         mtype = str(msg.get("type") or "")
         content = msg.get("content")
         data = msg.get("data")
         payload = content if content is not None else data
-
+        sid = str(msg.get("sid") or msg.get("session_id") or "").strip()
+        if content is None and isinstance(data, dict) and "data" in data and ("sid" in data or "session_id" in data):
+            sid = sid or str(data.get("sid") or data.get("session_id") or "").strip()
+            payload = data["data"]
+        if isinstance(payload, dict):
+            sid = sid or str(payload.get("sid") or "").strip()
+            if mtype in ("info", "token_stats", "history_sync"):
+                sid = sid or str(payload.get("session_id") or "").strip()
+        if mtype == "info" and isinstance(payload, dict) and payload.get("event") == "cli_session_opened":
+            if self._session_request and payload.get("request_id") == self._session_request:
+                received = str(payload.get("session_id") or "").strip()
+                if received and (not sid or received == sid) and not payload.get("error"):
+                    self.session_id = received
+                else:
+                    self._session_error = str(payload.get("error") or "Invalid terminal session receipt")
+                self._session_ready.set()
+            return
+        if self._session_request and mtype == "error" and not sid:
+            self._session_error = _extract_text(payload) or str(msg.get("message") or "Could not open CLI session")
+            self._session_ready.set()
+            return
         if mtype in ("connected", "status", "wake", "state"):
             self._connected.set()
 
@@ -910,6 +1026,42 @@ class AgentBridge:
 
         if mtype == "connected":
             return
+        if self.require_session and not self.session_id:
+            return
+        if self._session_request or (sid and self.session_id and self.session_id != sid):
+            return
+        if self.require_session and not sid and mtype not in ("error", "info", "connected", "status", "state", "wake"):
+            # Legacy/global chat broadcasts do not identify a terminal pane.
+            return
+        if mtype in ("turn_start", "turn_elapsed", "turn_cancelled"):
+            if _payload_is_sub(payload):
+                return
+            meta = payload if isinstance(payload, dict) else {}
+            round_id = str(msg.get("round_id") or meta.get("round_id") or "")
+            started_ms = str(meta.get("started_ms") or "")
+            if mtype == "turn_start":
+                self._saw_turn_start = True
+                self._round_id = round_id
+                self._started_ms = started_ms
+                return
+            # Stop can release the sender before the runner's old end/cancel
+            # frames arrive. A round may have several distinct turn IDs.
+            if round_id and (
+                (self._round_id and self._round_id != round_id)
+                or (not self._round_id and self._last_round_id == round_id)
+            ):
+                return
+            if started_ms and (
+                (self._started_ms and self._started_ms != started_ms)
+                or (not self._started_ms and self._last_started_ms == started_ms)
+            ):
+                return
+            if mtype == "turn_cancelled":
+                if not self._turn_done.is_set():
+                    self._finish_thought_line()
+                    self.turn_error = str(meta.get("reason") or "Turn cancelled")
+                    self._turn_done.set()
+                return
 
         if mtype == "thought" and self.interactive:
             text = _extract_text(payload)
@@ -988,14 +1140,14 @@ class AgentBridge:
                     )
                 return
             self._finish_thought_line()
-            text = payload if isinstance(payload, str) else str(payload or "")
+            text = _extract_text(payload)
             if text:
                 self._streaming = True
                 self._stream_acc += text
                 self._emit_stream(text)
             return
 
-        if mtype in ("message", "response", "to_user_final", "to_user_reply"):
+        if mtype in ("message", "response", "to_user_final", "to_user_reply", "to_user_end_task"):
             # Multi-device sync (and similar) echo user text as type=message role=user.
             # Web UI checks role; CLI must too — otherwise the user's own words are
             # painted as an agent reply with a green lamp.
@@ -1023,26 +1175,30 @@ class AgentBridge:
                     self._side_thought_open.discard(key)
                 return
             self._finish_thought_line()
-            text = _extract_text(payload) or self._stream_acc
+            streamed = self._stream_acc
+            text = _extract_text(payload) or streamed
             self._stream_acc = ""
-            # Always emit one complete reply line (avoid per-token RichLog newlines)
-            if self._streaming and self.on_stream and not self.on_line:
-                self._emit_stream("\n")
+            if self._streaming and not self.on_line:
+                # The script/legacy paths already wrote the deltas to stdout.
+                # A final frame may include a tail the stream didn't deliver.
+                if text.startswith(streamed):
+                    self._emit_stream(text[len(streamed) :] + "\n")
+                else:
+                    self._emit_stream("\n")
+                    self._emit(text)
             elif text:
-                # TUI sets both on_stream + on_line: on_line flushes stream once; dedup drops reprints.
+                # TUI receives the complete final to reconcile its live card.
                 self._emit(text)
-            elif self._streaming and not self.on_line:
-                self._emit_stream("\n")
             self._streaming = False
             _print_media_refs(payload, self._emit)
-            self._turn_done.set()
+            # Intermediate messages can precede further tools. With lifecycle
+            # events, only turn_elapsed releases the next queued prompt.
+            if not self._saw_turn_start:
+                self._turn_done.set()
             return
 
-        if mtype in ("to_user_end_task", "turn_elapsed"):
+        if mtype == "turn_elapsed":
             self._finish_thought_line()
-            if self._stream_acc and not self._streaming:
-                # edge: content only in acc
-                pass
             if self._streaming and not self.on_line:
                 self._emit_stream("\n")
             self._streaming = False
@@ -1066,162 +1222,8 @@ class AgentBridge:
                 _print_propose_list(payload, self._emit)
             return
 
-        if mtype == "tool_call":
-            self._finish_thought_line()
-            name, args_preview = _tool_call_preview(payload)
-            call_id = ""
-            if isinstance(payload, dict):
-                call_id = str(payload.get("id") or payload.get("call_id") or "").strip()
-            if _payload_is_sub(payload):
-                self._side_emit(
-                    payload if isinstance(payload, dict) else {},
-                    f"⚙ {name}({args_preview})",
-                    kind="sub",
-                    fresh=True,
-                )
-                key, _t = _side_key(payload if isinstance(payload, dict) else {}, default="sub")
-                self._side_thought_open.discard(key)
-                self._side_reply_open.discard(key)
-                return
-            from opensquad.cli.tui.side_stream import is_delegate_tool, is_shell_tool
-
-            if is_delegate_tool(str(name)):
-                task = ""
-                if isinstance(payload, dict):
-                    args = payload.get("arguments") or payload.get("args") or {}
-                    if isinstance(args, dict):
-                        task = str(args.get("task") or args.get("prompt") or "")[:80]
-                    elif isinstance(args, str):
-                        task = args[:80]
-                summary = f"  ⚙ Sub-agent: {task or name} (running)  [dim]Ctrl+X live[/]"
-                if self.on_side_summary:
-                    try:
-                        self.on_side_summary(summary)
-                    except Exception:
-                        self._emit(summary)
-                else:
-                    self._emit(summary)
-                key = f"sub:{task[:40] or name}"
-                if self.on_side_chunk:
-                    try:
-                        self.on_side_chunk(key, "sub", task or str(name), f"— started {name} —\n", True)
-                    except TypeError:
-                        try:
-                            self.on_side_chunk(key, "sub", task or str(name), f"— started {name} —\n")
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
-                return
-            if is_shell_tool(str(name)):
-                self._shell_result_summarized = False
-                cmd = ""
-                if isinstance(payload, dict):
-                    args = payload.get("arguments") or payload.get("args") or {}
-                    if isinstance(args, dict):
-                        cmd = str(args.get("command") or args.get("cmd") or args.get("script") or "")[:80]
-                summary = f"  ⚙ Shell: {cmd or name} (running)  [dim]Ctrl+X live[/]"
-                if self.on_side_summary:
-                    try:
-                        self.on_side_summary(summary)
-                    except Exception:
-                        self._emit(summary)
-                else:
-                    self._emit(summary)
-                key = f"shell:{cmd[:40] or name}"
-                if self.on_side_chunk:
-                    try:
-                        self.on_side_chunk(key, "shell", cmd or str(name), f"— started {name} —\n", True)
-                    except TypeError:
-                        try:
-                            self.on_side_chunk(key, "shell", cmd or str(name), f"— started {name} —\n")
-                        except Exception:
-                            pass
-                    except Exception:
-                        pass
-                return
-            # File edit/write → OpenCode-style unified diff (from args preview)
-            if self._try_emit_file_diff(payload, phase="call"):
-                return
-            # Tag call_id so TUI can dedupe even if WS redelivers tool_result
-            if call_id:
-                self._emit(f"  ⚙ {name}#{call_id}({args_preview})")
-            else:
-                self._emit(f"  ⚙ {name}({args_preview})")
-            return
-
-        if mtype == "tool_result":
-            if _payload_is_sub(payload):
-                text = _extract_text(payload) or ""
-                if text:
-                    self._side_emit(
-                        payload if isinstance(payload, dict) else {},
-                        f"✓ {text.replace(chr(10), ' ')[:200]}\n",
-                        kind="sub",
-                        fresh=True,
-                    )
-                    key, _t = _side_key(payload if isinstance(payload, dict) else {}, default="sub")
-                    self._side_thought_open.discard(key)
-                    self._side_reply_open.discard(key)
-                return
-            text = _extract_text(payload)
-            name = ""
-            call_id = ""
-            if isinstance(payload, dict):
-                name = str(payload.get("name") or payload.get("tool") or "")
-                call_id = str(payload.get("id") or payload.get("call_id") or "").strip()
-            # Hard dedupe by call_id (desktop shows one call; WS/history may redeliver)
-            if call_id and call_id in self._tool_result_painted:
-                return
-            from opensquad.cli.tui.side_stream import is_delegate_tool, is_shell_tool
-
-            if is_delegate_tool(name) or is_shell_tool(name):
-                preview = (text or "").replace("\n", " ")[:100]
-                kind = "sub" if is_delegate_tool(name) else "shell"
-                label = "Sub-agent" if kind == "sub" else "Shell"
-                summary = f"  ✓ {label} done" + (f": {preview}" if preview else "")
-                if kind == "shell":
-                    self._shell_result_summarized = True
-                if call_id:
-                    self._tool_result_painted.add(call_id)
-                    if len(self._tool_result_painted) > 400:
-                        self._tool_result_painted.clear()
-                # Keep full body for TUI Ctrl+O expand (chat line stays compact)
-                if self.on_tool_detail:
-                    try:
-                        self.on_tool_detail(label, call_id, text or "")
-                    except Exception:
-                        pass
-                if self.on_side_summary:
-                    try:
-                        self.on_side_summary(summary)
-                    except Exception:
-                        self._emit(summary)
-                else:
-                    self._emit(summary)
-                return
-            # Prefer server diff_* on result; skip short ✓ if we already painted at call
-            if self._try_emit_file_diff(payload, phase="result"):
-                if call_id:
-                    self._tool_result_painted.add(call_id)
-                return
-            # Compact green lamp in chat; full body via on_tool_detail for ^O
-            label = (name or "tool").strip() or "tool"
-            if self.on_tool_detail:
-                try:
-                    body = text or ""
-                    if len(body) > 12000:
-                        body = body[:12000] + "…"
-                    self.on_tool_detail(label, call_id, body)
-                except Exception:
-                    pass
-            if call_id:
-                self._tool_result_painted.add(call_id)
-                if len(self._tool_result_painted) > 400:
-                    self._tool_result_painted.clear()
-                self._emit(f"  ✓ {label}#{call_id}")
-            else:
-                self._emit(f"  ✓ {label}")
+        if mtype in ("tool_call", "tool_result"):
+            self._handle_tool(payload, result=mtype == "tool_result")
             return
 
         if mtype == "plan":
@@ -1247,36 +1249,20 @@ class AgentBridge:
             return
 
         if mtype == "job_status":
-            data = payload if isinstance(payload, dict) else {}
-            if isinstance(data, dict):
-                st = str(data.get("status") or data.get("state") or "")
-                jid = str(data.get("job_id") or "")
-                if st in ("done", "completed", "failed", "stopped", "error"):
-                    key = f"job:{jid}" if jid else "shell"
-                    if self.on_side_done:
-                        try:
-                            self.on_side_done(key)
-                        except Exception:
-                            pass
-                    # tool_result already painted ✓ Shell done — skip duplicate green line
-                    if getattr(self, "_shell_result_summarized", False):
-                        return
-                    if self.on_side_summary:
-                        try:
-                            self.on_side_summary(f"  ✓ Shell {st}" + (f" ({jid[:12]})" if jid else ""))
-                            self._shell_result_summarized = True
-                        except Exception:
-                            pass
+            if isinstance(payload, dict):
+                self._handle_job_status(payload)
             return
 
         if mtype == "error":
             self._finish_thought_line()
             err = _extract_text(payload)
             if not err:
-                err = msg.get("message") or msg.get("detail") or msg.get("error")
+                err = str(msg.get("message") or msg.get("detail") or msg.get("error") or "")
             if not err and payload is not None:
                 err = str(payload)
-            self._emit(f"[error] {err or 'unknown error'}")
+            self.turn_error = str(err or "unknown error")
+            if self.interactive:
+                self._emit(f"[error] {self.turn_error}")
             self._turn_done.set()
             return
 
@@ -1346,12 +1332,8 @@ class AgentBridge:
                         self.on_side_done(key)
                     except Exception:
                         pass
-                text = str(data.get("text") or data.get("result") or "")[:120]
-                if self.on_side_summary:
-                    try:
-                        self.on_side_summary("  ✓ Sub-agent done" + (f": {text}" if text else ""))
-                    except Exception:
-                        pass
+                # The corresponding delegate_task tool_result owns the chat
+                # row. A side-stream lifecycle notice must not close another call.
             return
 
         if mtype == "history_sync":
@@ -1378,6 +1360,100 @@ class AgentBridge:
                 except Exception:
                     pass
             return
+
+    def _publish_tool(self, event: ToolEvent) -> None:
+        if self.on_tool_event:
+            try:
+                self.on_tool_event(event)
+                return
+            except Exception:
+                pass
+        if self.interactive:
+            self._emit(event.plain())
+        else:
+            print(event.plain(), file=sys.stderr)
+
+    def _mark_tool_done(self, call_id: str) -> None:
+        if call_id:
+            self._tool_result_painted[call_id] = None
+            if len(self._tool_result_painted) > 512:
+                self._tool_result_painted.pop(next(iter(self._tool_result_painted)))
+
+    def _handle_tool(self, payload: Any, *, result: bool) -> None:
+        from opensquad.cli.tui.tool_feedback import tool_event
+
+        if not result:
+            self._finish_thought_line()
+        data = payload if isinstance(payload, dict) else {}
+        event = tool_event(payload, result=result)
+        if _payload_is_sub(payload):
+            preview = event.plain().strip()
+            if result and not event.summary:
+                preview += " " + " ".join(event.detail.split())[:200]
+            self._side_emit(data, preview + "\n", kind="sub", fresh=True)
+            key, _ = _side_key(data)
+            self._side_thought_open.discard(key)
+            self._side_reply_open.discard(key)
+            return
+
+        cid = event.call_id
+        if cid and result:
+            if cid in self._tool_result_painted:
+                return
+            self._mark_tool_done(cid)
+            call = self._tool_calls.pop(cid, None)
+            if call:
+                if event.name == "tool":
+                    event = tool_event({**data, "name": call.name}, result=True)
+                event = replace(event, arguments=call.arguments or event.arguments, target=call.target or event.target)
+            job = self._job_reports.pop(cid, None)
+            if job and (event.state == "done" or job.state == "stopped"):
+                event = replace(event, state=job.state, summary=job.summary or event.summary)
+        elif cid:
+            if cid in self._turn_calls_seen:
+                return
+            self._turn_calls_seen.add(cid)
+            self._tool_result_painted.pop(cid, None)
+            self._tool_calls[cid] = event
+
+        if event.channel:
+            side = {"call_id": cid, "label": event.target or event.name}
+            key, _ = _side_key(side, default=event.channel)
+            if not result:
+                self._side_emit(side, event.plain().strip() + "\n", kind=event.channel, fresh=True)
+            elif self.on_side_done:
+                self.on_side_done(key)
+
+        self._publish_tool(event)
+        # A diff preview never stands in for the actual outcome of a write.
+        if self.interactive and (not result or event.state == "done"):
+            self._try_emit_file_diff(payload, phase="result" if result else "call")
+
+    def _handle_job_status(self, data: dict) -> None:
+        from opensquad.cli.tui.tool_feedback import tool_event
+
+        state = str(data.get("status") or data.get("state") or "").lower()
+        if state not in ("done", "completed", "failed", "stopped", "error", "aborted", "cancelled", "timeout"):
+            return
+        key, _ = _side_key(data, default="shell")
+        if self.on_side_done:
+            self.on_side_done(key)
+        cid = str(data.get("call_id") or "").strip()
+        jid = str(data.get("job_id") or "").strip()
+        if cid in self._tool_calls and not jid:
+            # Synchronous shell sends job_status before tool_result. Keep its
+            # exit code and wait for the result body before finalizing the row.
+            self._job_reports[cid] = tool_event({**data, "name": "Shell"}, result=True)
+            return
+        if not jid:
+            return
+        job_key = f"job:{jid}"
+        if job_key in self._tool_result_painted:
+            return
+        self._mark_tool_done(job_key)
+        self._publish_tool(
+            tool_event({**data, "id": job_key, "name": "Shell", "args": {"description": jid[:12]}}, result=True)
+        )
 
     def _side_emit(self, payload: dict, text: str, *, kind: str, fresh: bool = False) -> None:
         key, title = _side_key(payload if isinstance(payload, dict) else {}, default=kind)
@@ -1461,15 +1537,3 @@ def _print_propose_list(payload: Any, emit=print) -> None:
             label = str(opt)
         emit(f"  [{i}] {label}")
     emit("  → reply with number, or /choose <id> <value>")
-
-
-def _tool_call_preview(payload: Any) -> tuple[str, str]:
-    if not isinstance(payload, dict):
-        return ("?", str(payload)[:80])
-    name = payload.get("name") or payload.get("tool") or payload.get("tool_name") or "?"
-    args = payload.get("arguments") or payload.get("args") or payload.get("input") or {}
-    if isinstance(args, str):
-        preview = args[:80]
-    else:
-        preview = json.dumps(args, ensure_ascii=False)[:80]
-    return str(name), preview

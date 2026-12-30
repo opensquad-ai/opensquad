@@ -53,7 +53,7 @@ agents/
     "is_video": false,                    // 是否支持视频输入
     "_card": "GPT-4",                     // 显示名称（前端用）
     "tool_call_mode": "auto",             // 工具调用模式：auto | native | xml
-    "tool_filter": "high"                 // 工具过滤级别：high (97) | all (124) | baseline (57)
+    "tool_filter": "high"                 // 工具候选范围可选 high、all、baseline 或命名空间数组
   },
 
   // === 工具配置 ===
@@ -95,7 +95,9 @@ agents/
 
   // === 其他配置 ===
   "prompt": {
-    "role": "role.md"                     // 角色文件路径
+    "role": "role.md",                    // 角色文件路径
+    "compact": true,                      // 使用精简的内置模板
+    "select_tools": true                  // 按任务加载工具说明
   },
   "default_wake_mode": "strict",          // 唤醒模式：strict | relaxed
   "mcp": {
@@ -119,7 +121,13 @@ agents/
 
 ### 1.3 role.md 结构
 
-`role.md` 是 Agent 的"人格设定"，在每次对话时注入系统提示。
+`role.md` 定义智能体的角色和职责。内置模板在智能体启动时读入角色文件。每个会话在首次请求时生成系统提示，此后保持一致。压缩产生新摘要时会重新组装系统提示。更换角色或模板后，重新启动对应智能体并新建对话即可验证。
+
+当前项目目录、Plan/Build 模式、目标、召回记忆、MCP 状态和按需指南随本轮消息传递。`before_input` 钩子适合提供每轮变化的内容。`on_before_prompt` 在组装系统提示时运行。
+
+默认先按 `model.tool_filter` 和当前模式确定候选范围，再根据任务提供相关工具。用“继续”可沿用上轮的工具。缺少某项能力时，智能体可用 `help.get_tool_help` 查询候选命名空间，并在同一任务中继续调用。自定义允许列表排除 `help` 时会保留整个允许列表中的业务工具。工具选择只控制发送给模型的说明，执行仍受原有权限限制。
+
+如需排查兼容性问题，将 `prompt.select_tools` 设为 `false` 可在精简模板中关闭按任务筛选。将 `prompt.compact` 设为 `false` 可使用旧模板。显式设置的 `prompt.base` 文件优先于内置模板。
 
 ```markdown
 # Role: Agent 名称
