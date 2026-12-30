@@ -28,10 +28,12 @@ def truncate_result_text(text: str, max_len: int | None) -> str:
     """
     if max_len is None or max_len <= 0 or len(text) <= max_len:
         return text
-    if max_len >= 50000:
-        return text[:25000] + "...[truncated]..." + text[-10000:]
-    else:
-        return text[:1000] + "...[truncated]..." + text[-500:]
+    marker = "...[truncated]..."
+    if max_len <= len(marker):
+        return text[:max_len]
+    room = max_len - len(marker)
+    tail = min(10000, room // 3)
+    return text[: min(25000, room - tail)] + marker + (text[-tail:] if tail else "")
 
 
 def get_tool_output_max_chars(config_path: str) -> int:
@@ -139,7 +141,102 @@ def is_failure_result(result: Any) -> bool:
     return isinstance(status, str) and status.strip().lower() in _FAILURE_STATUSES
 
 
-def format_result_for_llm(result: Any) -> str:
+def _board_digest(result: dict[str, Any]) -> str | None:
+    """An index of oversized boards for model history. Preserve the original result for the UI."""
+    if result.get("status") != "success" or result.get("detail") or result.get("debug"):
+        return None
+    rows = result.get("items")
+    if isinstance(result.get("zones"), dict):
+        rows = [row for zone in result["zones"].values() for row in zone]
+    if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
+        return None
+    # A structured assignment is repeated as markdown, extra.subtasks and top-level
+    # subtasks in the UI payload. Send one representation even on a small board.
+    structured = any(isinstance(r.get("extra"), dict) and r["extra"].get("structured") for r in rows)
+    if not structured and len(rows) < 6 and len(str(rows)) <= 6000:
+        return None
+
+    def priority(row):
+        kind = row.get("item_type")
+        state = row.get("status")
+        if kind == "approval" and not row.get("superseded") and state in ("pending", "rejected"):
+            return 0
+        if kind == "task" and state in ("failed", "blocked"):
+            return 1
+        if kind == "task" and state != "done":
+            return 2
+        return {"requirement": 3, "plan": 3, "task": 4, "approval": 4}.get(kind, 5)
+
+    cid = result.get("collab_id") or rows[0].get("collab_id")
+    header = {
+        "status": "success",
+        "collab_id": cid,
+        "total": result.get("total", len(rows)),
+        "hint": "Index only. Read full text via board_list(collab_id, item_id=...). For history use item_type, offset, limit.",
+    }
+    if "closeout" in result:
+        header["closeout"] = result["closeout"]
+    selected = []
+    budget = 8000
+    for row in sorted(rows, key=priority):
+        entry = {
+            k: row[k]
+            for k in ("id", "item_key", "item_type", "agent_id", "status", "progress", "updated_at")
+            if row.get(k) is not None
+        }
+        entry["title"] = str(row.get("title") or "")[:120]
+        extra = row.get("extra") or {}
+        if row.get("superseded"):
+            entry["status"] = "superseded"
+        if isinstance(extra, dict) and extra.get("structured") and extra.get("subtasks"):
+            for key in ("file_scope", "description", "acceptance_criteria", "dependencies", "deadline"):
+                if extra.get(key):
+                    entry[key] = str(extra[key])[:360]
+            entry["subtasks"] = [
+                {
+                    "id": s.get("id"),
+                    "title": str(s.get("title") or "")[:100],
+                    "status": s.get("status"),
+                    "progress": s.get("progress"),
+                    **({"note": str(s["note"])[:180]} if s.get("note") else {}),
+                    **(
+                        {"description": str(s["description"])[:200]}
+                        if s.get("description") and s.get("status") != "done"
+                        else {}
+                    ),
+                }
+                for s in extra["subtasks"]
+                if isinstance(s, dict)
+            ]
+        else:
+            entry["preview"] = str(row.get("content") or "")[: 480 if row.get("item_type") != "discussion" else 130]
+            if row.get("item_type") == "approval" and isinstance(extra, dict):
+                approval = extra.get("approval") or {}
+                entry["step"] = approval.get("step")
+                if approval.get("resolve_note"):
+                    entry["resolve_note"] = str(approval["resolve_note"])[:300]
+        line = json.dumps(entry, ensure_ascii=False, separators=(",", ":"))
+        if len(line) > budget:
+            if budget < 500:
+                break
+            # An oversized task is exactly where an unresolved subtask can be buried.
+            short = {k: entry[k] for k in ("id", "item_key", "agent_id", "status", "title") if k in entry}
+            short["omitted"] = True
+            for step in sorted(entry.get("subtasks", ()), key=lambda s: s["status"] not in ("blocked", "failed")):
+                if step["status"] == "done":
+                    continue
+                short.setdefault("open", []).append(step)
+                if len(json.dumps(short, ensure_ascii=False)) > budget:
+                    short["open"].pop()
+                    break
+            line = json.dumps(short, ensure_ascii=False)
+        selected.append(line)
+        budget -= len(line) + 1
+    header["shown"] = len(selected)
+    return "\n".join([json.dumps(header, ensure_ascii=False), *selected])
+
+
+def format_result_for_llm(result: Any, *, tool_name: str = "") -> str:
     """Render a tool result as the text the model actually receives.
 
     A dict whose ``message`` reads as a human summary stays headline-first, but
@@ -149,10 +246,52 @@ def format_result_for_llm(result: Any) -> str:
     """
     if not isinstance(result, dict):
         return str(result) if result else "(empty result)"
+    if result.get("__mcp_multimodal__"):
+        return str(result.get("text") or "(tool image)")
+    name = tool_name.replace("__", ".")
+    if name == "collaboration.post_task_message" and result.get("status") == "success":
+        # Routine receipts need the id and delivery issues, never the full attachment metadata.
+        receipt = {
+            k: result[k]
+            for k in ("item_id", "notified", "unconfirmed", "unresolved_mentions", "warning", "reused")
+            if result.get(k)
+        }
+        if result.get("hint") and result["hint"] != "Posted in the task window.":
+            receipt["hint"] = result["hint"]
+        return "Posted " + json.dumps(receipt, ensure_ascii=False, separators=(",", ":"))
+    if name in {
+        "collaboration.board_list",
+        "collaboration.board_list_my_tasks",
+        "collaboration.board_list_tasks",
+        "collaboration.board_view",
+    }:
+        compact = _board_digest(result)
+        if compact:
+            return compact
     message = result.get("message")
     if not (isinstance(message, str) and message.strip()):
         return str(result) if result else "(empty result)"
     details: list[str] = []
+    # A human-facing headline cannot stand in for a collaboration receipt.
+    # Return just the routing and progress fields, not the full task payload.
+    if "collab_id" in result or "approval_id" in result or "subtask_ids" in result:
+        for key in (
+            "status",
+            "collab_id",
+            "approval_id",
+            "members",
+            "invitation",
+            "delivery",
+            "assigned_to",
+            "item_key",
+            "subtask_ids",
+            "subtask_id",
+            "overall_status",
+            "overall_progress",
+            "reused",
+        ):
+            if key in result:
+                details.append(f"[{key}] {result[key]}")
     for key in _RESULT_DETAIL_KEYS:
         if key not in result:
             continue
@@ -163,6 +302,51 @@ def format_result_for_llm(result: Any) -> str:
     if not details:
         return message
     return message + "\n" + "\n".join(details)
+
+
+def result_for_ui(result: Any, text: str, max_len: int | None) -> tuple[str, dict]:
+    """Keep machine-readable outcomes separate from potentially truncated model text.
+
+    Model history may contain a human summary or the Python repr of a dict.
+    Neither is a reliable source of status or exit codes for UI clients.
+    Never forward the raw object, e.g. screenshot bytes or tool internals.
+    """
+    if not isinstance(result, dict) or result.get("__mcp_multimodal__"):
+        return text, {}
+    outcome: dict[str, str | int | bool] = {}
+    for key in (
+        "status",
+        "state",
+        "reason",
+        "code",
+        "ok",
+        "success",
+        "timed_out",
+        "aborted",
+        "is_error",
+        "isError",
+        "return_code",
+        "exit_code",
+        "returncode",
+        "exitCode",
+    ):
+        value = result.get(key)
+        if isinstance(value, (str, bool, int)):
+            outcome[key] = value[:96] if isinstance(value, str) else value
+    if result.get("error"):
+        outcome["is_error"] = True
+
+    # If the whole dict was already included, send it as valid JSON so
+    # clients can extract multiline output. Preserve summaries and limits.
+    if outcome and not result.get("message") and text == str(result):
+        try:
+            encoded = json.dumps(result, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError, RecursionError):
+            pass
+        else:
+            if not max_len or max_len <= 0 or len(encoded) <= max_len:
+                text = encoded
+    return text, outcome
 
 
 # ---------------------------------------------------------------------------

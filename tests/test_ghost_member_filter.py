@@ -24,7 +24,8 @@ def test_pending_members_returns_records_not_ids():
 
 def test_the_filter_takes_the_id_from_the_record():
     text = TOOL.read_text(encoding="utf-8")
-    block = text[text.index("def _member_id(") : text.index("if pending:")]
+    start = text.index("def _member_id(", text.index("def assign_task("))
+    block = text[start : text.index("if pending:", start)]
 
     assert "def _member_id(" in block, "the id must be extracted, not the record tested"
     assert "_usable_member(_member_id(m))" in block

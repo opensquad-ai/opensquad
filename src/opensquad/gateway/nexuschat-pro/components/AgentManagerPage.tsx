@@ -1669,7 +1669,10 @@ export const AgentManagerPage: React.FC<AgentManagerPageProps> = ({ onBack, onCh
         <div className="fixed inset-0 z-50 flex">
           <div className="flex-1 bg-black/30 backdrop-blur-sm" onClick={closeDetail} />
 
-          <div className="w-full max-w-lg bg-panel border-l border-border h-full flex flex-col shadow-2xl">
+          {/* `fixed inset-0` escapes the settings shell's safe-area padding, and
+              this panel is fullscreen below md — without the inset its header
+              (and the ✕) sits under the status bar. */}
+          <div className="w-full max-w-lg bg-panel border-l border-border h-full flex flex-col shadow-2xl mobile-safe-shell">
             {/* 面板头 */}
             <div className="p-4 border-b border-border flex justify-between items-center shrink-0">
               <div className="flex items-center gap-2">

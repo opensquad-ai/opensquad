@@ -1,12 +1,12 @@
+import { compareMessages, groupMessage, mergeGroupPage, sameMessage } from './utils/groupMessages';
 import React, { useState, useEffect, useRef, useCallback, useMemo, Suspense } from 'react';
 
-import { MessageSquare, Sun, Moon, X, Camera, Save, LogOut, KanbanSquare, LayoutGrid } from 'lucide-react';
+import { Sun, Moon, X, Camera, Save, LogOut, KanbanSquare, LayoutGrid } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { WorkspaceLandscape } from './components/WorkspaceLandscape';
 import { ContactsRail } from './components/ContactsRail';
-import { DirectChatWindow } from './components/DirectChatWindow';
-import { ChatDetailDrawer } from './components/ai-chat/ChatDetailDrawer';
-import { ChatWindow } from './components/ChatWindow';
-import { RightPanel } from './components/RightPanel';
+import type { UiMode } from './components/ai-chat/UiModeSwitch';
+import { workspaceAgentId } from './utils/agentStatus';
 import { AuthScreen } from './components/AuthScreen';
 import { LanguageSelectScreen } from './components/LanguageSelectScreen';
 import { OnboardingTour } from './components/onboarding/OnboardingTour';
@@ -17,7 +17,8 @@ import { UpdateNotification } from './components/UpdateNotification';
 import { UpdateChangelogDialog } from './components/UpdateChangelogDialog';
 import { SoftOverlay } from './components/SoftOverlay';
 import { ChatState, Message, MessageType, Attachment, Group, User } from './types';
-import { authAPI, userAPI, groupAPI, messageAPI, uploadAPI, getAuthToken, directMessageAPI, adminAPI } from './services/api';
+import { loadAgentImDirectory } from './utils/agentImDirectory';
+import { authAPI, userAPI, groupAPI, messageAPI, uploadAPI, getAuthToken, directMessageAPI, adminAPI, type AdminAgent } from './services/api';
 import { preloadSystemConfig } from './services/configCache';
 import { wsService } from './services/websocket';
 import {
@@ -30,6 +31,7 @@ import {
 } from './services/desktopUpdateOverlay';
 import { useDesktopUpdate } from './hooks/useDesktopUpdate';
 import { getActiveAgentWorkCount } from './utils/agentActivity';
+import { desktopUpdateCapabilities } from './utils/desktopUpdateCapability';
 import { getUpdatePrefs, loadUpdatePrefs } from './services/updatePrefs';
 import { AvatarImg } from './components/AvatarImg';
 import { OpenSquadLoader } from './components/OpenSquadLoader';
@@ -68,6 +70,10 @@ type RegistrationStatus = 'unknown' | 'required' | 'closed' | 'error';
 const BACKGROUND_GROUP_MESSAGE_CAP = 50;
 
 // 路由级懒加载页面组件
+const DirectChatWindow = React.lazy(() => import('./components/DirectChatWindow').then(m => ({ default: m.DirectChatWindow })));
+const ChatDetailDrawer = React.lazy(() => import('./components/ai-chat/ChatDetailDrawer').then(m => ({ default: m.ChatDetailDrawer })));
+const ChatWindow = React.lazy(() => import('./components/ChatWindow').then(m => ({ default: m.ChatWindow })));
+const RightPanel = React.lazy(() => import('./components/RightPanel').then(m => ({ default: m.RightPanel })));
 const AIChatPage = React.lazy(() => import('./components/AIChatPage').then(m => ({ default: m.AIChatPage })));
 // The agent chat stays mounted (hidden) when the user is on the group chat view,
 // so it re-renders on *every* App state change unless we memoise it. It has no
@@ -80,66 +86,13 @@ const CollabTaskWindow = React.lazy(() => import('./components/CollabTaskWindow'
 const WindowCardWindow = React.lazy(() => import('./components/WindowCardWindow').then(m => ({ default: m.WindowCardWindow })));
 const SystemConfigPage = React.lazy(() => import('./components/SystemConfigPage').then(m => ({ default: m.SystemConfigPage })));
 
-/**
- * Shallow-structural comparison of two Message objects.
- *
- * Why it exists: `React.memo(MessageRow)` can only skip a row when the Message
- * object is the *same reference*. Re-fetching a group's messages rebuilds every
- * object, so a plain switch re-rendered the whole list even when nothing had
- * changed. Comparing first lets us keep the old object and skip the render.
- */
-function sameMessage(a: Message, b: Message): boolean {
-  if (a === b) return true;
-  if (
-    a.id !== b.id ||
-    a.senderId !== b.senderId ||
-    a.content !== b.content ||
-    a.timestamp !== b.timestamp ||
-    a.type !== b.type ||
-    a.status !== b.status ||
-    a.replyToId !== b.replyToId ||
-    a.isPinned !== b.isPinned ||
-    a.isEdited !== b.isEdited ||
-    a.isDeleted !== b.isDeleted ||
-    a.canUndo !== b.canUndo ||
-    a.deletedAt !== b.deletedAt
-  ) {
-    return false;
-  }
-
-  const aMentions = a.mentions;
-  const bMentions = b.mentions;
-  if ((aMentions?.length ?? 0) !== (bMentions?.length ?? 0)) return false;
-  if (aMentions && bMentions && aMentions.some((x, i) => x !== bMentions[i])) return false;
-
-  const aAtt = a.attachments;
-  const bAtt = b.attachments;
-  if ((aAtt?.length ?? 0) !== (bAtt?.length ?? 0)) return false;
-  if (aAtt && bAtt) {
-    for (let i = 0; i < aAtt.length; i++) {
-      const x = aAtt[i];
-      const y = bAtt[i];
-      if (
-        x.id !== y.id ||
-        x.name !== y.name ||
-        x.size !== y.size ||
-        x.url !== y.url ||
-        x.type !== y.type ||
-        x.duration !== y.duration
-      ) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
 const App: React.FC = () => {
   const { t, i18n } = useTranslation();
   const [currentView, setCurrentView] = useState<string>(() => {
     const saved = localStorage.getItem('nexus_view') as any;
     // 兼容旧值 'agent' → 重定向到 'admin'
     if (saved === 'agent') return 'admin';
+    if (saved === 'ai-chat' && !localStorage.getItem('nexus_selected_agent')?.trim()) return 'chat';
     // 应用类页面改为弹窗，刷新时不要把主视图卡在全屏管理页
     if (saved && isSettingsAppView(saved)) return 'chat';
     return saved || 'chat';
@@ -166,24 +119,22 @@ const App: React.FC = () => {
   const [dmDetailOpen, setDmDetailOpen] = useState(false);
   /** 该 agent 的项目根，供抽屉的文件树用（会话/agent 的工作目录）。 */
   const [dmRootPath, setDmRootPath] = useState('');
-  /** agent_id → IM 显示名，来自默认协作群成员（含全部 @ai agent）。 */
-  const agentImNamesRef = useRef<Record<string, string>>({});
-  const agentImAvatarsRef = useRef<Record<string, string | null>>({});
 
   const resolveDmContact = useCallback(
     async (agentId: string, dirName: string, status: string) => {
       const label = agentId;
       try {
-        if (Object.keys(agentImNamesRef.current).length === 0) {
-          const g = await groupAPI.getGroup('g-default');
-          for (const m of g.members || []) {
-            if (m.is_agent && m.agent_id) {
-              agentImNamesRef.current[m.agent_id] = m.name;
-              agentImAvatarsRef.current[m.agent_id] = m.avatar ?? null;
-            }
-          }
+        // The IM account only exists as a group-member row, and an agent can be
+        // in ANY group: `g-default` alone answered 「还没有 IM 账号」 for every
+        // agent that only lives in a project group (reported for game_qa-001).
+        let directory = await loadAgentImDirectory();
+        let entry = directory[agentId];
+        if (!entry) {
+          // Just added to a group? Re-read once before claiming there is none.
+          directory = await loadAgentImDirectory({ force: true });
+          entry = directory[agentId];
         }
-        const name = agentImNamesRef.current[agentId];
+        const name = entry?.name || '';
         if (!name) {
           alert(t('aiChat.chat.dmNoAccount', { agent: label, defaultValue: label }));
           return;
@@ -192,7 +143,7 @@ const App: React.FC = () => {
         setDmContact({
           name,
           label: name,
-          avatar: agentImAvatarsRef.current[agentId] ?? null,
+          avatar: entry.avatar ?? null,
           agentId,
           dirName,
           status,
@@ -212,34 +163,34 @@ const App: React.FC = () => {
     [t],
   );
 
+  const showAgentChat = useCallback((id: string) => {
+    if (!id) {
+      setCurrentView('admin');
+      return;
+    }
+    // Hidden copies would keep receiving WebSocket and timeline events.
+    setOpenAgentChats([id]);
+    setSelectedAgentId(id);
+    setCurrentView('ai-chat');
+  }, []);
+
   const openAgentChat = useCallback((agentId: string) => {
     const raw = (agentId || '').trim();
     if (!raw) return;
-    // Prefer canonical config agent_id (agent305-001) over dir_name (agent305).
-    // localStorage may still hold a folder alias from older builds.
     void adminAPI.getAgents().then((res) => {
-      const found = (res.agents || []).find(
-        (a) => a.agent_id === raw || a.dir_name === raw,
-      );
-      const canonical = (found?.agent_id || raw).trim();
-      setOpenAgentChats((prev) => {
-        const deduped = prev.filter((id) => id !== canonical && id !== raw);
-        const updated = [...deduped, canonical];
-        // One mounted Agent Web at a time: hidden copies still run WS + timeline.
-        return updated.slice(-1);
-      });
-      setSelectedAgentId(canonical);
-      setCurrentView('ai-chat');
-    }).catch(() => {
-      setOpenAgentChats((prev) => {
-        const deduped = prev.filter((id) => id !== raw);
-        const updated = [...deduped, raw];
-        return updated.slice(-1);
-      });
-      setSelectedAgentId(raw);
-      setCurrentView('ai-chat');
-    });
-  }, []);
+      const found = (res.agents || []).find((a) => a.agent_id === raw || a.dir_name === raw);
+      showAgentChat((found?.agent_id || raw).trim());
+    }).catch(() => showAgentChat(raw));
+  }, [showAgentChat]);
+
+  const enterWorkspace = (agents: AdminAgent[], mode?: UiMode) => {
+    if (mode) {
+      // On first use AIChatPage has not mounted to hear the switch event.
+      try { localStorage.setItem('ai_chat_ui_mode', mode); } catch {}
+      window.dispatchEvent(new CustomEvent('opensquad-chat-ui-request', { detail: { uiMode: mode } }));
+    }
+    showAgentChat(workspaceAgentId(agents, dmContact?.agentId || selectedAgentId));
+  };
 
   // 懒挂载缓存：首次访问某 view 后，永远保持其组件在 DOM 中（只隐藏不卸载）
     // 初始化时只挂载当前 view，避免 F5 刷新时 sessionStorage 旧缓存导致
@@ -374,6 +325,7 @@ const App: React.FC = () => {
   // Settings Modal State
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isCollabBoardOpen, setIsCollabBoardOpen] = useState(false);
+  const [boardEditing, setBoardEditing] = useState(false);
   // Single-task collaboration window, opened from a [[COLLAB_TASK]] card in
   // group chat or in a DM (both dispatch `openCollabTask`).
   const [openCollabTaskId, setOpenCollabTaskId] = useState<string | null>(null);
@@ -423,7 +375,12 @@ const App: React.FC = () => {
   // 由用户点「后台下载」；下载在后台进行，不阻塞使用。安装由用户在下载完成后
   // 主动确认（安装前会提醒正在运行的 Agent 任务，但不强制拦截）。
   // 已处理过的版本在会话内去重（ref），避免 1h 轮询重复弹窗。
-  const { startBackgroundDownload, installNow } = useDesktopUpdate();
+  const { startBackgroundDownload, installNow, downloadAndInstall } = useDesktopUpdate();
+  // Shells before 0.9.0 have no background-download IPC: the offer hands off to
+  // the one combined action they do implement (download, install, quit).
+  const downloadAction = desktopUpdateCapabilities().backgroundDownload
+    ? startBackgroundDownload
+    : downloadAndInstall;
   const [updateOverlay, setUpdateOverlay] = useState<DesktopUpdateOverlayState | null>(null);
   useEffect(() => subscribeDesktopUpdateOverlay(setUpdateOverlay), []);
 
@@ -543,18 +500,8 @@ const App: React.FC = () => {
       let changed = false;
       for (const gid of groupIds) {
         const existing = nextMessages[gid] || [];
-        const knownIds = new Set(existing.map(m => m.id));
-        // Intra-batch dedupe: a duplicate socket delivery (or server double-send)
-        // lands all copies inside ONE animation-frame batch; filtering only
-        // against `existing` would let them all through and render N bubbles.
-        const incoming: Message[] = [];
-        for (const m of batch[gid]) {
-          if (knownIds.has(m.id)) continue;
-          knownIds.add(m.id);
-          incoming.push(m);
-        }
-        if (incoming.length > 0) {
-          let merged = [...existing, ...incoming];
+        let merged = mergeGroupPage(existing, batch[gid]);
+        if (merged !== existing) {
           // Background groups: keep only the newest page-worth of messages.
           // The full list is only needed while the group is open (older pages
           // re-fetch via prepend / messages-around); letting every visited
@@ -745,28 +692,7 @@ const App: React.FC = () => {
     const promise = (async () => {
       try {
         const messages = await messageAPI.getMessages(groupId, undefined, 20);
-        const formattedMessages: Message[] = messages.map(m => ({
-          id: m.id,
-          senderId: m.sender_id,
-          content: m.content,
-          timestamp: parseTimestampMs(m.timestamp),
-          type: m.type as MessageType,
-          attachments: m.attachments?.map(a => ({
-            id: a.id,
-            name: a.name,
-            size: a.size,
-            url: a.url,
-            type: a.type as 'image' | 'video' | 'file' | 'folder' | 'voice',
-            duration: a.duration
-          })),
-          replyToId: m.reply_to_id,
-          isPinned: m.is_pinned,
-          isEdited: m.is_edited,
-          isDeleted: m.is_deleted,
-          canUndo: m.can_undo,
-          deletedAt: m.deleted_at ? parseTimestampMs(m.deleted_at) : undefined,
-          mentions: m.mentions
-        }));
+        const formattedMessages = messages.map(groupMessage);
         setState(prev => {
           const existing = prev.messages[groupId] || [];
           const existingById = new Map(existing.map(m => [m.id, m]));
@@ -779,7 +705,7 @@ const App: React.FC = () => {
           }
           // 已有 state 中不在 HTTP 结果里的消息（WS 实时推送的新消息）保留
           for (const m of existing) if (!merged.has(m.id)) merged.set(m.id, m);
-          const combined = Array.from(merged.values()).sort((a, b) => a.timestamp - b.timestamp);
+          const combined = Array.from(merged.values()).sort(compareMessages);
 
           // 长度一致且逐位同引用 → 什么都没变，返回 prev 让 React 直接跳过这次 render。
           // 这就是"后台静默刷新"能做到零代价的原因。
@@ -865,28 +791,7 @@ const App: React.FC = () => {
     // 注册 WebSocket 消息处理器
     const unsubscribeNewMessage = wsService.on('new_message', (message) => {
       const msg = message.data;
-      const formattedMsg: Message = {
-        id: msg.id,
-        senderId: msg.sender_id,
-        content: msg.content,
-        timestamp: parseTimestampMs(msg.timestamp),
-        type: msg.type as MessageType,
-        attachments: msg.attachments?.map((a: any) => ({
-          id: a.id,
-          name: a.name,
-          size: a.size,
-          url: a.url,
-          type: a.type as 'image' | 'video' | 'file' | 'folder' | 'voice',
-          duration: a.duration
-        })),
-        replyToId: msg.reply_to_id,
-        isPinned: msg.is_pinned,
-        isEdited: msg.is_edited,
-        isDeleted: msg.is_deleted,
-        canUndo: msg.can_undo,
-        deletedAt: msg.deleted_at ? parseTimestampMs(msg.deleted_at) : undefined,
-        mentions: msg.mentions
-      };
+      const formattedMsg = groupMessage(msg);
 
       // Dedupe happens on flush, not here: just queue for the next animation frame.
       enqueueIncomingMessage(msg.group_id, formattedMsg);
@@ -1268,34 +1173,14 @@ const App: React.FC = () => {
     try {
       const response = await messageAPI.sendMessage(groupId, content, type, attachments, replyToId);
       // HTTP 响应已包含持久化消息，立即写入 state；WS 广播到达时 dedup 会跳过
-      const newMsg: Message = {
-        id: response.id,
-        senderId: response.sender_id,
-        content: response.content,
-        timestamp: parseTimestampMs(response.timestamp),
-        type: response.type as MessageType,
-        attachments: response.attachments?.map(a => ({
-          id: a.id,
-          name: a.name,
-          size: a.size,
-          url: a.url,
-          type: a.type as 'image' | 'video' | 'file' | 'folder' | 'voice',
-          duration: a.duration
-        })),
-        replyToId: response.reply_to_id,
-        isPinned: response.is_pinned,
-        isEdited: response.is_edited,
-        isDeleted: response.is_deleted,
-        canUndo: response.can_undo,
-        deletedAt: response.deleted_at ? parseTimestampMs(response.deleted_at) : undefined,
-        mentions: response.mentions,
-      };
+      const newMsg = groupMessage(response);
       setState(prev => {
         const groupMessages = prev.messages[groupId] || [];
-        if (groupMessages.some(m => m.id === newMsg.id)) return prev;
+        const merged = mergeGroupPage(groupMessages, [newMsg]);
+        if (merged === groupMessages) return prev;
         return {
           ...prev,
-          messages: { ...prev.messages, [groupId]: [...groupMessages, newMsg] }
+          messages: { ...prev.messages, [groupId]: merged }
         };
       });
     } catch (error: any) {
@@ -1582,12 +1467,19 @@ const App: React.FC = () => {
               </div>
             </div>
           )}
-          <div className={`${state.activeGroupId ? 'hidden md:flex' : 'flex'} shrink-0 h-full`}>
+          {/* 手机端两级切换（微信/QQ）：没选中会话时列表整屏；选中群或私信后
+              本栏收起、右栏接管整屏。桌面三栏不受影响。 */}
+          <div
+            className={`${
+              state.activeGroupId || dmContact ? 'hidden md:flex' : 'flex'
+            } w-full md:w-auto shrink-0 h-full`}
+          >
             <ContactsRail
               uiMode="classic"
               chatUi
               isOpen
-              activeGroupId={state.activeGroupId}
+              activeGroupId={dmContact ? null : state.activeGroupId}
+              activeAgentId={dmContact?.agentId}
               onSelectGroup={(id) => {
                 setDmContact(null);
                 setDmDetailOpen(false);
@@ -1595,14 +1487,8 @@ const App: React.FC = () => {
               }}
               onPickAgent={(agentId, dirName, status) => void resolveDmContact(agentId, dirName, status)}
               onSetGroupFolded={handleSetGroupFolded}
-              onUiModeChange={(mode) => {
-                window.dispatchEvent(new CustomEvent('opensquad-chat-ui-request', { detail: { uiMode: mode } }));
-                setCurrentView('ai-chat');
-              }}
-              onChatUiChange={(on) => {
-                // 关掉＝回 agent-web；开是当前视图本身，无需处理。
-                if (!on) setCurrentView('ai-chat');
-              }}
+              onUiModeChange={(mode, agents) => enterWorkspace(agents, mode)}
+              onChatUiChange={(on, agents) => { if (!on) enterWorkspace(agents); }}
               railActions={
                 <>
                   <button
@@ -1630,7 +1516,8 @@ const App: React.FC = () => {
               onOpenSettings={handleOpenSettings}
             />
           </div>
-          <div className={`${!state.activeGroupId && !dmContact ? 'hidden md:flex' : 'flex'} flex-1 h-full min-w-0`}>
+          <div className={`${!state.activeGroupId && !dmContact ? 'hidden md:flex' : 'flex'} relative flex-1 h-full min-w-0`}>
+            <Suspense fallback={<div className="flex-1 grid place-items-center"><OpenSquadLoader size={48} /></div>}>
             {dmContact ? (
               <>
                 <DirectChatWindow
@@ -1639,6 +1526,7 @@ const App: React.FC = () => {
                   contactLabel={dmContact.label}
                   contactAvatar={dmContact.avatar}
                   currentUser={currentUser}
+                  onBack={() => setDmContact(null)}
                   onOpenDetail={() => setDmDetailOpen(true)}
                 />
                 {dmDetailOpen ? (
@@ -1678,47 +1566,19 @@ const App: React.FC = () => {
                 onPermanentDelete={async (id) => { await messageAPI.permanentDeleteMessage(id); await loadMessages(activeGroup.id, { force: true }); }}
                 onEditMessage={async (id, content) => { await messageAPI.editMessage(id, content); await loadMessages(activeGroup.id, { force: true }); }}
                 onPinMessage={async (id) => { await messageAPI.pinMessage(id); await loadMessages(activeGroup.id, { force: true }); }}
-                onPrependMessages={async (gid, ts) => {
-                    const firstMsg = state.messages[gid]?.[0];
-                    if (!firstMsg) return 0;
-
-                    const msgs = await messageAPI.getMessages(gid, firstMsg.id, 20);
-                    if (msgs.length > 0) {
-                        const formattedMessages: Message[] = msgs.map(m => ({
-                            id: m.id,
-                            senderId: m.sender_id,
-                            content: m.content,
-                            timestamp: parseTimestampMs(m.timestamp),
-                            type: m.type as MessageType,
-                            attachments: m.attachments?.map((a: any) => ({
-                                id: a.id,
-                                name: a.name,
-                                size: a.size,
-                                url: a.url,
-                                type: a.type as 'image' | 'video' | 'file' | 'folder' | 'voice',
-                                duration: a.duration
-                            })),
-                            replyToId: m.reply_to_id,
-                            isPinned: m.is_pinned,
-                            isEdited: m.is_edited,
-                            isDeleted: m.is_deleted,
-                            canUndo: m.can_undo,
-                            deletedAt: m.deleted_at ? parseTimestampMs(m.deleted_at) : undefined,
-                            mentions: m.mentions
-                        }));
-
-                        setState(prev => ({
-                            ...prev,
-                            messages: {
-                                ...prev.messages,
-                                [gid]: [...formattedMessages, ...(prev.messages[gid] || [])]
-                            }
-                        }));
-                        return msgs.length;
-                    }
-                    return 0;
+                onPrependMessages={async (gid, anchorId) => {
+                  const page = (await messageAPI.getMessages(gid, anchorId, 20)).map(groupMessage);
+                  if (!page.length) return 0;
+                  const visibleIds = new Set((state.messages[gid] || []).map(m => m.id));
+                  setState(prev => {
+                    const current = prev.messages[gid] || [];
+                    if (!current.some(m => m.id === anchorId)) return prev;
+                    const merged = mergeGroupPage(current, page);
+                    return merged === current ? prev : { ...prev, messages: { ...prev.messages, [gid]: merged } };
+                  });
+                  return page.filter(m => !visibleIds.has(m.id)).length;
                 }}
-                 onConsumeMention={async (groupId) => {
+                onConsumeMention={async (groupId) => {
                    try {
                      await groupAPI.markAsRead(groupId);
                      // Update local state to clear mention indicator
@@ -1737,59 +1597,30 @@ const App: React.FC = () => {
                 filter={{ text: '', userId: null, dateFrom: null, dateTo: null }}
                  onBack={() => { localStorage.removeItem('nexus_active_group'); setState(prev => ({ ...prev, activeGroupId: null, isRightPanelOpen: false })); }}
                 shouldJumpToMention={shouldJumpToMention}
-                onReplaceMessages={(groupId, newMessages) => {
+                onReplaceMessages={(groupId, newMessages, anchorId) => {
                   setState(prev => ({
                     ...prev,
                     messages: {
                       ...prev.messages,
-                      [groupId]: newMessages
-                    }
-                  }));
-                }}
-                onLoadMessagesAround={async (groupId, messageId, timestamp) => {
-                  const msgs = await messageAPI.getMessagesAround(groupId, timestamp, 20, 20);
-                  const formattedMessages: Message[] = msgs.map(m => ({
-                    id: m.id,
-                    senderId: m.sender_id,
-                    content: m.content,
-                    timestamp: parseTimestampMs(m.timestamp),
-                    type: m.type as MessageType,
-                    attachments: m.attachments?.map((a: any) => ({
-                      id: a.id,
-                      name: a.name,
-                      size: a.size,
-                      url: a.url,
-                      type: a.type as 'image' | 'video' | 'file' | 'folder'
-                    })),
-                    replyToId: m.reply_to_id,
-                    isPinned: m.is_pinned,
-                    isEdited: m.is_edited,
-                    isDeleted: m.is_deleted,
-                    canUndo: m.can_undo,
-                    deletedAt: m.deleted_at ? parseTimestampMs(m.deleted_at) : undefined,
-                    mentions: m.mentions
-                  }));
-
-                  setState(prev => ({
-                    ...prev,
-                    messages: {
-                      ...prev.messages,
-                      [groupId]: formattedMessages
+                      [groupId]: anchorId
+                        ? ((prev.messages[groupId] || []).some(m => m.id === anchorId)
+                          ? mergeGroupPage(prev.messages[groupId], newMessages) : prev.messages[groupId])
+                        : newMessages
                     }
                   }));
                 }}
                 isMessagesLoading={isMessagesLoading}
               />
             ) : (
-              <div className="flex-1 flex flex-col items-center justify-center bg-bgLight text-center p-8">
-                <div className="w-20 h-20 bg-primary/10 rounded-full flex items-center justify-center mb-6">
-                  <MessageSquare className="text-primary" size={40} />
-                </div>
-                <h3 className="text-xl font-bold text-textMain mb-2">{t('chat.welcome')}</h3>
-                <p className="text-textMuted max-w-sm">{t('chat.selectGroup')}</p>
+              <div className="os-contacts-empty bg-panel flex flex-1 flex-col items-center justify-center text-center p-8 rounded-xl border border-border/70">
+                <WorkspaceLandscape className="os-panorama w-full max-w-[480px] text-primary" />
+                <h2 className="text-2xl font-semibold tracking-tight text-textMain mt-3">{t('chat.welcome')}</h2>
+                <p className="text-[14px] text-textMuted mt-2">{t('chat.workspaceWelcome')}</p>
               </div>
             )}
+            </Suspense>
           </div>
+          <Suspense fallback={null}>
           {/* Desktop: side panel */}
           {state.isRightPanelOpen && activeGroup && (
               <div className="w-80 h-full border-l border-border shrink-0 hidden lg:block">
@@ -1826,6 +1657,7 @@ const App: React.FC = () => {
                   />
               </div>
           )}
+          </Suspense>
       </div>
 
       {/* === Agent Manager View（业务全屏；设置「应用」项改为弹窗） === */}
@@ -1849,6 +1681,7 @@ const App: React.FC = () => {
           <div
             key={agentId}
             className="flex-1 min-w-0 h-full overflow-hidden"
+            aria-hidden={currentView !== 'ai-chat' || selectedAgentId !== agentId}
             style={{ display: currentView === 'ai-chat' && selectedAgentId === agentId ? 'flex' : 'none', flexDirection: 'column' }}
           >
             <Suspense fallback={
@@ -1949,16 +1782,19 @@ const App: React.FC = () => {
       <SoftOverlay
         open={isCollabBoardOpen}
         onBackdrop={() => setIsCollabBoardOpen(false)}
+        dismissDisabled={boardEditing}
         zClass="z-[110]"
-        panelClassName="w-full max-w-6xl h-[min(88vh,900px)]"
+        className="!p-0 md:!p-5"
+        panelClassName="h-full w-full md:max-h-[960px] md:max-w-[1540px]"
       >
-        <div className="os-modal-shell flex h-full w-full flex-col overflow-hidden">
+        <div className="os-modal-shell mobile-safe-shell flex h-full w-full flex-col overflow-hidden max-md:!rounded-none">
           <Suspense
             fallback={
               <div className="flex flex-1 items-center justify-center text-textMuted"><OpenSquadLoader size={72} /></div>
             }
           >
-            <CollabBoardPage onBack={() => setIsCollabBoardOpen(false)} />
+            <CollabBoardPage onBack={() => setIsCollabBoardOpen(false)} onDetails={setOpenCollabTaskId}
+              onEditing={setBoardEditing} paused={!!openCollabTaskId} />
           </Suspense>
         </div>
       </SoftOverlay>
@@ -1966,8 +1802,9 @@ const App: React.FC = () => {
       <SoftOverlay
         open={!!openCollabTaskId}
         onBackdrop={() => setOpenCollabTaskId(null)}
-        zClass="z-[110]"
-        panelClassName="w-full max-w-5xl h-[min(88vh,900px)]"
+        zClass="z-[120]"
+        className="!p-0 md:!p-4"
+        panelClassName="w-full max-w-5xl h-full md:h-[min(90vh,900px)]"
       >
         <div className="os-modal-shell flex h-full w-full flex-col overflow-hidden">
           <Suspense
@@ -2011,7 +1848,7 @@ const App: React.FC = () => {
 
       <DesktopUpdateOverlay />
       <UpdateNotification
-        onDownloadBackground={startBackgroundDownload}
+        onDownload={downloadAction}
         onInstallNow={installNow}
         onOpenChangelog={openDesktopUpdateChangelog}
         onDismiss={dismissDesktopUpdateOverlay}
@@ -2022,7 +1859,7 @@ const App: React.FC = () => {
           releaseNotes={updateOverlay.releaseNotes}
           releaseUrl={updateOverlay.releaseUrl}
           isBeta={updateOverlay.isBeta}
-          onDownloadBackground={startBackgroundDownload}
+          onDownload={downloadAction}
           onLater={closeDesktopUpdateChangelog}
         />
       )}

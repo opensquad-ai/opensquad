@@ -23,6 +23,9 @@ export type ContentTabKind =
   | 'file'
   | 'scheduled-tasks'
   | 'tasks'
+  // Operator scratchpad. The id carries the scope: "notes:user",
+  // "notes:agent:<id>", "notes:group:<id>" — so several pads can be open.
+  | 'notes'
   | 'terminal'
   | 'browser'
   // A Claude Code mod's pane (`$.ui.open({id})`). Dynamic ids, so the pane's
@@ -109,6 +112,7 @@ const CONTENT_TAB_KINDS: readonly ContentTabKind[] = [
   'file',
   'scheduled-tasks',
   'tasks',
+  'notes',
   'terminal',
   'browser',
   'mod',

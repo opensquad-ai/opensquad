@@ -19,11 +19,14 @@ class WebSocketService {
   private reconnectAttempts = 0;
   private maxReconnectAttempts = 5;
   private reconnectDelay = 1000;
+  /** Pending retry timer. Kept so disconnect() can cancel it — an orphaned
+   *  timer used to fire connect() after logout and race the next session. */
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private messageHandlers: Map<string, MessageHandler[]> = new Map();
   private statusHandlers: StatusHandler[] = [];
   private authErrorHandlers: (() => void)[] = [];
   private subscribedGroups: Set<string> = new Set();
-  private heartbeatInterval: number | null = null;
+  private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
   private currentStatus: WebSocketStatus = 'disconnected';
 
   constructor() {
@@ -59,7 +62,9 @@ class WebSocketService {
 
     // 使用配置文件中的 WebSocket URL
     const wsUrl = `${WS_BASE_URL}/ws?token=${token}`;
-    console.log('[WebSocket] Connecting to:', wsUrl);
+    // Never print the full URL: the token rides in the query string and this
+    // console line lands in every devtools session and log capture.
+    console.log('[WebSocket] Connecting to', WS_BASE_URL + '/ws');
 
     try {
       this.ws = new WebSocket(wsUrl);
@@ -71,6 +76,7 @@ class WebSocketService {
     this.ws.onopen = () => {
       console.log('[WebSocket] Connected successfully');
       this.reconnectAttempts = 0;
+      this.clearReconnectTimer();
       this.updateStatus('connected');
       this.startHeartbeat();
 
@@ -117,9 +123,26 @@ class WebSocketService {
   // 断开连接
   disconnect() {
     this.stopHeartbeat();
+    this.clearReconnectTimer();
+    // A fresh session starts with a fresh retry budget, otherwise a logout
+    // followed by a new login inherits the previous socket's backoff exponent.
+    this.reconnectAttempts = 0;
     if (this.ws) {
+      // Detach handlers so the closing socket cannot schedule a retry on its own.
+      this.ws.onopen = null;
+      this.ws.onmessage = null;
+      this.ws.onclose = null;
+      this.ws.onerror = null;
       this.ws.close();
       this.ws = null;
+    }
+    this.updateStatus('disconnected');
+  }
+
+  private clearReconnectTimer() {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
   }
 
@@ -135,7 +158,9 @@ class WebSocketService {
 
     console.log(`Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})`);
 
-    setTimeout(() => {
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
       this.connect();
     }, delay);
   }
@@ -179,7 +204,7 @@ class WebSocketService {
 
   // 心跳保持
   private startHeartbeat() {
-    this.heartbeatInterval = window.setInterval(() => {
+    this.heartbeatInterval = setInterval(() => {
       this.send('ping', {});
     }, 30000); // 每 30 秒发送一次心跳
   }

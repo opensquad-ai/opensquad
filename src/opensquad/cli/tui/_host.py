@@ -25,7 +25,10 @@ implementation is deleted later would silently stop being a type error here.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from opensquad.cli.tui.decision_picker import PendingDecision
 
 
 class TuiHost:
@@ -44,15 +47,25 @@ class TuiHost:
     end_wait: Any
     _sync_prompt_dock_menu: Any
     _side_hub: Any
+    size: Any
+    _live_side_open: bool
+    _live_side_key: str | None
+    _set_input_password: Any
+    _open_tools: dict[str, dict[str, Any]]
+    _open_tool_seq: int
+    _detail_blocks: list[dict[str, Any]]
+    _tool_wait_label: Any
+    _flush_thinking_to_log: Any
+    _paint_wait: Any
     _is_selecting: Any
     _chat_write_counted: Any
     update_wait: Any
-    _tool_detail_pending: Any
     set_interval: Any
+    set_timer: Any
+    _side_paint_timer: Any
     _static_set: Any
     _paint_prompt_meta_only: Any
     _schedule_ui: Any
-    _tool_args_by_key: Any
     _paint_cache: Any
     _paint_live_think: Any
     _fmt_tokens_smooth: Any
@@ -62,17 +75,22 @@ class TuiHost:
     notify: Any
     _chat_write: Any
     _send_queue: Any
+    _queue_paused: bool
+    _sending: bool
+    _booting: bool
+    _session_current_id: str | None
+    _stop_current_turn: Any
+    _busy_switching: Any
+    _after_boot: Any
+    _committed_agent_meta: dict[str, Any] | None
     _slash_items: Any
     _resolve_project_path: Any
     get_css_variables: Any
     _context: Any
-    _tool_markup_parts: Any
     _chat_replace_open: Any
     _hide_nav: Any
     _chat_pop_strips: Any
-    _tool_line_failed: Any
     _fold_detail_text: Any
-    _open_tool_keys: Any
     _pin_chat_bottom: Any
     _ensure_shimmer_timer: Any
     _thinking_markup: Any
@@ -85,10 +103,26 @@ class TuiHost:
     _paint_session_picker: Any
     _wait_label: Any
     _rewrite_detail_blocks: Any
-    _session_pick_active: Any
+    _session_pick_active: bool
+    _session_pick_index: int
+    _nav_active: bool
+    _nav_stack: list[tuple[str, list[Any]]]
+    _detail_expanded: bool
+    _decision: PendingDecision | None
+    _decision_queue: list[PendingDecision]
+    _decision_draft: str
+    _capturing_value: Any
+    _await_custom_answer: bool
+    _wait_timer: Any
+    _turn_started_at: float | None
+    _last_turn_elapsed: float | None
+    pending_skill: dict[str, str] | None
+    _await_model_field: dict[str, Any] | None
+    _await_api_key: dict[str, Any] | None
     _switch_agent: Any
     start_agent: Any
     join_group: Any
     _switch_session: Any
+    _reset_session_view: Any
     _pretty_model_label: Any
     run: Any

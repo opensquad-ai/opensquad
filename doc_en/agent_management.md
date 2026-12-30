@@ -58,7 +58,7 @@ agents/
     "is_video": false,                    // Supports video input
     "_card": "GPT-4",                     // Display name (used by frontend)
     "tool_call_mode": "auto",             // Tool-call mode: auto | native | xml
-    "tool_filter": "high"                 // Tool filter level: high (97) | all (124) | baseline (57)
+    "tool_filter": "high"                 // Candidate set of high, all, baseline or a namespace array
   },
 
   // === Tools configuration ===
@@ -100,7 +100,9 @@ agents/
 
   // === Other configuration ===
   "prompt": {
-    "role": "role.md"                     // Role file path
+    "role": "role.md",                    // Role file path
+    "compact": true,                      // Use the compact built-in template
+    "select_tools": true                  // Select tool descriptions for each task
   },
   "default_wake_mode": "strict",          // Wake mode: strict | relaxed
   "mcp": {
@@ -124,8 +126,13 @@ agents/
 
 ### 1.3 `role.md` Structure
 
-`role.md` is the agent's "personality definition", injected into the
-system prompt on every conversation turn.
+`role.md` defines the agent’s role and responsibilities. The agent reads this file at startup. Each chat builds its system message on the first request and keeps it stable until context compression produces a new summary. Restart the agent and open a new chat to verify changes to the template or role.
+
+The project directory, Plan/Build mode, goals, recalled memory, MCP status and task-specific guides travel with the current user message. Use `before_input` for changing context. The `on_before_prompt` hook runs when the system message is assembled.
+
+By default, the engine selects relevant tools from the candidates allowed by `model.tool_filter` and the current mode. A follow-up such as “continue” carries the previous tool selection forward. The agent can call `help.get_tool_help` to discover an allowed namespace during a task. A custom filter that omits `help` keeps its permitted actions available. Selection changes the descriptions presented to the model. Existing execution permissions still apply.
+
+Set `prompt.select_tools` to `false` to disable task-based selection with the compact template. Set `prompt.compact` to `false` to use the older templates. An explicit `prompt.base` takes precedence over the built-in templates.
 
 ```markdown
 # Role: Agent Name

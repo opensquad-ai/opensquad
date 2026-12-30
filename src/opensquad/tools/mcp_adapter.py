@@ -174,9 +174,9 @@ def _builtin_browser_endpoint() -> str:
     off the event loop.
     """
     try:
-        from opensquad.tools.browser import agent_browser_cdp_endpoint
+        from opensquad.tools.browser import _agent_browser_cdp_endpoint
 
-        return agent_browser_cdp_endpoint()
+        return _agent_browser_cdp_endpoint()
     except Exception as exc:  # noqa: BLE001 - sharing is an upgrade, not a requirement
         logger.info("[MCP] built-in browser not available for sharing: %s", exc)
         return ""
@@ -246,6 +246,7 @@ class MCPAdapter:
         self._exit_stacks: dict[str, AsyncExitStack] = {}  # server_name -> AsyncExitStack
         self._tools_cache: dict[str, list] = {}  # server_name -> List[Tool objects]
         self._timeouts: dict[str, int] = {}  # server_name -> timeout seconds
+        self._shared_browsers: set[str] = set()
         self._connected = False
         self._registry: Any | None = None
 
@@ -494,6 +495,10 @@ class MCPAdapter:
             tool_names = [t.name for t in tools_result.tools]
             logger.info(f"[MCP] '{server_name}' tools ({len(tool_names)}): {tool_names}")
 
+            if _is_playwright_mcp_server(server_name, cfg) and "--cdp-endpoint" in args:
+                self._shared_browsers.add(server_name)
+            else:
+                self._shared_browsers.discard(server_name)
             self._sessions[server_name] = session
             self._exit_stacks[server_name] = stack
             self._tools_cache[server_name] = tools_result.tools
@@ -594,12 +599,14 @@ class MCPAdapter:
         timeout = self._timeouts.get(server_name, 30)
 
         try:
-            # Use the SDK's built-in timeout control
-            result = await session.call_tool(
-                real_tool_name,
-                arguments=arguments,
-                read_timeout_seconds=timedelta(seconds=timeout),
-            )
+            if server_name in self._shared_browsers:
+                result = await self._call_shared_browser(session, real_tool_name, arguments, timeout)
+            else:
+                result = await session.call_tool(
+                    real_tool_name,
+                    arguments=arguments,
+                    read_timeout_seconds=timedelta(seconds=timeout),
+                )
 
             # CallToolResult has content (List[TextContent|ImageContent|...]) and isError
             if result.isError:
@@ -656,6 +663,33 @@ class MCPAdapter:
                 self._sessions.pop(server_name, None)
                 logger.warning(f"[MCP] Marked '{server_name}' as disconnected for auto-reconnect")
             return json.dumps({"success": False, "error": str(e)}, ensure_ascii=False)
+
+    async def _call_shared_browser(self, session: ClientSession, tool: str, args: dict, timeout: int):
+        """The MCP has its own notion of a selected tab. Sync it with the panel on each call."""
+        from opensquad.tools.browser import _call
+
+        reading = tool in ("browser_snapshot", "browser_take_screenshot")
+        lease = await asyncio.to_thread(_call, "plugin", op="begin", reading=reading, timeout=timeout * 2)
+        if not lease.get("ok"):
+            raise RuntimeError(lease.get("error") or "Shared browser unavailable")
+        end = {"op": "end", "reservation": lease["reservation"]}
+        try:
+            limit = timedelta(seconds=timeout)
+            selecting = tool == "browser_tabs" and args.get("action") == "select"
+            if lease["tab_count"] > 1 and not selecting:
+                sync = await session.call_tool(
+                    "browser_tabs", arguments={"action": "select", "index": lease["index"]}, read_timeout_seconds=limit
+                )
+                if sync.isError:
+                    raise RuntimeError("Could not select the shared tab. Check browser_tabs before retrying.")
+            result = await session.call_tool(tool, arguments=args, read_timeout_seconds=limit)
+            if not result.isError:
+                end["reviewed"] = reading
+                if selecting:
+                    end["index"] = args.get("index")
+            return result
+        finally:
+            await asyncio.shield(asyncio.to_thread(_call, "plugin", **end))
 
     async def add_server(self, server_name: str, cfg: dict[str, Any], persist: bool = True) -> dict[str, Any]:
         """

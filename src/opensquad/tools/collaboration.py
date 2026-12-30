@@ -16,6 +16,9 @@ v4.1 changes:
 
 import logging
 import os
+import re
+import time
+import uuid
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -37,16 +40,29 @@ def _project_root() -> str:
 
 
 def _collab_cards_dir() -> str:
-    return os.path.join(_project_root(), "collab_cards")
+    from ..system_config import syscfg
+
+    return syscfg.workspace_collab_cards_dir()
 
 
 def _agents_dir() -> str:
-    return os.path.join(_project_root(), "agents")
+    from ..system_config import syscfg
+
+    return syscfg.workspace_agents_dir()
 
 
 # ---------------------------------------------------------------------------
 # Collab card discovery & parsing (reuses skill_loader parser)
 # ---------------------------------------------------------------------------
+
+
+def _card_path(card: str) -> str:
+    if not card or any(part in card for part in ("/", "\\", ":")):
+        raise ValueError("Expected a collaboration card name")
+    path = os.path.join(_collab_cards_dir(), f"{card}.md")
+    if os.path.isfile(path):
+        return path
+    return os.path.join(_project_root(), "collab_cards", f"{card}.md")
 
 
 def list_collab_cards() -> dict[str, Any]:
@@ -56,14 +72,12 @@ def list_collab_cards() -> dict[str, Any]:
 
     Returns a list of cards with name, description, suggested_roles, and tags.
     """
-    cards_dir = _collab_cards_dir()
-    if not os.path.isdir(cards_dir):
-        return {"status": "success", "cards": []}
-
+    files = {}
+    for directory in (os.path.join(_project_root(), "collab_cards"), _collab_cards_dir()):
+        if os.path.isdir(directory):
+            files.update({name: directory for name in os.listdir(directory) if name.endswith(".md")})
     results = []
-    for fname in sorted(os.listdir(cards_dir)):
-        if not fname.endswith(".md"):
-            continue
+    for fname, cards_dir in sorted(files.items()):
         card_name = fname[:-3]
         fpath = os.path.join(cards_dir, fname)
         try:
@@ -91,173 +105,28 @@ def list_collab_cards() -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def start_collaboration(
+def _bind_session(collab_id: str) -> None:
+    from ..ingress_policy import bind_collaboration_session
+    from .system import get_tool_call_context
+
+    bind_collaboration_session(collab_id, get_tool_call_context().get("sid", ""))
+
+
+def _name_list(value: Any) -> bool:
+    return isinstance(value, (list, tuple, set)) and all(
+        isinstance(item, str) and item.strip() not in {"", ".", ".."} and not any(ch in item for ch in "/\\:\x00")
+        for item in value
+    )
+
+
+def _send_invitations(
+    task_rec: dict[str, Any],
+    members: list[str],
     card: str,
-    members: list[str] | None = None,
-    group_id: str = "",
-    project_name: str = "",
-    project_description: str = "",
-    skills: list[str] | None = None,
-    project_dir: str = "",
-) -> dict[str, Any]:
-    """
-    [PM only] Start a collaboration session.
-
-    This will:
-    1. Load the collab card into YOUR prompt (persistent for the duration)
-    2. Optionally send a group chat message @mentioning suggested members to join
-
-    The collab card's suggested_roles are advisory -- you decide who to invite and how
-    to assign work. After starting, use group chat to discuss and assign tasks.
-    Each member (including yourself) should communicate and track tasks
-    via group chat.
-
-    Args:
-        card: Collab card name (filename without .md under collab_cards/, e.g. "software_dev_team")
-        members: Optional list of agent directory names to invite (e.g. ["coder", "qa"]).
-                 If not provided, the invitation step is skipped -- you can decide later via group chat.
-        group_id: ID or name of the group to send the invitation to.
-                  Must be a group that all invited members have joined.
-                  Required if members is provided.
-        project_name: Human-readable project name
-        project_description: Brief description of the project goal
-        skills: The skills this task actually needs — what you recommend the team run
-                with (e.g. ["playwright", "vcs_collaboration"]). The card itself is
-                always listed; anything else you leave out is not shown on the task.
-        project_dir: The project's working directory on disk (e.g. "D:/work/converter"),
-                which **you fill in as PM**. The task window shows it as the place the
-                team's files live, so a worker — including one on a paired machine — knows
-                where the project is. ``assign_task`` refuses until it is set.
-    """
-    # A members argument that arrives as text must never be read as text: `for m in '["pm"]'`
-    # takes each character as a member, so the card, the invitation and assign_task's member
-    # check all end up believing in '[', '"', 'p', 'm' and ']' — five members nobody can ever
-    # accept, and the task then refuses to dispatch, several steps after the mistake.
-    if isinstance(members, str):
-        _text = members.strip()
-        _parsed = None
-        if _text.startswith("[") and _text.endswith("]"):
-            try:
-                import json as _json
-
-                _parsed = _json.loads(_text)
-            except Exception:
-                _parsed = None
-        if not isinstance(_parsed, list):
-            return {
-                "status": "error",
-                "code": "members_invalid",
-                "message": (
-                    f"members must be a list of agent names, not the string {members!r} — "
-                    "read one character at a time it would invite '[' and '\"' as members"
-                ),
-            }
-        members = _parsed
-    elif members is not None and not isinstance(members, (list, tuple, set)):
-        return {
-            "status": "error",
-            "code": "members_invalid",
-            "message": f"members must be a list of agent names, not {type(members).__name__}",
-        }
-    members = [str(m).strip() for m in (members or []) if str(m).strip()]
-
-    # 1. Validate collab card exists
-    card_file = os.path.join(_collab_cards_dir(), f"{card}.md")
-    if not os.path.exists(card_file):
-        return {"status": "error", "message": f"Collab card '{card}' not found in {_collab_cards_dir()}"}
-
-    # One collaboration at a time: a second live task is refused, with the steps out of
-    # it (finish/collect the one in hand, then start the next).
-    _me = _my_agent_id()
-    if _me:
-        try:
-            from ..collab_board import active_tasks_for
-
-            _busy = active_tasks_for(_me)
-            if _busy:
-                return {"status": "error", "code": "already_in_task", "message": _one_task_rule_message(_me, _busy)}
-        except Exception:
-            pass
-
-    # 2. Load collab card into own prompt via skill_loader
-    # NOTE: import the module itself, not `_loaded_skills` by value.
-    # skill_loader.add_skill_from_file() rebinds `_loaded_skills` to a new list,
-    # so a previously imported list reference would become stale and private marking would fail.
-    from .. import skill_loader as _skill_loader
-
-    result = _skill_loader.add_skill_from_file(card_file, f"collab_{card}")
-    if not result.get("success"):
-        return {"status": "error", "message": f"Failed to load collab card: {result.get('error')}"}
-
-    # Mark the loaded skill as private so it gets full injection
-    for s in _skill_loader.get_loaded_skills():
-        if s.name == f"collab_{card}":
-            s.is_private = True
-            break
-
-    # 3. Create collaboration task id (6-char alnum) for board tracking
-    task_rec = None
-    try:
-        from ..collab_board import create_task
-        from ..input_hub import input_hub
-
-        agent_dir = input_hub.agent_dir or ""
-        creator = os.path.basename(agent_dir) if agent_dir else "unknown_agent"
-        task_rec = create_task(task_name=project_name or card, created_by=creator, group_id=group_id)
-        # The board belongs to the machine that owns the group: remember it, so
-        # later board calls that carry only the collab_id still route back there.
-        if isinstance(task_rec, dict) and task_rec.get("task_id") and group_id:
-            try:
-                from ..collab_board import board_owner, remember_board_owner
-
-                owner = board_owner(group_id=group_id)
-                if owner:
-                    remember_board_owner(task_rec["task_id"], owner)
-            except Exception:
-                pass
-    except Exception as e:
-        logger.warning(f"[Collab] Failed to create task id: {e}")
-
-    # 3b. Record the card + activated skills, and mark invitees as invited so the
-    # invite card and the task window can show who was asked and who joined.
-    if isinstance(task_rec, dict) and task_rec.get("task_id"):
-        try:
-            from ..collab_board import mark_participant, set_card_and_skills
-
-            # The card, plus whatever the PM names explicitly. This used to add every
-            # skill the agent happened to have loaded (playwright, cross_machine_join,
-            # _smoke_skill, …), so the window listed 19 entries that said nothing about
-            # the task instead of the ones the project lead chose to run with.
-            _skills = [f"collab_{card}"]
-            for _extra in skills or []:
-                _name = str(_extra).strip()
-                if _name and _name not in _skills:
-                    _skills.append(_name)
-            set_card_and_skills(collab_id=task_rec["task_id"], card=card, skills=_skills, project_dir=project_dir)
-
-            # The creator is in the task by definition — it does not accept its own
-            # invitation, so it is marked accepted at once and kept out of the invited
-            # list below (it used to show up as 已邀请 in its own task window).
-            _creator = _my_agent_id() or "unknown_agent"
-            mark_participant(collab_id=task_rec["task_id"], agent_id=_creator, state="accepted")
-
-            for m in members or []:
-                if str(m) == _creator:
-                    continue
-                _name = m
-                _cfg_path = os.path.join(_agents_dir(), m, "config.json")
-                if os.path.exists(_cfg_path):
-                    try:
-                        from opensquad.json_cache import load_json_cached
-
-                        _cfg = load_json_cached(_cfg_path)
-                        _name = str((_cfg or {}).get("agent_name") or m)
-                    except Exception:
-                        _name = m
-                mark_participant(collab_id=task_rec["task_id"], agent_id=m, state="invited", name=_name)
-        except Exception as e:
-            logger.warning(f"[Collab] Failed to record card/participants: {e}")
-
+    group_id: str,
+    project_name: str,
+    project_description: str,
+) -> str:
     # 4. Optionally send group chat invitation to members
     im_result = None
     if not members:
@@ -265,11 +134,6 @@ def start_collaboration(
     elif not group_id:
         im_result = "No group_id provided; notify members manually"
     else:
-        from ..input_hub import input_hub
-
-        agent_dir = input_hub.agent_dir
-        os.path.basename(agent_dir) if agent_dir else "unknown"
-
         # Build @mention list
         mention_parts = []
         for m in members:
@@ -341,10 +205,11 @@ def start_collaboration(
                     # The marker comes from the shared encoder: this used to build the
                     # same JSON by hand, one more place the wire format could drift.
                     _marker = encode_collab_task_marker(_payload)
-                    bridge.send_message(f"{_marker}\n{invite_msg}", target_id=target, target_type="group")
+                    text = f"{_marker}\n{invite_msg}"
                 except Exception:
-                    bridge.send_message(invite_msg, target_id=target, target_type="group")
-                im_result = f"Invitation sent to group {target}"
+                    text = invite_msg
+                sent = bridge.send_message(text, target_id=target, target_type="group")
+                im_result = f"Invitation sent to group {target}" if sent else "Group invitation was not delivered"
 
                 # Store group info in task metadata for later use (e.g. assign_task notifications)
                 if isinstance(task_rec, dict) and task_rec.get("task_id"):
@@ -379,25 +244,261 @@ def start_collaboration(
         else:
             logger.info("[Collab] direct invite delivery skipped: %s", _direct.get("error"))
 
-    # 5. Auto-inject collaboration board protocol as runtime guidance
+    return im_result
+
+
+def invite_members(collab_id: str, members: list[str]) -> dict[str, Any]:
+    """[PM] Invite missing agents into your existing active project before dispatch. Reuses its group and card.
+
+    Args:
+        collab_id: Active collaboration id.
+        members: List of agent directory names. Already invited or joined members are left alone.
+    """
+    from ..collab_board import board_write_lock, gate_states, get_task, mark_participant
+
+    if not members or not _name_list(members):
+        return {"status": "error", "code": "members_invalid", "message": "members must be a list of agent names."}
+    me = _my_agent_id()
+    with board_write_lock():
+        task = get_task(task_id=collab_id)
+        if (
+            not me
+            or not task
+            or task.get("created_by") != me
+            or task.get("status") != "active"
+            or task.get("closed_at")
+        ):
+            return {
+                "status": "error",
+                "code": "not_owner",
+                "message": "Only the owner of an active project may invite.",
+            }
+        extra = task.get("extra") or {}
+        card, group_id = extra.get("card"), extra.get("group_id")
+        if not group_id or not card:
+            return {"status": "error", "code": "missing_group", "message": "Project group or card missing."}
+        participants = extra.get("participants") or {}
+        additions = [
+            m
+            for m in dict.fromkeys(x.strip() for x in members)
+            if m != me and m not in participants and m not in (task.get("members") or [])
+        ]
+        if not additions:
+            return {
+                "status": "success",
+                "collab_id": collab_id,
+                "reused": True,
+                "invited": [],
+                "members": list(participants),
+            }
+        if gate_states(collab_id=collab_id).get("任务分配") == "approved":
+            return {
+                "status": "error",
+                "code": "dispatch_locked",
+                "message": "Task assignment has already been approved.",
+            }
+        for agent in additions:
+            mark_participant(collab_id=collab_id, agent_id=agent, state="invited")
+    delivery = _send_invitations(task, additions, card, group_id, task.get("task_name") or card, "")
+    return {"status": "success", "collab_id": collab_id, "invited": additions, "invitation": delivery}
+
+
+def start_collaboration(
+    card: str,
+    members: list[str] | None = None,
+    group_id: str = "",
+    project_name: str = "",
+    project_description: str = "",
+    skills: list[str] | None = None,
+    project_dir: str = "",
+) -> dict[str, Any]:
+    """
+    [PM only] Start a collaboration session.
+
+    This will:
+    1. Load the collab card into YOUR prompt (persistent for the duration)
+    2. Optionally send a group chat message @mentioning suggested members to join
+
+    The collab card's suggested_roles are advisory -- you decide who to invite and how
+    to assign work. After starting, use group chat to discuss and assign tasks.
+    Each member (including yourself) should communicate and track tasks
+    via group chat.
+
+    Args:
+        card: Existing template id from list_collab_cards, e.g. software_dev_team. Put the project title in project_name.
+        members: Optional list of agent directory names to invite (e.g. ["coder", "qa"]).
+                 If not provided, the invitation step is skipped -- you can decide later via group chat.
+        group_id: ID or name of the group to send the invitation to.
+                  Must be a group that all invited members have joined.
+                  Required if members is provided.
+        project_name: Human-readable project name
+        project_description: Brief description of the project goal
+        skills: The skills this task actually needs — what you recommend the team run
+                with (e.g. ["playwright", "vcs_collaboration"]). The card itself is
+                always listed; anything else you leave out is not shown on the task.
+        project_dir: The project's working directory on disk (e.g. "D:/work/converter"),
+                which **you fill in as PM**. The task window shows it as the place the
+                team's files live, so a worker — including one on a paired machine — knows
+                where the project is. ``assign_task`` refuses until it is set.
+    """
+    # A members argument that arrives as text must never be read as text: `for m in '["pm"]'`
+    # takes each character as a member, so the card, the invitation and assign_task's member
+    # check all end up believing in '[', '"', 'p', 'm' and ']' — five members nobody can ever
+    # accept, and the task then refuses to dispatch, several steps after the mistake.
+    if isinstance(members, str):
+        _text = members.strip()
+        _parsed = None
+        if _text.startswith("[") and _text.endswith("]"):
+            try:
+                import json as _json
+
+                _parsed = _json.loads(_text)
+            except Exception:
+                _parsed = None
+        if not isinstance(_parsed, list):
+            return {
+                "status": "error",
+                "code": "members_invalid",
+                "message": (
+                    f"members must be a list of agent names, not the string {members!r} — "
+                    "read one character at a time it would invite '[' and '\"' as members"
+                ),
+            }
+        members = _parsed
+    elif members is not None and not isinstance(members, (list, tuple, set)):
+        return {
+            "status": "error",
+            "code": "members_invalid",
+            "message": f"members must be a list of agent names, not {type(members).__name__}",
+        }
+    if members is not None and not _name_list(members):
+        return {
+            "status": "error",
+            "code": "members_invalid",
+            "message": "members must contain individual agent directory names.",
+        }
+    if skills is not None and (not isinstance(skills, (list, tuple)) or any(not isinstance(v, str) for v in skills)):
+        return {
+            "status": "error",
+            "code": "skills_invalid",
+            "message": 'No project created. Pass agent names as members=["coder","qa"]. Omit skills or use a separate list of skill names.',
+        }
+    members = list(dict.fromkeys(m.strip() for m in (members or [])))
+
+    # 1. Validate collab card exists
+    card_file = _card_path(card)
+    if not os.path.exists(card_file):
+        return {"status": "error", "message": f"Collab card '{card}' not found in {_collab_cards_dir()}"}
+
+    # One collaboration at a time: a second live task is refused, with the steps out of
+    # it (finish/collect the one in hand, then start the next).
+    _me = _my_agent_id()
+    if _me:
+        try:
+            from ..collab_board import active_tasks_for
+
+            _busy = active_tasks_for(_me)
+            if _busy:
+                return {"status": "error", "code": "already_in_task", "message": _one_task_rule_message(_me, _busy)}
+        except Exception:
+            pass
+
+    # 2. Load collab card into own prompt via skill_loader
+    # NOTE: import the module itself, not `_loaded_skills` by value.
+    # skill_loader.add_skill_from_file() rebinds `_loaded_skills` to a new list,
+    # so a previously imported list reference would become stale and private marking would fail.
+    from .. import skill_loader as _skill_loader
+
+    result = _skill_loader.add_skill_from_file(card_file, f"collab_{card}")
+    if not result.get("success"):
+        return {"status": "error", "message": f"Failed to load collab card: {result.get('error')}"}
+
+    # Mark the loaded skill as private so it gets full injection
+    for s in _skill_loader.get_loaded_skills():
+        if s.name == f"collab_{card}":
+            s.is_private = True
+            break
+
+    # 3. Create collaboration task id (6-char alnum) for board tracking
+    task_rec = None
     try:
+        from ..collab_board import create_task
         from ..input_hub import input_hub
 
-        input_hub.push(
-            "[Collab Board Protocol] Mandatory: use collaboration module board APIs for all board updates. "
-            "PM must update Requirements + Plan + Assignment/Progress via collaboration.board_update; "
-            "Worker must read assigned tasks via collaboration.board_list/board_list_my_tasks and frequently update progress with [ ]/[>]/[x]. "
-            "Board stores only latest snapshots, not full history.",
-            source="system",
-        )
-    except Exception:
-        pass
+        agent_dir = input_hub.agent_dir or ""
+        creator = os.path.basename(agent_dir) if agent_dir else "unknown_agent"
+        task_rec = create_task(task_name=project_name or card, created_by=creator, group_id=group_id)
+        # The board belongs to the machine that owns the group: remember it, so
+        # later board calls that carry only the collab_id still route back there.
+        if isinstance(task_rec, dict) and task_rec.get("task_id") and group_id:
+            try:
+                from ..collab_board import board_owner, remember_board_owner
+
+                owner = board_owner(group_id=group_id)
+                if owner:
+                    remember_board_owner(task_rec["task_id"], owner)
+            except Exception:
+                pass
+    except Exception as e:
+        logger.warning(f"[Collab] Failed to create task id: {e}")
+        return {"status": "error", "code": "task_create_failed", "message": str(e)}
+    if not isinstance(task_rec, dict) or not task_rec.get("task_id"):
+        return {"status": "error", "code": "task_create_failed", "message": "No collaboration id was issued."}
+
+    _bind_session(task_rec["task_id"])
+    # 3b. Record the card + activated skills, and mark invitees as invited so the
+    # invite card and the task window can show who was asked and who joined.
+    if isinstance(task_rec, dict) and task_rec.get("task_id"):
+        try:
+            from ..collab_board import mark_participant, set_card_and_skills
+
+            # The card, plus whatever the PM names explicitly. This used to add every
+            # skill the agent happened to have loaded (playwright, cross_machine_join,
+            # _smoke_skill, …), so the window listed 19 entries that said nothing about
+            # the task instead of the ones the project lead chose to run with.
+            _skills = [f"collab_{card}"]
+            for _extra in skills or []:
+                _name = str(_extra).strip()
+                if _name and _name not in _skills:
+                    _skills.append(_name)
+            set_card_and_skills(collab_id=task_rec["task_id"], card=card, skills=_skills, project_dir=project_dir)
+
+            # The creator is in the task by definition — it does not accept its own
+            # invitation, so it is marked accepted at once and kept out of the invited
+            # list below (it used to show up as 已邀请 in its own task window).
+            _creator = _my_agent_id() or "unknown_agent"
+            mark_participant(collab_id=task_rec["task_id"], agent_id=_creator, state="accepted")
+
+            for m in members or []:
+                if str(m) == _creator:
+                    continue
+                _name = m
+                _cfg_path = os.path.join(_agents_dir(), m, "config.json")
+                if os.path.exists(_cfg_path):
+                    try:
+                        from opensquad.json_cache import load_json_cached
+
+                        _cfg = load_json_cached(_cfg_path)
+                        _name = str((_cfg or {}).get("agent_name") or m)
+                    except Exception:
+                        _name = m
+                mark_participant(collab_id=task_rec["task_id"], agent_id=m, state="invited", name=_name)
+        except Exception as e:
+            logger.warning(f"[Collab] Failed to record card/participants: {e}")
+
+    im_result = _send_invitations(task_rec, members, card, group_id, project_name, project_description)
 
     return {
         "status": "success",
         "message": f"Collaboration started with collab card '{card}'",
         "card_loaded": True,
+        "hint": (
+            "用 board_update 写需求和方案，依次申请 requirements、plan、task_assign 审批。通过后按稳定 item_key 并行派工。"
+            "交付和阻塞会通知你。用 board_list_tasks 看剩余项，核实证据后直接申请 acceptance，获批后 end_collaboration。"
+            "原始读数留在文件里，勿反复核算、转发或要求确认。"
+        ),
         "task": task_rec,
+        "collab_id": task_rec["task_id"],
         "project_dir": str(project_dir or "").strip(),
         # The window shows this directory as where the project lives, and assignment waits
         # for it — so say so now rather than at the first assign_task refusal.
@@ -414,8 +515,9 @@ def start_collaboration(
             "4. Use task.task_id as collab_id for ALL board operations\n"
             "5. MUST use collaboration.board_update to write Requirements Zone (goals/scope/constraints/acceptance)\n"
             "6. MUST use collaboration.board_update to write Plan Zone (architecture/workflow/module boundaries/risks)\n"
-            "7. ⚠️ MUST use collaboration.assign_task (NOT board_update) to assign tasks to each worker — call it once PER worker with a unique item_key\n"
-            "8. Discuss the assignment with each worker IN THE TASK WINDOW (post_task_message) — the group gets only the @mention that wakes them\n"
+            "7. Submit proposed assignments for task_assign approval. Then use collaboration.assign_task "
+            "once per worker with a stable unique item_key. A retry must reuse the same key.\n"
+            "8. Discuss the assignment with each worker IN THE TASK WINDOW (post_task_message). Check delivery before retrying.\n"
             "9. At each 四门闸 gate, call collaboration.request_step_approval(...) so the user can click 确定/拒绝 in the group — do NOT proceed until approved\n"
             "10. Continuously monitor progress via board_list and worker updates\n"
             "11. @用户只在确有必要时（只有他能做的决定 / 需要授权 / 自己被卡住）——不要把进度播报给用户；"
@@ -548,7 +650,7 @@ def join_collaboration(card: str, collab_id: str = "", group_id: str = "") -> di
                   error rather than silently doing nothing.
     """
     # 1. Validate collab card
-    card_file = os.path.join(_collab_cards_dir(), f"{card}.md")
+    card_file = _card_path(card)
     if not os.path.exists(card_file):
         return {"status": "error", "message": f"Collab card '{card}' not found in {_collab_cards_dir()}"}
 
@@ -577,20 +679,6 @@ def join_collaboration(card: str, collab_id: str = "", group_id: str = "") -> di
         if s.name == f"collab_{card}":
             s.is_private = True
             break
-
-    # Auto-inject collaboration board protocol as runtime guidance
-    try:
-        from ..input_hub import input_hub
-
-        input_hub.push(
-            "[Collab Board Protocol] Worker MUST: 1) Call board_list_my_tasks() to find assigned tasks AFTER joining. "
-            "2) Use update_task_progress(item_key, subtask_id, status) to update progress — NO Markdown rewriting needed. "
-            "3) NEVER use board_update for progress updates — use structured API instead. "
-            "Group chat is coordination only, not board update.",
-            source="system",
-        )
-    except Exception:
-        pass
 
     join_tracking = ""
     join_error = ""
@@ -653,10 +741,16 @@ def join_collaboration(card: str, collab_id: str = "", group_id: str = "") -> di
             "join_tracking": join_tracking or f"join tracking failed: {join_error}",
         }
 
+    _bind_session(collab_id)
     return {
         "status": "success",
         "message": f"Joined collaboration with collab card '{card}'",
         "card_loaded": True,
+        "hint": (
+            "收到派工后用 board_list_my_tasks 查看编号。分工获批后用 update_task_progress 或 batch_update_tasks "
+            "逐项 doing → done，附简短证据。交付和阻塞自动通知负责人，无需重复发帖。暂无分工时结束本轮等通知。"
+        ),
+        "collab_id": collab_id,
         "join_tracking": join_tracking,
         "next_steps": (
             "⚠️ STEP 1 (MANDATORY): View the full collaboration board to understand context\n"
@@ -671,9 +765,9 @@ def join_collaboration(card: str, collab_id: str = "", group_id: str = "") -> di
             "STEP 4: Activate Task Watch — call `task_watch.start(description, check_interval=180)` for supervision\n\n"
             "STEP 5: Update progress after each subtask using collaboration.update_task_progress():\n"
             "   update_task_progress(collab_id='...', item_key='...', subtask_id='...', status='doing', note='...')\n"
-            "   - status values: 'pending' → 'doing' → 'done' → 'blocked'\n"
+            "   - pending → doing → done. On a blocker use blocked, then doing when resumed.\n"
             "   - Or use batch_update_tasks() to update multiple subtasks at once\n\n"
-            "STEP 6: Communicate blockers and key progress in group chat"
+            "STEP 6: Let the board notify the PM. Use the task window only for decisions or handoffs."
         ),
         "task_update_guide": {
             "description": "Use structured API to update progress — NO Markdown reading/writing needed.",
@@ -717,6 +811,80 @@ def join_collaboration(card: str, collab_id: str = "", group_id: str = "") -> di
     }
 
 
+def _unfinished(item: dict[str, Any]) -> bool:
+    return item.get("status") != "done" or any(
+        s.get("status") != "done" for s in (item.get("extra") or {}).get("subtasks") or []
+    )
+
+
+def _closeout(collab_id: str, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize one board snapshot. Private work can block review without appearing in a public list."""
+    from ..collab_board import GATE_STEPS, current_approval_cards
+
+    jobs = [i for i in items if i.get("item_type") == "task" and (i.get("extra") or {}).get("structured")]
+    pending = [i for i in jobs if _unfinished(i)]
+    public = [i for i in pending if i.get("visibility") == "public"]
+    public.sort(key=lambda i: i.get("status") not in ("blocked", "failed"))
+    cards = current_approval_cards(items)
+    states = {s: cards.get((collab_id, s), {}).get("status", "missing") for s in GATE_STEPS}
+    gate = next((s for s in GATE_STEPS[:-1] if states[s] != "approved"), None)
+    if gate:
+        action = f"{gate} {states[gate]}。先核对审批状态，待审时等回执，勿重复发卡。"
+    elif not jobs:
+        action = "还没有结构化派工，请先核实分工。"
+    elif pending:
+        action = "仅跟进未结项。成员在看板上回报，pending 或 blocked 先转 doing，核实交付后转 done。"
+    elif states["任务验收"] == "approved":
+        action = "验收已批准，调用 end_collaboration 关单并结束监督。"
+    elif states["任务验收"] == "pending":
+        action = "验收待审。等审批回执，勿重复发卡。"
+    elif states["任务验收"] == "rejected":
+        action = "验收被驳回，先查驳回理由并修订，再提交 acceptance。"
+    else:
+        action = "分工已完成。核实交付证据后调用 request_step_approval(step='acceptance')，获批后 end_collaboration。"
+    return {
+        "gates": states,
+        "remaining": [{"owner": i["agent_id"], "key": i["item_key"], "status": i.get("status")} for i in public[:8]],
+        "more": max(0, len(public) - 8),
+        "private_work_pending": len(public) < len(pending),
+        "next": action,
+    }
+
+
+def _acceptance_blocker(collab_id: str) -> dict[str, Any] | None:
+    """Structured deliveries require signed-off dispatch and completed work, including private items."""
+    from ..collab_board import list_items
+
+    items = [
+        item
+        for item in list_items(collab_id=collab_id, visibility="all")
+        if item.get("item_type") == "task" and (item.get("extra") or {}).get("structured")
+    ]
+    if not items:
+        return None
+    reason = _gate_requirement_message(collab_id, ("确定需求", "讨论方案", "任务分配"))
+    if reason:
+        return {"status": "error", "code": "gates_not_approved", "message": reason}
+    unfinished = [item["item_key"] for item in items if _unfinished(item)]
+    if unfinished:
+        outstanding = [
+            f"@{item.get('agent_id')} {item['item_key']} ({item.get('status')})"
+            for item in items
+            if item.get("visibility") == "public" and item["item_key"] in unfinished
+        ]
+        return {
+            "status": "error",
+            "code": "tasks_incomplete",
+            "unfinished": unfinished,
+            "message": "尚有未完成或受阻的任务，请先核对看板并完成后再验收。",
+            "hint": (
+                (f"公开任务中尚待核对的有 {', '.join(outstanding[:5])}。" if outstanding else "")
+                + "用 board_list_tasks 核对分工。成员须用 update_task_progress 回报实际进度，群聊消息不会更新任务状态。"
+            ),
+        }
+    return None
+
+
 def end_collaboration(card: str, collab_id: str = "", group_id: str = "") -> dict[str, Any]:
     """
     [PM only] End a collaboration session after user approval.
@@ -730,7 +898,7 @@ def end_collaboration(card: str, collab_id: str = "", group_id: str = "") -> dic
     任务验收 gate) — that is what unlocks this call.
 
     Args:
-        card: Collab card name to end
+        card: Template name used to start the collaboration
         collab_id: the task being closed (its thread receives the notice)
         group_id: kept for compatibility; the notice no longer goes to the group
     """
@@ -738,6 +906,25 @@ def end_collaboration(card: str, collab_id: str = "", group_id: str = "") -> dic
     gate_msg = _gate_requirement_message(collab_id, ("任务验收",))
     if gate_msg:
         return {"status": "error", "code": "gates_not_approved", "message": gate_msg}
+
+    if collab_id:
+        from ..collab_board import board_write_lock, get_task, update_task
+
+        try:
+            with board_write_lock():
+                task = get_task(task_id=collab_id) or {}
+                if task.get("status") in ("done", "archived"):
+                    return {"status": "success", "reused": True, "message": "协作已结束。"}
+                blocker = _acceptance_blocker(collab_id)
+                if blocker:
+                    return blocker
+                # A worker may have reopened the reviewed work since the preflight check.
+                gate_msg = _gate_requirement_message(collab_id, ("任务验收",))
+                if gate_msg:
+                    return {"status": "error", "code": "gates_not_approved", "message": gate_msg}
+                update_task(task_id=collab_id, progress=100, status="done")
+        except Exception as exc:
+            return {"status": "error", "code": "close_failed", "message": str(exc)}
 
     # 1. Unload collab card
     from ..skill_loader import remove_skill
@@ -786,14 +973,6 @@ def end_collaboration(card: str, collab_id: str = "", group_id: str = "") -> dic
         except Exception as e:
             logger.warning(f"[Collab] Failed to post the end notice: {e}")
             im_result = f"Failed to post the end notice: {e}"
-
-    if collab_id:
-        try:
-            from ..collab_board import update_task
-
-            update_task(task_id=collab_id, status="done")
-        except Exception:
-            pass
 
     return {
         "status": "success",
@@ -1047,7 +1226,12 @@ def _one_task_rule_message(agent_id: str, tasks: list[dict[str, Any]]) -> str:
         "3) 确认它已结束（end_collaboration 成功）后，再创建/加入下一个协作任务。",
         "同一时刻只允许一个进行中的协作任务——这是用户的要求（避免 agent 并发开坑）。",
     ]
-    return "\n".join(lines)
+    if first.get("role") == "creator":
+        lines.insert(
+            2,
+            f'原项目漏邀成员时使用 invite_members(collab_id="{first.get("task_id")}", members=[...]) 补邀，无需结束或重建项目。',
+        )
+    return "\\n".join(lines)
 
 
 _GATE_STALL_SECONDS = 30 * 60
@@ -1099,7 +1283,8 @@ def _gate_requirement_message(collab_id: str, needed: tuple[str, ...]) -> str:
 
         report = gate_report(collab_id=collab_id)
     except Exception:
-        return ""
+        logger.warning("[Collab] Cannot read gate report for %s", collab_id, exc_info=True)
+        return "暂时无法核实审批状态，已暂停推进。请恢复看板连接后重试。"
     blockers = [step for step in needed if _gate_state_of(report, step)[0] != "approved"]
     if not blockers:
         return ""
@@ -1109,7 +1294,7 @@ def _gate_requirement_message(collab_id: str, needed: tuple[str, ...]) -> str:
     for step in blockers:
         state, age = _gate_state_of(report, step)
         if state == "missing":
-            lines.append(f"  · {step}：从未发起审批（看板上没有这道门的条目，用户无从批准）")
+            lines.append(f"  · {step}：从未发起审批或已因上游修订失效，请提交当前版本")
             continue
         if age is None:
             lines.append(f"  · {step}：{state}")
@@ -1165,13 +1350,13 @@ def assign_task(
       collab_id: collaboration task id (from start_collaboration)
       worker_id: the target worker agent's id (e.g. 'coder', 'qa')
       task_name: short name for this task assignment
-      item_key: unique key for this task (auto-generated if empty, e.g. 'task_coder_auth')
+      item_key: unique across workers in this project. Reuse the same key on retry, e.g. task_coder_auth.
       description: brief description of what needs to be done
       file_scope: file/directory scope (e.g. 'src/auth/')
       dependencies: dependency info (e.g. 'none' or 'task_name')
       deadline: deadline string (e.g. '2h', '30min')
       acceptance_criteria: specific measurable acceptance criteria
-      subtasks: list of subtask dicts, each with keys:
+      subtasks: omit for a single reportable step, or pass a list of dicts with keys:
         - 'title': subtask name (required)
         - 'description': detailed description (optional)
         Example: [{'title': 'Login API', 'description': 'POST /api/login'}, {'title': 'Register API'}]
@@ -1200,7 +1385,15 @@ def assign_task(
       )
     """
     try:
-        from ..collab_board import active_tasks_for, board_write_lock, get_task, pending_members, upsert_item
+        from ..collab_board import (
+            active_tasks_for,
+            board_write_lock,
+            expose_assignment_step,
+            get_task,
+            list_items,
+            pending_members,
+            upsert_item,
+        )
 
         # The gates are the user's approvals: assigning work is phase 3, so the first
         # two must be approved first. Refuse, and say how to get there.
@@ -1265,8 +1458,18 @@ def assign_task(
                 "message": _one_task_rule_message(worker_id, _busy),
             }
 
+        from ..collab_board import canonical_task_key
+
+        item_key = canonical_task_key(item_key)
         if not item_key:
             item_key = f"task_{worker_id}_{task_name[:20].replace(' ', '_').replace('/', '_')}"
+
+        if isinstance(subtasks, str):
+            import json
+
+            subtasks = json.loads(subtasks)
+        if subtasks is not None and (not isinstance(subtasks, list) or not all(isinstance(s, dict) for s in subtasks)):
+            return {"status": "error", "message": "subtasks must be a list of objects with a title and description"}
 
         # Build structured subtasks with unique IDs
         subtask_records = []
@@ -1285,6 +1488,8 @@ def assign_task(
         # Store structured data in the 'extra' field, and generate clean Markdown for display
         extra_data = {
             "structured": True,
+            "description": description,
+            "wake_pending": bool(_extra.get("group_id")),
             "file_scope": file_scope,
             "dependencies": dependencies,
             "deadline": deadline,
@@ -1315,64 +1520,108 @@ def assign_task(
 
         content = "\n".join(content_lines).strip()
 
-        # Hold the board's write lock so that a concurrent add_subtask /
-        # update_task_progress — in this or any other agent process — cannot interleave
-        # with this whole-item overwrite (which would silently wipe worker progress).
+        # The worker may already have committed progress before a PM retries a lost response.
         with board_write_lock():
-            item = upsert_item(
-                collab_id=collab_id,
-                agent_id=worker_id,
-                item_type="task",
-                task_name=task_name,
-                title=task_name,
-                content=content,
-                status=status,
-                progress=0,
-                visibility=visibility,
-                item_key=item_key,
-                extra=extra_data,
+            task = get_task(task_id=collab_id) or {}
+            if task.get("status") in ("done", "archived"):
+                return {"status": "error", "code": "task_closed", "message": "该协作已结束。"}
+            existing = next(
+                (
+                    row
+                    for row in list_items(collab_id=collab_id, visibility="all")
+                    if row.get("item_type") == "task" and row.get("item_key") == item_key
+                ),
+                None,
             )
+            if existing:
+                saved = existing.get("extra") or {}
+                prior = saved.get("subtasks") or []
+                if (
+                    existing.get("agent_id") != worker_id
+                    or existing.get("task_name") != task_name
+                    or not saved.get("structured")
+                    or len(prior) < len(subtask_records)
+                    or any(
+                        saved.get(k, "") != v for k, v in extra_data.items() if k not in ("subtasks", "wake_pending")
+                    )
+                    or any(
+                        (a.get("title"), a.get("description")) != (b["title"], b["description"])
+                        for a, b in zip(prior, subtask_records, strict=False)
+                    )
+                ):
+                    return {
+                        "status": "error",
+                        "code": "assignment_conflict",
+                        "message": f"{item_key} 已被使用，请查看原任务。新任务需要不同的 item_key。",
+                    }
+                item = existing
+            else:
+                item = upsert_item(
+                    collab_id=collab_id,
+                    agent_id=worker_id,
+                    item_type="task",
+                    task_name=task_name,
+                    title=task_name,
+                    content=content,
+                    status=status,
+                    progress=0,
+                    visibility=visibility,
+                    item_key=item_key,
+                    extra=extra_data,
+                )
 
-        subtask_id_map = {st["title"]: st["id"] for st in subtask_records}
+        expose_assignment_step(item)
+        subtask_records = item["extra"]["subtasks"]
+        delivery = "reused" if existing else "board"
+        group_id = str(_extra.get("group_id") or "")
+        if not existing and group_id:
+            # Prefer the same directed wake-up as invitations. A group mention is the fallback
+            # for older/offline agents. Never reset progress to retry a notification.
+            text = (
+                f"[Task Assigned] {task_name} ({item_key})\n"
+                f'请先检查 collaboration.board_list_my_tasks(collab_id="{collab_id}")，'
+                "任务分配获批后，每个子任务开工时用 update_task_progress 报 doing，完成后报 done，已完成的工作不要重复执行。"
+            )
+            direct = _deliver_to_agents(
+                collab_id=collab_id,
+                card=str(_extra.get("card") or ""),
+                group_id=group_id,
+                members=[worker_id],
+                message=text,
+                title=task_name,
+            )
+            delivery = "direct" if worker_id in (direct.get("notified") or []) else "unconfirmed"
+            if delivery == "direct":
+                from ..collab_board import acknowledge_wake
 
-        # Push notification: send group chat @mention to worker about new task assignment
-        try:
-            from ..collab_board import list_tasks as _cb_list_tasks
-
-            _tasks = _cb_list_tasks()
-            _my_task = next((t for t in _tasks if str(t.get("task_id", "")) == collab_id), None)
-            if _my_task and isinstance(_my_task, dict):
-                _extra = _my_task.get("extra") or {}
-                _group_id = _extra.get("group_id", "")
-                if _group_id:
-                    # Post the assignment where the group lives (peer-aware).
+                try:
+                    acknowledge_wake(collab_id=collab_id, item_id=item["id"])
+                    item["extra"].pop("wake_pending", None)
+                except Exception:
+                    logger.warning("[Collab] Could not record dispatch receipt for %s", item_key, exc_info=True)
+            else:
+                try:
                     from ..peer_bridge import owner_bridge
 
-                    bridge, _why = owner_bridge(group_id=str(_group_id), collab_id=collab_id)
-
-                    if bridge is not None:
-                        _sub_lines = "\n".join(f"  - {st['title']}" for st in subtask_records)
-                        _assign_msg = (
-                            f"@{worker_id}\n"
-                            f"[Task Assigned] {task_name}\n"
-                            f'Check your tasks via: collaboration.board_list_my_tasks(collab_id="{collab_id}")\n'
-                            f"Subtasks:\n{_sub_lines}"
-                        )
-                        bridge.send_message(_assign_msg, target_id=_group_id, target_type="group")
-                        # No assignment *card* in the group: a task can be assigned many
-                        # times, and each card was another "打开任务窗口" bubble in the
-                        # group chat. The assignment itself is on the board (and in the
-                        # task window); the group only needs the @mention that wakes the
-                        # worker and tells it where to look.
-        except Exception:
-            pass
-
+                    bridge, _why = owner_bridge(group_id=group_id, collab_id=collab_id)
+                    if bridge and bridge.send_message(f"@{worker_id}\n{text}", target_id=group_id, target_type="group"):
+                        delivery = "group"
+                except Exception:
+                    logger.warning("[Collab] Failed to notify %s", worker_id, exc_info=True)
         return {
             "status": "success",
             "item": item,
             "assigned_to": worker_id,
-            "subtask_ids": subtask_id_map,
-            "message": f"Task '{task_name}' assigned to @{worker_id} with {len(subtask_records)} subtasks",
+            "collab_id": collab_id,
+            "item_key": item_key,
+            "reused": bool(existing),
+            "delivery": delivery,
+            "subtask_ids": {st["title"]: st["id"] for st in subtask_records},
+            "message": (
+                "分工已保存，未确认成员收到消息，请在任务窗口跟进。"
+                if delivery == "unconfirmed"
+                else f"Task '{task_name}' assigned to @{worker_id} with {len(subtask_records)} subtasks"
+            ),
         }
     except Exception as e:
         return {"status": "error", "message": str(e)}
@@ -1407,13 +1656,30 @@ def add_subtask(
         # The whole read-modify-write runs under the board's own file lock, so two agent
         # processes cannot each read subtasks, then write, and lose one of the updates.
         with board_write_lock():
-            items = list_items(collab_id=collab_id)
-            target = next((i for i in items if str(i.get("item_key", "")) == item_key), None)
+            from ..collab_board import canonical_task_key, get_task
+
+            item_key = canonical_task_key(item_key)
+            if (get_task(task_id=collab_id) or {}).get("status") in ("done", "archived"):
+                return {"status": "error", "code": "task_closed", "message": "该协作已结束。"}
+            items = list_items(collab_id=collab_id, visibility="all")
+            target = next((i for i in items if i.get("item_type") == "task" and i.get("item_key") == item_key), None)
             if not target:
                 return {"status": "error", "message": f"Task item_key '{item_key}' not found"}
 
             extra = target.get("extra") or {}
             subtasks = extra.get("subtasks", [])
+            # The PM can supply the breakdown after dispatch. Replace only the
+            # unstarted projection, never a step already reported by a worker.
+            if (
+                len(subtasks) == 1
+                and subtasks[0].get("implicit")
+                and subtasks[0]["status"] == "pending"
+                and not subtasks[0].get("progress")
+            ):
+                subtasks = []
+            for subtask in subtasks:
+                if subtask.get("title") == title and subtask.get("description", "") == description:
+                    return {"status": "success", "reused": True, "subtask_id": subtask["id"]}
             new_id = f"st_{item_key}_{len(subtasks) + 1}"
             subtasks.append(
                 {
@@ -1436,12 +1702,16 @@ def add_subtask(
                 f"**验收标准**: {extra.get('acceptance_criteria', '')}",
                 "",
             ]
+            if extra.get("description"):
+                content_lines.extend([f"**描述**: {extra['description']}", ""])
             for i, st in enumerate(subtasks, start=1):
                 marker = "[x]" if st["status"] == "done" else "[>]" if st["status"] == "doing" else "[ ]"
                 content_lines.append(f"### 子任务 {i}: {st['title']}")
                 content_lines.append(f"{marker} {i} {st['title']}")
                 if st.get("description"):
                     content_lines.append(f"- {st['description']}")
+                if st.get("note"):
+                    content_lines.append(f"- 备注: {st['note']}")
                 content_lines.append("")
 
             upsert_item(
@@ -1467,6 +1737,29 @@ def add_subtask(
         return {"status": "error", "message": str(e)}
 
 
+def _send_handoff(task: dict[str, Any], item: dict[str, Any], event: dict[str, str]) -> bool:
+    """The assignment and notification are already durable. Never hold the board lock over HTTP."""
+    from ..collab_board import acknowledge_wake
+
+    meta = task.get("extra") or {}
+    try:
+        receipt = _deliver_to_agents(
+            collab_id=item["collab_id"],
+            card=str(meta.get("card") or ""),
+            group_id=str(meta.get("group_id") or ""),
+            members=[event["to"]],
+            message=event["content"],
+            title=task.get("task_name", ""),
+        )
+        if event["to"] in (receipt or {}).get("notified", []):
+            acknowledge_wake(collab_id=item["collab_id"], item_id=event["id"])
+            item["extra"].pop("handoff", None)
+            return True
+    except Exception:
+        logger.warning("Task handoff queued for reconnect", exc_info=True)
+    return False
+
+
 def update_task_progress(
     collab_id: str,
     item_key: str,
@@ -1476,7 +1769,7 @@ def update_task_progress(
     note: str = "",
 ) -> dict[str, Any]:
     """
-    [Worker only] Update progress of a specific subtask.
+    [Worker only] Report doing before done with brief evidence. Blockers and completed assignments notify the PM.
 
     No need to read/rewrite Markdown — just specify which subtask and its new status.
 
@@ -1521,40 +1814,80 @@ def update_task_progress(
         # The whole read-modify-write runs under the board's own file lock, so two agent
         # processes cannot each read subtasks, then write, and lose one of the updates.
         with board_write_lock():
-            items = list_items(collab_id=collab_id)
-            target = next((i for i in items if str(i.get("item_key", "")) == item_key), None)
+            from ..collab_board import canonical_task_key, get_task
+
+            item_key = canonical_task_key(item_key)
+            task = get_task(task_id=collab_id) or {}
+            if task.get("status") in ("done", "archived"):
+                return {"status": "error", "code": "task_closed", "message": "该协作已结束。"}
+            items = list_items(collab_id=collab_id, visibility="all")
+            target = next((i for i in items if i.get("item_type") == "task" and i.get("item_key") == item_key), None)
             if not target:
                 return {"status": "error", "message": f"Task item_key '{item_key}' not found"}
 
             extra = target.get("extra") or {}
+            if extra.get("structured"):
+                reason = _gate_requirement_message(collab_id, ("任务分配",))
+                if reason:
+                    return {"status": "error", "code": "gates_not_approved", "message": reason}
+            extra.pop("wake_pending", None)
             subtasks = extra.get("subtasks", [])
             st_idx = next((i for i, s in enumerate(subtasks) if s.get("id") == subtask_id), -1)
             if st_idx < 0:
-                return {"status": "error", "message": f"Subtask '{subtask_id}' not found"}
+                known = ", ".join(str(s.get("id")) for s in subtasks[:5])
+                return {
+                    "status": "error",
+                    "code": "subtask_not_found",
+                    "message": (
+                        f"Subtask '{subtask_id}' not found in {item_key}. "
+                        f"Check board_list_my_tasks before retrying. Current IDs (up to 5): {known}."
+                    ),
+                }
 
             old_status = subtasks[st_idx].get("status", "pending")
             allowed = _VALID_TRANSITIONS.get(old_status, ["pending", "doing", "done", "blocked"])
             if status not in allowed:
                 return {
                     "status": "error",
+                    "code": "invalid_subtask_transition",
                     "message": (
-                        f"Invalid status transition: '{old_status}' → '{status}'. Allowed transitions: {allowed}"
+                        f"Invalid status transition: '{old_status}' → '{status}' for {subtask_id}. "
+                        f"Allowed transitions: {allowed}." + (" Report doing before done." if status == "done" else "")
                     ),
                 }
 
+            subtasks[st_idx].pop("implicit", None)
             subtasks[st_idx]["status"] = status
-            subtasks[st_idx]["progress"] = max(0, min(100, int(progress)))
+            subtasks[st_idx]["progress"] = 100 if status == "done" else max(0, min(99, int(progress)))
             if note:
                 subtasks[st_idx]["note"] = note
 
-            # Recalculate overall progress
-            total = len(subtasks)
-            done_count = sum(1 for s in subtasks if s["status"] == "done")
-            doing_count = sum(1 for s in subtasks if s["status"] == "doing")
-            overall_progress = round(((done_count + doing_count * 0.5) / total) * 100) if total > 0 else 0
-            overall_status = "done" if done_count == total else "doing" if doing_count > 0 else "pending"
+            from ..collab_board import structured_task_progress
 
+            overall_status, overall_progress = structured_task_progress(subtasks)
             extra["subtasks"] = subtasks
+            creator = task.get("created_by")
+            event = None
+            if (
+                creator
+                and creator != target.get("agent_id")
+                and (task.get("extra") or {}).get("group_id")
+                and extra.get("structured")
+                and target.get("visibility") == "public"
+                and overall_status != target.get("status")
+                and overall_status in ("done", "blocked", "failed")
+            ):
+                event = {
+                    "id": f"handoff:{uuid.uuid4().hex}",
+                    "to": creator,
+                    "status": overall_status,
+                    "content": (
+                        f"[Task window] {collab_id} @{target.get('agent_id')} {item_key} → {overall_status}。"
+                        "查看 board_list_tasks 的 closeout，仍有分工未完成时只处理阻塞。"
+                        "全部交付后核验并提交 acceptance。无需回复确认。"
+                    ),
+                }
+                extra["handoff"] = event
 
             # Regenerate content
             content_lines = [
@@ -1566,6 +1899,8 @@ def update_task_progress(
                 f"**验收标准**: {extra.get('acceptance_criteria', '')}",
                 "",
             ]
+            if extra.get("description"):
+                content_lines.extend([f"**描述**: {extra['description']}", ""])
             for i, st in enumerate(subtasks, start=1):
                 marker = "[x]" if st["status"] == "done" else "[>]" if st["status"] == "doing" else "[ ]"
                 content_lines.append(f"### 子任务 {i}: {st['title']}")
@@ -1590,14 +1925,25 @@ def update_task_progress(
                 extra=extra,
             )
 
-            return {
-                "status": "success",
-                "item": item,
-                "subtask": subtasks[st_idx],
-                "overall_progress": overall_progress,
-                "overall_status": overall_status,
-                "message": f"Subtask '{subtasks[st_idx]['title']}' updated to '{status}'",
-            }
+        receipt = {
+            "status": "success",
+            "item": item,
+            "subtask": subtasks[st_idx],
+            "collab_id": collab_id,
+            "item_key": item_key,
+            "subtask_id": subtask_id,
+            "overall_progress": overall_progress,
+            "overall_status": overall_status,
+            "message": f"Subtask '{subtasks[st_idx]['title']}' updated to '{status}'",
+        }
+        if event:
+            delivered = _send_handoff(task, item, event)
+            receipt["delivery"] = "direct" if delivered else "queued"
+            receipt["hint"] = ("已通知负责人。" if delivered else "负责人重连后会收到提醒。") + "无需重复发帖。"
+        elif status == "done" and overall_status != "done":
+            remaining = [f"{s['id']}={s['status']}" for s in subtasks if s["status"] != "done"]
+            receipt["hint"] = "同一分工仍有未结项，请核对 " + ", ".join(remaining[:5])
+        return receipt
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -1629,6 +1975,14 @@ def batch_update_tasks(
           ]
       )
     """
+    if (
+        not isinstance(updates, list)
+        or not updates
+        or not all(
+            isinstance(u, dict) and isinstance(u.get("subtask_id"), str) and u["subtask_id"].strip() for u in updates
+        )
+    ):
+        return {"status": "error", "message": "Provide a non-empty list of updates with subtask_id values."}
     results = []
     for u in updates:
         r = update_task_progress(
@@ -1640,12 +1994,24 @@ def batch_update_tasks(
             note=u.get("note", ""),
         )
         results.append(r)
-
-    success_count = sum(1 for r in results if r.get("status") == "success")
+    failed = [
+        {"subtask_id": u["subtask_id"], "message": r.get("message")}
+        for u, r in zip(updates, results, strict=True)
+        if r.get("status") != "success"
+    ]
+    success_count = len(results) - len(failed)
+    latest = next((r for r in reversed(results) if r.get("status") == "success"), {})
     return {
-        "status": "success",
+        "status": "error" if failed else "success",
+        "collab_id": collab_id,
+        "item_key": item_key,
         "updated": success_count,
         "total": len(updates),
+        "overall_status": latest.get("overall_status"),
+        "overall_progress": latest.get("overall_progress"),
+        "message": f"Updated {success_count}/{len(updates)}." + (" Correct only the failed entries." if failed else ""),
+        "hint": latest.get("hint", ""),
+        "detail": failed or None,
         "results": results,
     }
 
@@ -1699,6 +2065,12 @@ def board_update(
 
         agent_dir = input_hub.agent_dir or ""
         agent_id = os.path.basename(agent_dir) if agent_dir else "unknown_agent"
+        if item_type.strip().lower() == "approval":
+            return {
+                "status": "error",
+                "code": "approval_requires_user",
+                "message": "请用 request_step_approval 发起审批，审批结果由用户决定。",
+            }
         item = upsert_item(
             collab_id=collab_id,
             task_name=task_name,
@@ -1716,15 +2088,26 @@ def board_update(
         return {"status": "error", "message": str(e)}
 
 
-def board_list(collab_id: str, agent_id: str = "", scope: str = "public", item_type: str = "") -> dict[str, Any]:
+def board_list(
+    collab_id: str,
+    agent_id: str = "",
+    scope: str = "public",
+    item_type: str = "",
+    item_id: str = "",
+    offset: int = 0,
+    limit: int = 0,
+) -> dict[str, Any]:
     """
-    Read collaboration board entries.
+    Read board entries, newest first. For full text of a large board entry pass its item_id.
 
     Args:
       collab_id: collaboration id filter (required)
       agent_id: optional agent filter
       scope: 'public' or 'all' (all includes private entries; use carefully)
       item_type: optional type filter ('requirement', 'plan', 'task', 'status', 'discussion')
+      item_id: exact id from the board index, for a single full entry
+      offset: skip this many matching entries
+      limit: maximum number of matching entries (0 for all)
 
     Worker usage tip:
       To query PM-assigned task checklist, call with:
@@ -1738,12 +2121,34 @@ def board_list(collab_id: str, agent_id: str = "", scope: str = "public", item_t
 
         items = list_items(
             collab_id=collab_id,
-            agent_id=agent_id or None,
             visibility="public" if scope != "all" else "all",
         )
+        if any(row.get("item_type") == "approval" for row in items):
+            from ..collab_board import current_approval_cards
+
+            current = {row.get("id") for row in current_approval_cards(items).values()}
+            items = [
+                {**row, "superseded": True}
+                if row.get("item_type") == "approval" and row.get("id") not in current
+                else row
+                for row in items
+            ]
+        if agent_id:
+            items = [i for i in items if i.get("agent_id") == agent_id]
         if item_type:
             items = [i for i in items if str(i.get("item_type", "")) == item_type]
-        return {"status": "success", "count": len(items), "items": items}
+        if item_id:
+            items = [i for i in items if i.get("id") == item_id]
+        offset, limit = max(0, int(offset)), max(0, int(limit))
+        total = len(items)
+        page = items[offset : offset + limit if limit else None]
+        return {
+            "status": "success",
+            "count": len(page),
+            "items": page,
+            "total": total,
+            "detail": bool(item_id),
+        }
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -1829,7 +2234,7 @@ def board_view(collab_id: str) -> dict[str, Any]:
 
 def board_list_tasks(collab_id: str) -> dict[str, Any]:
     """
-    View all task assignments for a collaboration session.
+    Check remaining work by owner and the next approval or closeout action in closeout.
 
     Simply provide the collab_id — no agent_id needed.
     Returns all task items with their assignments, progress, and structured subtasks.
@@ -1859,8 +2264,8 @@ def board_list_tasks(collab_id: str) -> dict[str, Any]:
     try:
         from ..collab_board import list_items
 
-        items = list_items(collab_id=collab_id, visibility="public")
-        task_items = [i for i in items if str(i.get("item_type", "")) == "task"]
+        items = list_items(collab_id=collab_id, visibility="all")
+        task_items = [i for i in items if i.get("item_type") == "task" and i.get("visibility") == "public"]
 
         # Enrich with structured subtask info
         for item in task_items:
@@ -1871,7 +2276,13 @@ def board_list_tasks(collab_id: str) -> dict[str, Any]:
                 item["deadline"] = extra.get("deadline", "")
                 item["acceptance_criteria"] = extra.get("acceptance_criteria", "")
 
-        return {"status": "success", "count": len(task_items), "items": task_items}
+        return {
+            "status": "success",
+            "collab_id": collab_id,
+            "count": len(task_items),
+            "items": task_items,
+            "closeout": _closeout(collab_id, items),
+        }
     except Exception as e:
         return {"status": "error", "message": str(e)}
 
@@ -2244,45 +2655,74 @@ def check_worker_status(collab_id: str = "", worker_id: str = "") -> dict[str, A
 
 
 def _live_gate_card(collab_id: str, step_label: str) -> dict[str, Any] | None:
-    """The newest pending-or-approved approval item for this gate, if there already is one.
+    """Consider the newest attempt, including rejections superseding older cards."""
+    from ..collab_board import current_approval_cards, list_items
 
-    Rejected gates are not reused: a rejection is an answer, and asking again after revising is a new
-    question.
+    cards = current_approval_cards(list_items(collab_id=collab_id, visibility="public"))
+    card = cards.get((collab_id, step_label))
+    return card if card and card.get("status") in ("approved", "pending") else None
 
-    This is a read followed by a decision, so two callers arriving in the same instant can still both
-    create a card. The duplicates seen in the field were twenty-three seconds apart, which this
-    catches; making it airtight would mean holding the board lock across the group post, and that
-    cost is not worth paying for the phantom.
-    """
+
+def _approval_changed(card: dict[str, Any], title: str, summary: str) -> bool:
+    """An omitted argument is a lookup. Older cards without payload fields have no revision data."""
+    payload = (card.get("extra") or {}).get("approval") or {}
+    for key, value in (("summary", summary), ("title", title)):
+        if value and value.strip() and key in payload:
+            if value.strip().replace("\r\n", "\n") != str(payload[key] or "").strip().replace("\r\n", "\n"):
+                return True
+    return False
+
+
+def _save_gate(payload: dict, task_name: str, delivery: str, attempt: float) -> None:
+    from ..collab_board import upsert_item
+
+    extra = {"approval": payload, "kind": "collab_step_approval", "delivery": delivery, "attempt_at": attempt}
+    if payload.get("message_id"):
+        extra["message_id"] = payload["message_id"]
+    upsert_item(
+        collab_id=payload["collab_id"],
+        agent_id=payload["pm_agent_id"],
+        item_type="approval",
+        item_key=payload["id"],
+        title=payload["title"],
+        content=payload.get("summary") or "",
+        status="pending",
+        visibility="public",
+        task_name=task_name,
+        extra=extra,
+    )
+
+
+def _post_gate(payload: dict, *, retry: bool) -> str:
+    """Reconcile an uncertain send before retrying. Never hold the board lock during chat I/O."""
+    from ..collab_approval import encode_approval_message, parse_approval_payload
+    from ..peer_bridge import owner_bridge
+
+    group = payload["group_id"]
+    bridge, why = owner_bridge(group_id=group, collab_id=payload["collab_id"])
+    if bridge is None:
+        raise RuntimeError(why or "Bridge not connected")
+    groups = bridge.list_groups_api() or []
+    target = next((g.get("id") for g in groups if g.get("id") == group), None)
+    target = target or next((g.get("id") for g in groups if g.get("name") == group), None) or group
+
+    def find_message() -> str:
+        for entry in bridge.get_group_history(target, limit=80) or []:
+            data = parse_approval_payload(entry.get("content") or "")
+            if data and data.get("id") == payload["id"]:
+                return str(entry.get("id") or "")
+        return ""
+
+    if retry and hasattr(bridge, "get_group_history"):
+        found = find_message()
+        if found:
+            return found
+    if not bridge.send_message(encode_approval_message(payload), target_id=target, target_type="group"):
+        raise RuntimeError("Group did not acknowledge the approval card")
     try:
-        from opensquad.collab_approval import normalize_step
-
-        from ..collab_board import list_items
-
-        items = list_items(collab_id=collab_id, visibility="public")
+        return bridge.last_sent_message_id() or find_message()
     except Exception:
-        return None
-
-    best: dict[str, Any] | None = None
-    best_stamp = ""
-    for item in items:
-        if str(item.get("item_type") or "") != "approval":
-            continue
-        approval = (item.get("extra") or {}).get("approval")
-        approval = approval if isinstance(approval, dict) else {}
-        try:
-            step = normalize_step(str(approval.get("step") or item.get("title") or ""))
-        except Exception:
-            step = str(approval.get("step") or "")
-        if step != step_label:
-            continue
-        if str(item.get("status") or "pending").strip().lower() not in ("pending", "approved"):
-            continue
-        stamp = str(item.get("created_at") or item.get("updated_at") or "")
-        if best is None or stamp >= best_stamp:
-            best = item
-            best_stamp = stamp
-    return best
+        return ""  # Acknowledged even on bridges with no message-id lookup.
 
 
 def request_step_approval(
@@ -2307,8 +2747,8 @@ def request_step_approval(
 
     Args:
         collab_id: Collaboration task id from start_collaboration.
-        step: Gate name (see above) or any short label.
-        summary: What the user should review (requirements/plan excerpt, etc.).
+        step: Use requirements, plan, task_assign or acceptance for gates. Put detail in title and summary.
+        summary: Exact review text. Changing an approved title or summary reopens this and later gates.
         title: Optional card title (defaults to normalized step label).
         group_id: Optional group id/name; defaults to task.extra.group_id.
 
@@ -2319,11 +2759,10 @@ def request_step_approval(
     try:
         from opensquad.collab_approval import (
             build_approval_payload,
-            encode_approval_message,
             new_approval_id,
             normalize_step,
         )
-        from opensquad.collab_board import list_tasks, upsert_item
+        from opensquad.collab_board import board_write_lock, list_tasks
         from opensquad.input_hub import input_hub
 
         if not collab_id:
@@ -2366,148 +2805,108 @@ def request_step_approval(
                 ),
             }
 
-        # One live card per step, however many callers ask at once.
-        #
-        # Two sessions racing on the same collaboration produced three identical 确定需求 cards within
-        # thirty-five seconds, each carrying the requirement text into the group again — that is the
-        # duplication the operator saw, and it survived every retry because each call minted a fresh
-        # card. A step that already has a pending card is answered with that card; one already
-        # approved is reported as approved so the caller can move on.
         step_label = normalize_step(step)
-        existing = _live_gate_card(str(collab_id), step_label)
-        if existing:
-            state = str(existing.get("status") or "pending").strip().lower()
-            return {
-                "status": state,
-                "approval_id": str(existing.get("item_key") or ""),
-                "collab_id": str(collab_id),
-                "step": step_label,
-                "reused": True,
-                "message": (
-                    f"「{step_label}」已经有一张{'已批准' if state == 'approved' else '待批准'}的卡"
-                    f"（{existing.get('item_key')}），没有重复发卡。"
-                    + (
-                        "该门已通过，继续下一步即可。"
+        if not title and step_label != step and ("：" in step or ":" in step):
+            title = step.strip()
+        # Reserve the card under the same cross-process lock as the board. A short lease
+        # also makes a crash between creating the record and posting the message retryable.
+        with board_write_lock():
+            if step_label == "任务验收":
+                blocker = _acceptance_blocker(collab_id)
+                if blocker:
+                    return blocker
+            now = time.time()
+            existing = _live_gate_card(collab_id, step_label)
+            supersedes = ""
+            if existing and _approval_changed(existing, title, summary):
+                if existing["status"] == "pending":
+                    return {
+                        "status": "error",
+                        "code": "approval_content_conflict",
+                        "approval_id": existing["item_key"],
+                        "message": "待审卡片内容不同，本次修订尚未提交。请先处理原卡，再提交修订内容。",
+                    }
+                supersedes = existing["item_key"]
+                existing = None
+            if existing:
+                extra = existing.get("extra") or {}
+                state = existing["status"]
+                delivery = extra.get("delivery")
+                retry = delivery == "failed" or (
+                    delivery == "posting" and now - float(extra.get("attempt_at") or 0) >= 60
+                )
+                if state == "approved" or not retry:
+                    return {
+                        "status": state,
+                        "approval_id": existing["item_key"],
+                        "collab_id": collab_id,
+                        "step": step_label,
+                        "reused": True,
+                        "message_id": extra.get("message_id"),
+                        "delivery": delivery,
+                        "message": "该门已通过，继续下一步即可。"
                         if state == "approved"
-                        else "请等用户在任务窗或群里的卡上点「确定」。"
-                    )
-                ),
-            }
+                        else "请等待用户审批，未重复发卡。",
+                    }
+                payload = dict(extra["approval"])
+                task_name = existing.get("task_name") or task_name
+            else:
+                payload = build_approval_payload(
+                    approval_id=new_approval_id(),
+                    collab_id=collab_id,
+                    step=step_label,
+                    title=title or step_label,
+                    summary=summary or "",
+                    pm_agent_id=pm_agent_id,
+                    pm_agent_name=pm_agent_name,
+                    agent_id=pm_agent_id,
+                    agent_name=pm_agent_name,
+                    group_id=target_group,
+                    status="pending",
+                    kind="collab_step",
+                )
+                if supersedes:
+                    payload["supersedes"] = supersedes
+            _save_gate(payload, task_name, "posting", now)
 
-        approval_id = new_approval_id()
-        payload = build_approval_payload(
-            approval_id=approval_id,
-            collab_id=str(collab_id),
-            step=step_label,
-            title=title or step_label,
-            summary=summary or "",
-            pm_agent_id=pm_agent_id,
-            pm_agent_name=pm_agent_name,
-            agent_id=pm_agent_id,
-            agent_name=pm_agent_name,
-            group_id=target_group,
-            status="pending",
-            kind="collab_step",
-        )
-
-        upsert_item(
-            collab_id=str(collab_id),
-            agent_id=pm_agent_id,
-            item_type="approval",
-            item_key=approval_id,
-            title=payload["title"],
-            content=payload.get("summary") or "",
-            status="pending",
-            progress=0,
-            visibility="public",
-            task_name=task_name,
-            extra={
-                "approval": payload,
-                "kind": "collab_step_approval",
-            },
-        )
-
-        # Resolve group name → id if needed, then post card
-        message_id = None
-        im_result = None
+        error = ""
         try:
-            # The approval card belongs to the group, wherever that group lives.
-            from opensquad.peer_bridge import owner_bridge
-
-            bridge, _why = owner_bridge(group_id=target_group, collab_id=str(collab_id))
-
-            if bridge is None:
-                return {
-                    "status": "error",
-                    "message": "Bridge not connected; cannot post approval card to group chat.",
-                    "approval_id": approval_id,
-                }
-
-            target = target_group
-            groups = bridge.list_groups_api() or []
-            if not any(isinstance(g, dict) and g.get("id") == target_group for g in groups):
-                for g in groups:
-                    if isinstance(g, dict) and g.get("name") == target_group:
-                        target = str(g.get("id") or target_group)
-                        break
-
-            msg = encode_approval_message(payload)
-            ok = bridge.send_message(msg, target_id=target, target_type="group")
-            if not ok:
-                return {
-                    "status": "error",
-                    "message": "Failed to send approval card to group chat.",
-                    "approval_id": approval_id,
-                }
-            message_id = bridge.last_sent_message_id()
-            if not message_id:
-                # Fallback: scan recent history for our marker
-                try:
-                    hist = bridge.get_group_history(target, limit=8) or []
-                    for m in hist:
-                        if isinstance(m, dict) and approval_id in str(m.get("content") or ""):
-                            message_id = str(m.get("id") or "")
-                            break
-                except Exception:
-                    pass
-
+            message_id = _post_gate(payload, retry=bool(existing))
             if message_id:
                 payload["message_id"] = message_id
-                upsert_item(
-                    collab_id=str(collab_id),
-                    agent_id=pm_agent_id,
-                    item_type="approval",
-                    item_key=approval_id,
-                    title=payload["title"],
-                    content=payload.get("summary") or "",
-                    status="pending",
-                    visibility="public",
-                    task_name=task_name,
-                    extra={"approval": payload, "kind": "collab_step_approval", "message_id": message_id},
-                )
-            im_result = f"Approval card posted to group {target}"
-        except Exception as e:
-            logger.warning("[Collab] request_step_approval IM failed: %s", e)
+        except Exception as exc:
+            error = str(exc) or type(exc).__name__
+            logger.warning("[Collab] Approval card delivery failed: %s", error)
+
+        # A user may have resolved the card before send_message returned.
+        approval_id = payload["id"]
+        with board_write_lock():
+            current = get_approval_status(collab_id, approval_id)
+            if current.get("status") != "pending":
+                return current
+            if current["item"]["extra"].get("attempt_at") != now:
+                return current
+            _save_gate(payload, task_name, "failed" if error else "sent", now)
+
+        if error:
             return {
                 "status": "error",
-                "message": f"Failed to post approval card: {e}",
+                "code": "approval_delivery_failed",
+                "retryable": True,
+                "message": f"审批卡未确认送达，请恢复连接后重试同一步骤。{error}",
                 "approval_id": approval_id,
             }
-
         return {
             "status": "pending",
             "approval_id": approval_id,
             "step": step_label,
             "collab_id": collab_id,
-            "group_id": target_group,
-            "message_id": message_id,
-            "invitation": im_result,
-            "message": (
-                f"Approval requested for step '{step_label}'. "
-                "Waiting for the user to click 确定/拒绝 in the group chat. "
-                "Do NOT proceed to the next gate until you receive a system message "
-                "that this approval was approved or rejected."
-            ),
+            "group_id": payload["group_id"],
+            "message_id": payload.get("message_id"),
+            "reused": bool(existing),
+            "delivery": "sent",
+            "invitation": f"Approval card posted to group {payload['group_id']}",
+            "message": f"「{step_label}」已提交。等待用户在群中确定或拒绝，收到审批结果后再继续。",
         }
     except Exception as e:
         logger.exception("[Collab] request_step_approval failed")
@@ -2523,10 +2922,11 @@ def get_approval_status(collab_id: str, approval_id: str = "") -> dict[str, Any]
         approval_id: Optional specific approval id; if empty, returns all approval items.
     """
     try:
-        from opensquad.collab_board import list_items
+        from opensquad.collab_board import current_approval_cards, list_items
 
         items = list_items(collab_id=collab_id, visibility="public")
         approvals = [i for i in items if str(i.get("item_type") or "") == "approval"]
+        effective = {row.get("item_key") for row in current_approval_cards(approvals).values()}
         if approval_id:
             approvals = [i for i in approvals if str(i.get("item_key") or "") == approval_id]
             if not approvals:
@@ -2534,10 +2934,14 @@ def get_approval_status(collab_id: str, approval_id: str = "") -> dict[str, Any]
             item = approvals[0]
             extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
             return {
-                "status": item.get("status") or "pending",
+                "status": (item.get("status") or "pending") if approval_id in effective else "superseded",
                 "approval_id": approval_id,
                 "item": item,
                 "approval": extra.get("approval") or {},
+                "delivery": extra.get("delivery"),
+                "retryable": approval_id in effective
+                and extra.get("delivery") == "failed"
+                and item.get("status") == "pending",
             }
         return {
             "status": "ok",
@@ -2545,8 +2949,9 @@ def get_approval_status(collab_id: str, approval_id: str = "") -> dict[str, Any]
             "approvals": [
                 {
                     "approval_id": i.get("item_key"),
-                    "status": i.get("status"),
+                    "status": i.get("status") if i.get("item_key") in effective else "superseded",
                     "title": i.get("title"),
+                    "delivery": (i.get("extra") or {}).get("delivery"),
                     "approval": (i.get("extra") or {}).get("approval") if isinstance(i.get("extra"), dict) else {},
                 }
                 for i in approvals
@@ -2557,6 +2962,35 @@ def get_approval_status(collab_id: str, approval_id: str = "") -> dict[str, Any]
         return {"status": "error", "message": str(e)}
 
 
+_MENTION = re.compile(r"(?<![\w.])@([a-zA-Z0-9_-]+(?:\.[a-zA-Z0-9_-]+)*)")
+
+
+def _task_mentions(text: str) -> set[str]:
+    """Treat an opening address list as the envelope, not names quoted throughout a report."""
+    first = text.partition("\n")[0]
+    if first.startswith("@"):
+        names = set()
+        cursor = 0
+        while match := _MENTION.match(first, cursor):
+            names.add(match[1])
+            cursor = match.end()
+            while cursor < len(first) and first[cursor] in " \t,，、":
+                cursor += 1
+        if names:
+            return names
+    return set(_MENTION.findall(text))
+
+
+def _task_notification(author: str, text: str, collab_id: str, item_id: str) -> str:
+    """Keep the original on the board, with a precise way to retrieve omitted text."""
+    if len(text) > 720:
+        text = (
+            f"{text[:460]}\n…\n{text[-120:]}\n"
+            f"节选，执行前按需读取全文 board_list(collab_id={collab_id!r}, item_id={item_id!r})。"
+        )
+    return f"[Task window] @{author}: {text}"
+
+
 def post_task_message(
     collab_id: str,
     content: str,
@@ -2564,7 +2998,7 @@ def post_task_message(
     attachments: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """
-    [All members] Post a message into one collaboration task (the task's own thread).
+    [All members] Ask for an action once. Put @recipients together at the start. Routine progress needs no reply.
 
     This is the task-scoped channel and it is **not** the group chat. The message
     is written to the task's board as a discussion item; the task window — opened
@@ -2574,8 +3008,9 @@ def post_task_message(
 
     Args:
         collab_id: collaboration task id (from start_collaboration)
-        content: the message body
-        kind: 'discussion' (default) or 'progress'
+        content: short decision or request. With leading @a @b only these agents wake, even if the text cites @c.
+        kind: 'discussion' for decisions or blockers. Batch routine updates as 'progress' without @mentions
+              to record them without waking other members. Mention only people who need to act.
         attachments: optional uploaded files/images to attach to the task, each
                      {"url": "/uploads/x.png", "name": "x.png", "size": "12KB",
                       "type": "image|file"} — upload local files with
@@ -2595,7 +3030,9 @@ def post_task_message(
         )
         from ..collab_board import (
             append_public_discussion,
+            board_write_lock,
             get_task,
+            list_items,
         )
         from ..input_hub import input_hub
 
@@ -2609,15 +3046,47 @@ def post_task_message(
         task = get_task(task_id=collab_id)
         if not task:
             return {"status": "error", "message": f"collab task '{collab_id}' not found"}
+        if task.get("status") in ("done", "archived"):
+            return {"status": "error", "code": "task_closed", "message": "协作已结束，请停止监督和发帖。"}
         task_name = str(task.get("task_name") or collab_id)
 
-        item = append_public_discussion(
-            collab_id=collab_id,
-            task_name=task_name,
-            author_agent_id=agent_id,
-            title="Task progress" if kind_n == TASK_KIND_PROGRESS else "Task discussion",
-            content=text,
-        )
+        title = "Task progress" if kind_n == TASK_KIND_PROGRESS else "Task discussion"
+        with board_write_lock():
+            if not attachments and str(kind).lower() in {"delivery", "result", "summary"}:
+                # Deduplicate only explicit delivery reports. Keep repeated ordinary chat messages.
+                from datetime import datetime
+
+                last = next(
+                    (row for row in list_items(collab_id=collab_id) if row.get("item_type") == "discussion"), None
+                )
+                if (
+                    last
+                    and last.get("agent_id") == agent_id
+                    and last.get("title") == title
+                    and last.get("content") == text
+                ):
+                    try:
+                        age = (
+                            time.time() - datetime.fromisoformat(last["created_at"].replace("Z", "+00:00")).timestamp()
+                        )
+                    except (KeyError, TypeError, ValueError):
+                        age = 60
+                    if 0 <= age < 30:
+                        return {
+                            "status": "success",
+                            "collab_id": collab_id,
+                            "item_id": last["id"],
+                            "thread": "task-window",
+                            "reused": True,
+                            "attachments": [],
+                        }
+            item = append_public_discussion(
+                collab_id=collab_id,
+                task_name=task_name,
+                author_agent_id=agent_id,
+                title=title,
+                content=text,
+            )
 
         # The task-window message is already fanned out by _deliver_to_agents below, which relays
         # it to the group's subscribers on paired machines — announcing it here as well sent the
@@ -2646,11 +3115,14 @@ def post_task_message(
         # polling the board. Progress pings stay board-only unless they name someone
         # (they are status updates, and waking everyone per tick is noise); a discussion
         # message or any message that @mentions a member is delivered with `wake` set.
+        notified: list[str] = []
+        recipients: list[str] = []
+        missing: list[str] = []
+        mentions = _task_mentions(text)
         try:
             from ..collab_board import list_participants
 
             participants = list_participants(collab_id=collab_id)
-            recipients: list[str] = []
             for part in participants:
                 aid = str(part.get("agent_id") or "")
                 if aid and str(part.get("state") or "") == "accepted" and aid not in recipients:
@@ -2659,19 +3131,33 @@ def post_task_message(
                 name = str(member if isinstance(member, str) else (member or {}).get("agent_id") or "")
                 if name and name not in recipients:
                     recipients.append(name)
-            recipients = [r for r in recipients if r and r != agent_id]
+            # A report addressed to @pm should not trigger another round of work for all members.
+            # Mentioning only oneself is a board update. Preserve revised text without waking peers.
+            # Do not turn an unrecognized or not-yet-accepted mention into a broadcast.
+            # Resolve an unambiguous display name as well as a directory name.
+            named = mentions.intersection([*recipients, agent_id])
+            for mention in sorted(mentions - named):
+                matched = {
+                    p["agent_id"] for p in participants if p.get("name") == mention and p.get("agent_id") in recipients
+                }
+                if len(matched) == 1:
+                    named.update(matched)
+                else:
+                    missing.append(mention)
+            recipients = [r for r in recipients if r and r != agent_id and (not mentions or r in named)]
 
-            should_deliver = kind_n != TASK_KIND_PROGRESS or "@" in text
+            should_deliver = kind_n != TASK_KIND_PROGRESS or bool(mentions)
             group_id = str((task.get("extra") or {}).get("group_id") or "")
             if recipients and should_deliver:
-                _deliver_to_agents(
+                receipt = _deliver_to_agents(
                     collab_id=collab_id,
                     card=str((task.get("extra") or {}).get("card") or ""),
                     group_id=group_id,
                     members=recipients,
-                    message=f"[Task window] @{agent_id}: {text}",
+                    message=_task_notification(agent_id, text, collab_id, item["id"]),
                     title=task_name,
                 )
+                notified = (receipt or {}).get("notified") or []
         except Exception as exc:  # noqa: BLE001 - delivery is best effort, the board has it
             logger.info("[Collab] task-message delivery skipped: %s", exc)
 
@@ -2679,12 +3165,24 @@ def post_task_message(
             "status": "success",
             "collab_id": collab_id,
             "item_id": item.get("id"),
+            "posted_at": item.get("created_at"),
+            "notified": notified,
+            "unconfirmed": [r for r in recipients if r not in notified] if mentions else [],
+            "unresolved_mentions": missing,
+            **(
+                {
+                    "warning": "Mention not delivered. Check membership; the owner can use invite_members before dispatch. Wait for join_collaboration, then resend."
+                }
+                if missing
+                else {}
+            ),
             "attachments": attached,
             "thread": "task-window",
             "hint": (
-                "Posted in the task window. Task talk stays out of the group chat "
-                "on purpose — the group only shows the collaboration card that "
-                "opens this window."
+                "已保留全文。常规读数留在文件中，合并为 kind='progress' 且不加 @。"
+                "进度变更用 update_task_progress。只有需要行动才发短消息，无需复述或确认。"
+                if item.get("busy_thread") or len(text) > 720
+                else "Posted in the task window."
             ),
         }
     except Exception as e:

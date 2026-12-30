@@ -105,47 +105,6 @@ async def _generate_user_id(db) -> str:
     raise RuntimeError("Unable to generate unique user ID after 20 attempts")
 
 
-_LOCAL_WEB_EMAIL = "ss@ss"
-_LOCAL_WEB_PASSWORD = "ssssss"
-_LOCAL_WEB_NAME = "ss"
-
-
-async def _ensure_local_web_login(db) -> None:
-    """Keep the long-standing local account ss@ss / ssssss usable.
-
-    Some workspace DBs only have *@ai agent users, so the login screen
-    appears but ss@ss is missing. Recreate or repair the hash without
-    touching any other web user.
-    """
-    from app.auth import get_password_hash, verify_password
-
-    result = await db.execute(select(User).where(User.email == _LOCAL_WEB_EMAIL))
-    user = result.scalar_one_or_none()
-    now = datetime.now(timezone.utc)
-    if user is None:
-        uid = await _generate_user_id(db)
-        db.add(
-            User(
-                id=uid,
-                name=_LOCAL_WEB_NAME,
-                email=_LOCAL_WEB_EMAIL,
-                hashed_password=get_password_hash(_LOCAL_WEB_PASSWORD),
-                avatar="",
-                status=UserStatus.OFFLINE,
-                created_at=now,
-                last_seen=now,
-            )
-        )
-        await db.commit()
-        print(f"  Restored local web login: {_LOCAL_WEB_NAME} <{_LOCAL_WEB_EMAIL}>")
-        return
-    if not verify_password(_LOCAL_WEB_PASSWORD, user.hashed_password):
-        user.hashed_password = get_password_hash(_LOCAL_WEB_PASSWORD)
-        user.last_seen = now
-        await db.commit()
-        print(f"  Repaired password hash for {_LOCAL_WEB_EMAIL}")
-
-
 async def init_default_data():
     """Initialize default data: pre-register seed agent comm accounts only.
 
@@ -194,9 +153,7 @@ async def init_default_data():
             await db.commit()
 
             print("Default data initialization complete.")
-            print("No default web account — register the first user via the web UI.")
-
-        await _ensure_local_web_login(db)
+            print("No default web account — register the first user via the web UI or opensquad code.")
 
 
 if __name__ == "__main__":

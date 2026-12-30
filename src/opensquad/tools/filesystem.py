@@ -76,29 +76,42 @@ EXCLUDE_DIRS = {
 EXCLUDE_DIR_PATTERNS = ["*.egg-info"]
 
 
+def _publish_allowed_dirs() -> None:
+    """Mirror this module's whitelist onto the unified ``path_utils`` copy.
+
+    Both modules keep an ``_EXTRA_ALLOWED_DIRS``. This one is passed explicitly
+    to ``is_path_safe`` here, but ``terminal_session`` / ``security.sandbox``
+    read ``path_utils``'. A runtime addition that updated only one of them would
+    leave those callers seeing a stale whitelist.
+    """
+    from opensquad.utils.path_utils import set_allowed_dirs as _set_allowed_dirs_unified
+
+    _set_allowed_dirs_unified(list(_EXTRA_ALLOWED_DIRS))
+
+
 def set_allowed_dirs(dirs: list[str]) -> None:
     """
-    Set the extra allowed working directory whitelist (called by agents_boot.py at startup).
+    Set the config-derived part of the allowed working directory whitelist
+    (called by agents_boot.py at startup and on every config re-apply).
 
     Whitelist directories are added on top of the workspace root. Specifying a parent
     directory automatically allows all its subdirectories.
     Supports absolute and relative paths (relative paths are resolved against workspace root).
 
+    Config dirs are **replaced** — removing one from config.json must revoke
+    access. Live per-session picks made via :func:`set_session_cwd` are
+    **unioned** in by ``path_utils.resolve_allowed_dirs``, so a re-apply never
+    drops a folder the user picked in the UI. See that function for why the two
+    lifecycles are kept apart.
+
     Args:
         dirs: List of directory paths to allow access to.
     """
     global _EXTRA_ALLOWED_DIRS
-    root = _get_workspace_root()
-    resolved = []
-    for d in dirs:
-        if d:
-            p = d if os.path.isabs(d) else os.path.join(root, d)
-            resolved.append(os.path.normcase(os.path.abspath(p)))
-    _EXTRA_ALLOWED_DIRS = resolved
-    # Sync unified path_utils for cross-module path safety checks
-    from opensquad.utils.path_utils import set_allowed_dirs as _set_allowed_dirs_unified
+    from opensquad.utils.path_utils import resolve_allowed_dirs
 
-    _set_allowed_dirs_unified(dirs)
+    _EXTRA_ALLOWED_DIRS = resolve_allowed_dirs(dirs)
+    _publish_allowed_dirs()
     logger.info(f"[filesystem] Extra allowed dirs: {_EXTRA_ALLOWED_DIRS}")
 
 
@@ -158,11 +171,11 @@ def set_session_cwd(path: str, session_id: str = "") -> dict[str, Any]:
     #    Deliberately a union: reads are not whitelist-gated at all, and
     #    mutating tools are bounded by the session-root check, so a strict
     #    per-session whitelist would only break legitimate cross-project work.
+    #    The entry is a session pick with no durable home, so a later config
+    #    re-apply must union it back in — path_utils.resolve_allowed_dirs does.
     if abs_path not in _EXTRA_ALLOWED_DIRS:
         _EXTRA_ALLOWED_DIRS.append(abs_path)
-        from opensquad.utils.path_utils import set_allowed_dirs as _set_allowed_dirs_unified
-
-        _set_allowed_dirs_unified(_EXTRA_ALLOWED_DIRS)
+        _publish_allowed_dirs()
 
     # 3. Recycle the shells this cwd change invalidates.
     #    - With a session id: only shells owned by it (``ShellSession.ui_sid``)
@@ -269,6 +282,7 @@ def add_allowed_dir(path: str) -> dict[str, Any]:
     if resolved not in _EXTRA_ALLOWED_DIRS:
         _EXTRA_ALLOWED_DIRS.append(resolved)
         logger.info(f"[filesystem] Added to allowed dirs: {resolved}")
+        _publish_allowed_dirs()
 
     # Persist back to config.json
     persisted = False

@@ -18,6 +18,7 @@ import json
 import subprocess
 import threading
 import time
+from typing import TYPE_CHECKING
 
 from opensquad.launcher.process_manager import (
     MAX_RESTART_ATTEMPTS,
@@ -64,6 +65,10 @@ def download_watch_action(state: str | None, *, seen_downloading: bool) -> str:
 
 class PluginServicesMixin:
     """Plugin service processes, runtime discovery and shutdown."""
+
+    if TYPE_CHECKING:
+        # Provided by BaseHandlerMixin on the composed management handler.
+        def _send_json(self, data: dict, status: int = 200) -> None: ...
 
     def _handle_list_plugin_services(self):
         """GET /api/plugin-services — List all plugin services and their status"""
@@ -119,20 +124,32 @@ class PluginServicesMixin:
 
         return self._send_json({"services": services})
 
+    def _handle_runtime_cleanup(self, body: dict):
+        """Prune dead runtime entries only. Live processes have separate lifecycle APIs."""
+        global _runtime_list_cache_result
+        if not isinstance(body, dict) or body.get("force_kill", False) is not False:
+            return self._send_json({"error": "Only inactive registry entries may be cleaned up"}, 400)
+        preview = body.get("preview", False)
+        if not isinstance(preview, bool):
+            return self._send_json({"error": "preview must be a boolean"}, 400)
+        result = _cleanup_runtime_registry(force_kill=False, preview=preview)
+        if not preview:
+            _runtime_list_cache_result = None
+        return self._send_json({**result, "preview": preview})
+
     def _handle_runtime_list(self):
         """GET /api/runtime/list — list runtime registry and managed process states.
 
         ``_cleanup_runtime_registry`` scans processes and can take ~1.5s on
-        Windows; the frontend polls this endpoint, so the cleanup+response
-        is cached for 5s (cleanup is idempotent — it only reaps stale pids
-        that are already dead or unmanaged).
+        Windows. Cache the read-only preview for 5s. Cleanup runs only
+        on an explicit request and invalidates this cache.
         """
         global _runtime_list_cache_at, _runtime_list_cache_result
         now = time.monotonic()
         if _runtime_list_cache_result is not None and now - _runtime_list_cache_at < _RUNTIME_LIST_TTL_S:
             return self._send_json(_runtime_list_cache_result)
 
-        cleanup = _cleanup_runtime_registry(force_kill=False)
+        cleanup = _cleanup_runtime_registry(force_kill=False, preview=True)
         managed_agents = []
         for ap in _processes.values():
             managed_agents.append(

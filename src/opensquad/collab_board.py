@@ -18,7 +18,7 @@ import tempfile
 import threading
 import uuid
 from contextlib import contextmanager, suppress
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from opensquad._storage.json_io import atomic_write_json, read_json
@@ -124,9 +124,45 @@ def _write_json(path: str, data) -> None:
     atomic_write_json(path, data)
 
 
+def canonical_task_key(value: Any) -> str:
+    """Collapse repeated copies of a single model argument, never choose between different ids."""
+    if isinstance(value, list) and value and all(isinstance(v, str) and v == value[0] for v in value):
+        value = value[0]
+    if not isinstance(value, str):
+        raise ValueError("item_key must be a single task identifier, not a list of different ids or an object")
+    return value.strip()
+
+
 def _read_items() -> list[dict[str, Any]]:
     data = _read_json(_items_file(), [])
-    return data if isinstance(data, list) else []
+    if not isinstance(data, list):
+        return []
+    # Older agents could store a repeated array verbatim, including in generated subtask ids.
+    # Repair only unambiguous keys on read so an interrupted task can continue without redispatch.
+    for row in data:
+        if not isinstance(row, dict) or row.get("item_type") != "task":
+            continue
+        raw = row.get("item_key")
+        if not isinstance(raw, list):
+            continue
+        try:
+            key = canonical_task_key(raw)
+        except ValueError:
+            continue
+        if not key or any(
+            other.get("item_type") == "task"
+            and other.get("collab_id") == row.get("collab_id")
+            and other.get("item_key") == key
+            for other in data
+            if isinstance(other, dict)
+        ):
+            continue
+        row["item_key"] = key
+        for step in (row.get("extra") or {}).get("subtasks") or []:
+            old_id = str(step.get("id") or "")
+            if old_id.startswith(f"st_{raw}_"):
+                step["id"] = f"st_{key}_" + old_id[len(f"st_{raw}_") :]
+    return data
 
 
 def _write_items(items: list[dict[str, Any]]) -> None:
@@ -157,10 +193,11 @@ _WAL_DIR_CACHE = None
 
 def _wal_dir() -> str:
     global _WAL_DIR_CACHE
-    if _WAL_DIR_CACHE is None:
-        _WAL_DIR_CACHE = os.path.join(_board_dir(), "wal")
-        os.makedirs(_WAL_DIR_CACHE, exist_ok=True)
-    return _WAL_DIR_CACHE
+    directory = os.path.join(_board_dir(), "wal")
+    if directory != _WAL_DIR_CACHE or not os.path.isdir(directory):
+        os.makedirs(directory, exist_ok=True)
+        _WAL_DIR_CACHE = directory
+    return directory
 
 
 def _wal_append(op_type: str, data: dict) -> str | None:
@@ -431,6 +468,7 @@ def list_tasks(*, include_stale: bool = False) -> list[dict[str, Any]]:
         out.append(
             {
                 **t,
+                "progress": _board_progress(t, lst),
                 "started_at": started_at,
                 "ended_at": ended_at,
                 "duration_seconds": duration_sec,
@@ -451,6 +489,63 @@ def _match_identity(item: dict[str, Any], collab_id: str, agent_id: str, item_ty
         and str(item.get("item_type", "")) == str(item_type)
         and str(item.get("item_key", "")) == str(item_key)
     )
+
+
+def structured_task_progress(subtasks: list[dict[str, Any]]) -> tuple[str, int]:
+    """Calculate from worker reports, independent of how their notes render in Markdown."""
+    if not subtasks:
+        return "pending", 0
+    states = {s.get("status", "pending") for s in subtasks}
+    if states == {"done"}:
+        return "done", 100
+    status = next((s for s in ("failed", "blocked", "doing") if s in states), None)
+    status = status or ("doing" if "done" in states else "pending")
+    total = sum(100 if s.get("status") == "done" else max(0, min(99, int(s.get("progress") or 0))) for s in subtasks)
+    return status, min(99, round(total / len(subtasks)))
+
+
+def expose_assignment_step(item: dict[str, Any]) -> None:
+    """Give an unsplit assignment a reportable id, including on existing boards.
+
+    This is only a read projection. The first worker report persists the step.
+    Use a distinct id so a delayed report cannot update a later numbered subtask.
+    """
+    extra = item.get("extra")
+    key = item.get("item_key")
+    if item.get("item_type") != "task" or not isinstance(key, str) or not key:
+        return
+    if not isinstance(extra, dict) or not extra.get("structured") or extra.get("subtasks", []) != []:
+        return
+    step = {
+        "id": f"st_{key}_main",
+        "title": item.get("task_name") or item.get("title") or key,
+        "description": "",
+        "status": item.get("status") or "pending",
+        "progress": item.get("progress") or 0,
+        "implicit": True,
+    }
+    item["extra"] = {**extra, "subtasks": [step]}
+
+
+def _board_progress(task: dict[str, Any], items: list[dict[str, Any]]) -> int:
+    """Project public worker reports onto the board without modifying the PM's record."""
+    if task.get("status") == "active":
+        steps = []
+        for item in items:
+            if item.get("item_type") != "task" or item.get("visibility") != "public":
+                continue
+            extra = item.get("extra")
+            if not isinstance(extra, dict) or not extra.get("structured"):
+                continue
+            subtasks = extra.get("subtasks", [])
+            if isinstance(subtasks, list):
+                # An unsplit assignment counts once, just like its projected main step.
+                steps.extend(step for step in subtasks or [item] if isinstance(step, dict))
+        if steps:
+            # Each subtask has one vote, even when workers have unequal workloads.
+            # Finishing all assignments still leaves the acceptance gate open.
+            return min(99, structured_task_progress(steps)[1])
+    return task.get("progress") or 0
 
 
 def _derive_task_status_progress_from_content(content: str) -> tuple[str | None, int | None]:
@@ -523,6 +618,16 @@ def board_write_lock():
         yield
 
 
+def _invalidate_acceptance(items: list[dict[str, Any]], collab_id: str) -> None:
+    """Work changed under review. Preserve the original card, but revoke its authority."""
+    cards = current_approval_cards([i for i in items if i.get("collab_id") == collab_id])
+    card = cards.get((collab_id, "任务验收"))
+    if card and card.get("status") in ("pending", "approved"):
+        extra = card.setdefault("extra", {})
+        extra["superseded"] = True
+        extra.pop("wake_pending", None)
+
+
 def upsert_item(
     *,
     collab_id: str,
@@ -542,11 +647,16 @@ def upsert_item(
     if not collab_id:
         raise ValueError("collab_id(task_id) is required")
     # Unified assignment-progress logic:
-    # for task items, checklist markers in content are the source of truth.
+    if item_type == "task":
+        item_key = canonical_task_key(item_key)
+    # Only free-form tasks use checklist markers as their source of truth.
     derived_status = None
     derived_progress = None
     if item_type == "task":
-        derived_status, derived_progress = _derive_task_status_progress_from_content(content)
+        if isinstance(extra, dict) and extra.get("structured"):
+            derived_status, derived_progress = structured_task_progress(extra.get("subtasks") or [])
+        else:
+            derived_status, derived_progress = _derive_task_status_progress_from_content(content)
 
     final_status = derived_status or status
     final_progress = derived_progress if derived_progress is not None else max(0, min(100, int(progress or 0)))
@@ -574,6 +684,20 @@ def upsert_item(
             "updated_at": now,
         }
 
+        if item_type == "task":
+            previous = items[idx] if idx >= 0 else {}
+            old_extra = previous.get("extra") or {}
+            if old_extra.get("structured") and extra is None:
+                raise ValueError("Use update_task_progress for structured assignments.")
+            if base["extra"].get("structured") or old_extra.get("structured"):
+                # Repeating an identical report (or acknowledging a wake) is not new work.
+                fields = ("subtasks", "file_scope", "acceptance_criteria", "dependencies", "description")
+                if any(previous.get(k) != base.get(k) for k in ("status", "title", "progress", "visibility")) or any(
+                    old_extra.get(k) != base["extra"].get(k) for k in fields
+                ):
+                    _invalidate_acceptance(items, collab_id)
+                if base["status"] != (base["extra"].get("handoff") or {}).get("status"):
+                    base["extra"].pop("handoff", None)
         if idx >= 0:
             old = items[idx]
             base["id"] = old.get("id") or f"{collab_id}:{agent_id}:{item_type}:{item_key or 'default'}"
@@ -666,10 +790,72 @@ def list_items(*, collab_id: str, agent_id: str | None = None, visibility: str =
             continue
         if visibility == "public" and x.get("visibility") != "public":
             continue
+        expose_assignment_step(x)
         out.append(x)
 
     out.sort(key=lambda i: i.get("updated_at", ""), reverse=True)
     return out
+
+
+def pending_collaboration_wakes(agent_id: str) -> list[dict[str, Any]]:
+    """Read undelivered events on the owning gateway. Never revive closed work or superseded gates."""
+    if not agent_id:
+        return []
+    from opensquad.collab_approval import normalize_step
+
+    with _board_lock():
+        active = {t.get("task_id") for t in _read_tasks() if t.get("status") == "active" and not t.get("closed_at")}
+        items = [row for row in _read_items() if row.get("collab_id") in active]
+
+    latest = current_approval_cards(items)
+    pending = []
+    for row in items:
+        handoff = (row.get("extra") or {}).get("handoff") or {}
+        if (
+            row.get("item_type") == "task"
+            and handoff.get("to") == agent_id
+            and handoff.get("status") == row.get("status")
+        ):
+            pending.append({"collab_id": row["collab_id"], "item_id": handoff["id"], "content": handoff["content"]})
+        if row.get("agent_id") != agent_id or not (row.get("extra") or {}).get("wake_pending"):
+            continue
+        cid = row["collab_id"]
+        key = row.get("item_key")
+        if row.get("item_type") == "approval" and row.get("status") in ("approved", "rejected"):
+            meta = row["extra"].get("approval") or {}
+            gate = normalize_step(str(meta.get("step") or row.get("title") or ""))
+            if latest.get((cid, gate)) is not row:
+                continue
+            content = (
+                f"[System] Collaboration step approval {row['status'].upper()} (reconnected)\n"
+                f"approval_id: {key}\ncollab_id: {cid}\nstep: {gate}\n"
+                "Recheck get_approval_status and board_list_tasks before continuing. "
+                "A rejection requires revision and a new user decision. Do not repeat finished work."
+            )
+        elif row.get("item_type") == "task" and row.get("status") == "pending":
+            content = (
+                f"[Task Assigned] {row.get('task_name')} ({key})\n"
+                f'Check collaboration.board_list_my_tasks(collab_id="{cid}") and approval status first.'
+            )
+        else:
+            continue
+        pending.append({"collab_id": cid, "item_id": row["id"], "content": content})
+    return pending
+
+
+def acknowledge_wake(*, collab_id: str, item_id: str) -> None:
+    """Clear only the delivery flag, preserving any concurrent progress and the gate timestamp."""
+    with _board_lock():
+        items = _read_items()
+        for row in items:
+            if row.get("collab_id") == collab_id and (row.get("extra") or {}).get("handoff", {}).get("id") == item_id:
+                row["extra"].pop("handoff")
+                _write_items(items)
+                return
+            if row.get("collab_id") == collab_id and row.get("id") == item_id:
+                if (row.get("extra") or {}).pop("wake_pending", False):
+                    _write_items(items)
+                return
 
 
 def append_public_discussion(
@@ -713,6 +899,22 @@ def append_public_discussion(
             rec["extra"] = {"attachments": [dict(a) for a in attachments if isinstance(a, dict)]}
         items.append(rec)
         _write_items(items)
+        # A hint in the sender's receipt, never a throttle or a field in persisted history.
+        # Reuse this read of the board instead of reloading the whole thread after every post.
+        since = (datetime.now(timezone.utc) - timedelta(minutes=3)).isoformat().replace("+00:00", "Z")
+        recent = 0
+        by_author = 0
+        for row in reversed(items):
+            if row.get("collab_id") != collab_id or row.get("item_type") != "discussion":
+                continue
+            if str(row.get("created_at") or "") < since:
+                break
+            if row.get("visibility") != "public":
+                continue
+            recent += 1
+            by_author += row.get("agent_id") == author_agent_id
+            if recent >= 8 and by_author >= 2:
+                return {**rec, "busy_thread": True}
         return rec
 
 
@@ -725,7 +927,9 @@ def delete_item(*, item_id: str) -> bool:
         idx = next((i for i, x in enumerate(items) if str(x.get("id", "")) == str(item_id)), -1)
         if idx < 0:
             return False
-        items.pop(idx)
+        removed = items.pop(idx)
+        if removed.get("item_type") == "task" and (removed.get("extra") or {}).get("structured"):
+            _invalidate_acceptance(items, removed["collab_id"])
         _write_items(items)
         return True
 
@@ -766,11 +970,9 @@ def delete_task(*, task_id: str) -> dict[str, Any]:
 
 # ---- Plan history ----
 
-_PLAN_HISTORY_DIR = os.path.join(_board_dir(), "plan_history")
-
 
 def _plan_history_dir(collab_id: str) -> str:
-    d = os.path.join(_PLAN_HISTORY_DIR, collab_id)
+    d = os.path.join(_board_dir(), "plan_history", collab_id)
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -855,12 +1057,10 @@ def cleanup_stale_tasks(*, max_age_seconds: int = STALE_TASK_TIMEOUT_SECONDS) ->
 # Plan / Requirement / Status snapshot history
 # ---------------------------------------------------------------------------
 
-_SNAPSHOT_DIR = os.path.join(_board_dir(), "snapshots")
-
 
 def _snapshot_subdir(collab_id: str, zone: str) -> str:
     """Get the snapshot directory for a given collab_id and zone."""
-    d = os.path.join(_SNAPSHOT_DIR, collab_id, zone)
+    d = os.path.join(_board_dir(), "snapshots", collab_id, zone)
     os.makedirs(d, exist_ok=True)
     return d
 
@@ -1187,73 +1387,51 @@ def active_tasks_for(agent_id: str, *, exclude: str = "") -> list[dict[str, Any]
     return out
 
 
-def gate_states(collab_id: str) -> dict[str, str]:
-    """The latest state of each collaboration gate.
-
-    The four gates (四门闸) live on the board as ``item_type="approval"`` items carrying
-    ``extra.approval.step``; the user approving one from the task window (or the group
-    card) flips that item's ``status``. Returns ``approved`` / ``pending`` /
-    ``rejected`` / ``missing`` per gate, newest item wins.
-    """
+def current_approval_cards(items: list[dict[str, Any]]) -> dict[tuple[str, str], dict[str, Any]]:
+    """Return the current card per task and step. An amended gate invalidates dependent decisions."""
     from opensquad.collab_approval import normalize_step
 
-    latest: dict[str, tuple[str, str]] = {}
-    for item in _read_items():
-        if str(item.get("collab_id") or "") != str(collab_id):
-            continue
-        if str(item.get("item_type") or "") != "approval":
-            continue
+    cards = {}
+    rows = (r for r in items if r.get("item_type") == "approval" and r.get("visibility") != "private")
+    # Use issue order, not the resolution timestamp: a delayed response must never revive an old card.
+    for item in sorted(rows, key=lambda r: str(r.get("created_at") or r.get("updated_at") or "")):
+        cid = str(item.get("collab_id") or "")
         extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
         approval = extra.get("approval") if isinstance(extra.get("approval"), dict) else {}
-        try:
-            step = normalize_step(str(approval.get("step") or item.get("title") or ""))
-        except Exception:
-            step = str(approval.get("step") or "")
+        step = normalize_step(str(approval.get("step") or item.get("title") or ""))
+        if extra.get("superseded"):
+            cards.pop((cid, step), None)
+            continue
+        if approval.get("supersedes") and step in GATE_STEPS:
+            for dependent in GATE_STEPS[GATE_STEPS.index(step) + 1 :]:
+                cards.pop((cid, dependent), None)
+        cards[cid, step] = item
+    return cards
+
+
+def _gate_snapshot(collab_id: str) -> dict[str, tuple[str, str, str]]:
+    latest = {}
+    cards = current_approval_cards([r for r in _read_items() if r.get("collab_id") == collab_id])
+    for (_, step), item in cards.items():
         if step not in GATE_STEPS:
             continue
         stamp = str(item.get("updated_at") or item.get("created_at") or "")
         state = str(item.get("status") or "pending").strip().lower()
         if state not in ("approved", "pending", "rejected"):
             state = "pending"
-        current = latest.get(step)
-        if current is None or stamp >= current[1]:
-            latest[step] = (state, stamp)
-    return {step: (latest.get(step) or ("missing", ""))[0] for step in GATE_STEPS}
+        latest[step] = (state, stamp, str(item.get("item_key") or ""))
+    return latest
+
+
+def gate_states(collab_id: str) -> dict[str, str]:
+    """The latest effective user decision per collaboration gate."""
+    latest = _gate_snapshot(collab_id)
+    return {step: latest[step][0] if step in latest else "missing" for step in GATE_STEPS}
 
 
 def gate_report(collab_id: str) -> dict[str, dict[str, Any]]:
-    """Each gate's state, and how long it has been in it.
-
-    ``gate_states`` answers "approved or not"; this answers "and for how long", which is what tells
-    a collaborator that a gate is not merely unapproved but stalled. A ``missing`` gate means nobody
-    ever asked the user, so there is nothing for them to click; a ``pending`` one may have been
-    waiting for hours. Both are dead ends the caller has to be able to describe, and neither is a
-    reason to let the work through on its own.
-    """
-    from opensquad.collab_approval import normalize_step
-
-    latest: dict[str, tuple[str, str, str]] = {}
-    for item in _read_items():
-        if str(item.get("collab_id") or "") != str(collab_id):
-            continue
-        if str(item.get("item_type") or "") != "approval":
-            continue
-        extra = item.get("extra") if isinstance(item.get("extra"), dict) else {}
-        approval = extra.get("approval") if isinstance(extra.get("approval"), dict) else {}
-        try:
-            step = normalize_step(str(approval.get("step") or item.get("title") or ""))
-        except Exception:
-            step = str(approval.get("step") or "")
-        if step not in GATE_STEPS:
-            continue
-        stamp = str(item.get("updated_at") or item.get("created_at") or "")
-        state = str(item.get("status") or "pending").strip().lower()
-        if state not in ("approved", "pending", "rejected"):
-            state = "pending"
-        current = latest.get(step)
-        if current is None or stamp >= current[1]:
-            latest[step] = (state, stamp, str(item.get("item_key") or ""))
-
+    """Each effective gate's state and age, so a missing or stalled gate can be identified."""
+    latest = _gate_snapshot(collab_id)
     now = datetime.now(timezone.utc)
     report: dict[str, dict[str, Any]] = {}
     for step in GATE_STEPS:
@@ -1420,9 +1598,15 @@ def board_summary(*, collab_id: str) -> dict[str, Any]:
     grouped: dict[str, list[dict[str, Any]]] = {t: [] for t in _SUMMARY_ITEM_TYPES}
     for it in items:
         grouped.setdefault(str(it.get("item_type") or ""), []).append(it)
+    task = {**task, "progress": _board_progress(task, grouped["task"])} if task else {}
     # Discussion reads chronologically; documents read oldest-first too.
     for bucket in grouped.values():
         bucket.sort(key=lambda i: str(i.get("created_at") or i.get("updated_at") or ""))
+    current = current_approval_cards(grouped["approval"])
+    current_ids = {row.get("item_key") for row in current.values()}
+    for card in grouped["approval"]:
+        if card.get("item_key") not in current_ids:
+            card["extra"] = {**(card.get("extra") or {}), "superseded": True}
     files: list[str] = [str(f) for f in (extra.get("files") or []) if str(f)]
     for it in grouped.get("task", []):
         scope = (it.get("extra") or {}).get("file_scope") if isinstance(it.get("extra"), dict) else ""
@@ -1486,6 +1670,7 @@ REMOTE_OPS = (
     "upsert_item",
     "list_items",
     "append_public_discussion",
+    "acknowledge_wake",
     "attach_files",
     "delete_item",
     "delete_task",

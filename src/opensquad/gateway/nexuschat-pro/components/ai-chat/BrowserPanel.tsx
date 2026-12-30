@@ -14,18 +14,16 @@
  * A URL on this app's own origin is never framed: with `allow-same-origin` a same-origin
  * guest could reach the parent, so those go straight to the system browser.
  *
- * The second mode is a **read-only view of the agent's browser** (`agent-<id>`, the session
- * the agent's `browser_*` tools and the Playwright MCP drive — see `opensquad/tools/browser.py`).
- * It polls `/browser/frame`, so what the agent or the plugin does shows up here a poll later.
- * It is deliberately a *picture*: an earlier version forwarded clicks to that session, which
- * reached a window on this machine and trailed the 700 ms poll, so it was reverted. Watching
- * is the feature; driving stays with the agent.
+ * With an agent selected, start in its shared browser. Observing it is read-only until
+ * this panel explicitly takes exclusive control. Personal browsing stays independent.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowLeft, ArrowRight, ExternalLink, Globe, Home, MonitorPlay, RotateCw } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, Cookie, ExternalLink, Globe, Home, MoreHorizontal, RotateCw } from 'lucide-react';
 
 import { browserAPI } from '../../services/api';
+import { SharedBrowserView } from './SharedBrowserView';
+import { useIsCompactAgentWeb } from '../../hooks/useMatchMedia';
 
 export interface BrowserPanelProps {
   /** Quick links, e.g. the local services of this deployment. */
@@ -40,10 +38,6 @@ const QUICK_LINKS = [
   { url: 'http://localhost:5173', label: 'dev ui :5173' },
   { url: 'http://localhost:9001', label: 'websearch :9001' },
 ];
-
-/** How often the preview asks for the last captured frame. It is a cached PNG, not a render,
- *  so the tick is cheap; 700 ms is what the reverted version used and reads as "live enough". */
-const AGENT_POLL_MS = 700;
 
 export const normalizeUrl = (raw: string): string => {
   const value = String(raw || '').trim();
@@ -79,24 +73,28 @@ interface ElectronWebview extends HTMLElement {
 
 type PanelMode = 'mine' | 'agent';
 
-export const BrowserPanel: React.FC<BrowserPanelProps> = ({ suggestions, agentId }) => {
+export const BrowserPanel: React.FC<BrowserPanelProps> = (props) => (
+  <BrowserPanelContent key={props.agentId || ''} {...props} />
+);
+
+const BrowserPanelContent: React.FC<BrowserPanelProps> = ({ suggestions, agentId }) => {
   const { t } = useTranslation();
-  const [mode, setMode] = useState<PanelMode>('mine');
+  const [mode, setMode] = useState<PanelMode>(agentId ? 'agent' : 'mine');
   const [address, setAddress] = useState('');
   const [url, setUrl] = useState('');
   const [nonce, setNonce] = useState(0);
   const [refused, setRefused] = useState(false);
   const viewRef = useRef<ElectronWebview | null>(null);
 
-  // The agent preview: a base64 PNG plus what the page currently is.
-  const [frame, setFrame] = useState('');
   const [agentUrl, setAgentUrl] = useState('');
-  const [agentTitle, setAgentTitle] = useState('');
-  const [agentHeaded, setAgentHeaded] = useState(false);
-  const [agentNote, setAgentNote] = useState('');
-  const [agentError, setAgentError] = useState('');
-  const [refreshKey, setRefreshKey] = useState(0);
-  const lastFrameRef = useRef('');
+  const [controlling, setControlling] = useState(false);
+  // Cookie import: the agent's browser is the launcher's Chromium, "My browser" is this
+  // window's own — one import feeds both, so the notice covers the pair.
+  const [cookieNotice, setCookieNotice] = useState('');
+  /** Phone chrome: the profile switch / cookie import / quick links fold into ⋯. */
+  const compactChrome = useIsCompactAgentWeb();
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [importingCookies, setImportingCookies] = useState(false);
 
   const sessionId = useMemo(() => agentBrowserSessionId(agentId || ''), [agentId]);
 
@@ -132,12 +130,13 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ suggestions, agentId
   );
 
   const external = () => {
-    if (!url) return;
-    window.open(url, '_blank', 'noopener,noreferrer');
+    const target = refused ? address : url;
+    if (!/^https?:\/\//i.test(target)) return;
+    window.open(target, '_blank', 'noopener,noreferrer');
   };
 
   const externalAgentUrl = () => {
-    if (!agentUrl) return;
+    if (!/^https?:\/\//i.test(agentUrl)) return;
     window.open(agentUrl, '_blank', 'noopener,noreferrer');
   };
 
@@ -146,152 +145,207 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ suggestions, agentId
     return el && typeof el.reload === 'function' ? el : null;
   };
 
-  // Start (or reuse) the agent's browser once per visit. Headless is requested so watching
-  // never puts a window on this machine's desktop; an already-open session keeps the shape it
-  // has, which is why the note below is read from the reply rather than assumed.
-  useEffect(() => {
-    if (mode !== 'agent' || !agentId) return;
-    let alive = true;
-    void (async () => {
-      try {
-        const res = await browserAPI.open(agentId, sessionId, true);
-        if (!alive || res.ok) return;
-        setAgentError(res.error || t('aiChat.browser.startFailed'));
-      } catch (err) {
-        if (alive) setAgentError(String(err));
+  /** Web build only — Electron hands over the picked file's *path* instead. */
+  const readPickedCookieText = (): Promise<string | null> =>
+    new Promise((resolve) => {
+      const input = document.createElement('input');
+      input.type = 'file';
+      input.accept = '.txt,.json,text/plain,application/json';
+      input.onchange = () => {
+        const file = input.files?.[0];
+        if (!file) return resolve(null);
+        file.text().then(resolve, () => resolve(null));
+      };
+      input.click();
+    });
+
+  const importCookies = useCallback(async () => {
+    if (!agentId || importingCookies) return;
+    setImportingCookies(true);
+    setCookieNotice('');
+    try {
+      const env = window.electronEnv;
+      let source: { path?: string; text?: string } | null = null;
+      if (env?.pickCookieFile) {
+        const path = await env.pickCookieFile();
+        if (path) source = { path };
+      } else {
+        const text = await readPickedCookieText();
+        if (text) source = { text };
       }
-    })();
-    return () => {
-      alive = false;
-    };
-  }, [mode, agentId, sessionId, t]);
+      if (!source) return; // the dialog was dismissed
 
-  // The poll. Only state that actually moved is written: a 700 ms tick that re-set an
-  // identical image would restart the <img> decode for nothing.
-  useEffect(() => {
-    if (mode !== 'agent' || !agentId) return;
-    let alive = true;
-    let timer: number | undefined;
-
-    const tick = async () => {
-      try {
-        const res = await browserAPI.frame(agentId, sessionId);
-        if (!alive) return;
-        if (res.ok && res.png) {
-          if (res.png !== lastFrameRef.current) {
-            lastFrameRef.current = res.png;
-            setFrame(res.png);
-          }
-          setAgentUrl(res.url || '');
-          setAgentTitle(res.title || '');
-          setAgentHeaded(!!res.headed);
-          setAgentNote(res.headed ? t('aiChat.browser.windowOpen') : res.window_note || t('aiChat.browser.previewOnly'));
-          setAgentError('');
-        } else {
-          setAgentError(res.error || t('aiChat.browser.actionFailed'));
-        }
-      } catch (err) {
-        if (alive) setAgentError(String(err));
-      } finally {
-        if (alive) timer = window.setTimeout(tick, AGENT_POLL_MS);
+      const res = await browserAPI.importCookies(agentId, sessionId, source);
+      if (!res.ok) {
+        setCookieNotice(res.error || t('aiChat.browser.importFailed'));
+        return;
       }
-    };
-    void tick();
+      // "My browser" is a different Chromium than the agent's, so mirror the cookies into
+      // this window's partition too — otherwise only one of the two views is logged in.
+      if (res.cookies?.length && env?.importBrowserCookies) {
+        await env.importBrowserCookies(res.cookies);
+        webview()?.reload?.();
+      }
+      setCookieNotice(
+        t('aiChat.browser.importDone', { count: res.added ?? 0, skipped: res.skipped_total ?? 0 }),
+      );
+    } catch (err) {
+      setCookieNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setImportingCookies(false);
+    }
+  }, [agentId, importingCookies, sessionId, t]);
 
-    return () => {
-      alive = false;
-      if (timer) window.clearTimeout(timer);
+  useEffect(() => {
+    if (!moreOpen) return;
+    const onDown = (e: MouseEvent) => {
+      const el = e.target as HTMLElement;
+      if (el.closest('[data-testid="browser-more-wrap"]')) return;
+      setMoreOpen(false);
     };
-  }, [mode, agentId, sessionId, refreshKey, t]);
+    document.addEventListener('mousedown', onDown);
+    return () => document.removeEventListener('mousedown', onDown);
+  }, [moreOpen]);
 
   const modeButton = (value: PanelMode, key: string, testId: string) => (
     <button
+      disabled={controlling && value === 'mine'}
+      aria-pressed={mode === value}
+      title={controlling && value === 'mine' ? t('aiChat.browser.releaseFirst') : t(key)}
       key={value}
       type="button"
       onClick={() => setMode(value)}
       data-testid={testId}
-      className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${
+      className={`shrink-0 rounded-lg px-2.5 py-1.5 text-[12px] font-medium disabled:opacity-50 ${
         mode === value
-          ? 'border-primary bg-primary/10 text-textMain'
-          : 'border-border/60 text-textMuted hover:bg-primary/10 hover:text-textMain'
+          ? 'bg-primary/10 text-primary'
+          : 'text-textMuted hover:bg-primary/10 hover:text-textMain'
       }`}
     >
       {t(key)}
     </button>
   );
 
+  // Phone: profile switch + cookie import + quick links in one menu, so the
+  // chrome above the page is a single navigation row.
+  const moreMenu = compactChrome ? (
+    <div className="relative shrink-0" data-testid="browser-more-wrap">
+      <button
+        type="button"
+        onClick={() => setMoreOpen((v) => !v)}
+        className={`rounded p-1 text-textMuted hover:bg-primary/10 ${moreOpen ? 'bg-primary/10' : ''}`}
+        title={t('aiChat.more')}
+        aria-label={t('aiChat.more')}
+        data-testid="browser-more"
+      >
+        <MoreHorizontal size={15} />
+      </button>
+      {moreOpen ? (
+        <div className="absolute right-0 top-full z-[60] mt-1 min-w-[190px] rounded-lg border border-border bg-bgLight py-1 text-[12px] shadow-xl">
+          {agentId && (['agent', 'mine'] as PanelMode[]).map((value) => (
+            <button
+              key={value}
+              disabled={controlling && value === 'mine'}
+              type="button"
+              className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-primary/10"
+              onClick={() => {
+                setMode(value);
+                setMoreOpen(false);
+              }}
+            >
+              <span className="min-w-0 flex-1 truncate">
+                {t(value === 'mine' ? 'aiChat.browser.modeMine' : 'aiChat.browser.modeAgent')}
+              </span>
+              {mode === value ? <Check size={13} className="shrink-0 text-emerald-500" /> : null}
+            </button>
+          ))}
+          {(agentId || links.length) ? <div className="my-1 h-px bg-border/60" /> : null}
+          {mode === 'mine'
+            ? links.map((l) => (
+                <button
+                  key={l.url}
+                  type="button"
+                  className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-primary/10"
+                  onClick={() => {
+                    setMoreOpen(false);
+                    go(l.url);
+                  }}
+                >
+                  <Home size={12} className="shrink-0 text-textMuted" />
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11px]">{l.label}</span>
+                </button>
+              ))
+            : null}
+          {agentId ? (
+            <button
+              type="button"
+              disabled={importingCookies || controlling}
+              className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-primary/10 disabled:opacity-40"
+              onClick={() => {
+                setMoreOpen(false);
+                void importCookies();
+              }}
+            >
+              <Cookie size={12} className="shrink-0 text-textMuted" />
+              <span className="min-w-0 flex-1 truncate">{t('aiChat.browser.importCookies')}</span>
+            </button>
+          ) : null}
+          <div className="my-1 h-px bg-border/60" />
+          <button
+            type="button"
+            className="flex w-full items-center gap-2 px-3 py-2 text-left hover:bg-primary/10"
+            onClick={() => {
+              setMoreOpen(false);
+              if (mode === 'agent') externalAgentUrl();
+              else external();
+            }}
+          >
+            <ExternalLink size={12} className="shrink-0 text-textMuted" />
+            <span className="min-w-0 flex-1 truncate">{t('aiChat.browser.openExternal')}</span>
+          </button>
+        </div>
+      ) : null}
+    </div>
+  ) : null;
+
   return (
     <div className="flex-1 min-h-0 flex flex-col" data-testid="browser-panel">
-      {agentId ? (
+      {agentId && !compactChrome ? (
         <div className="flex-shrink-0 flex items-center gap-1 border-b border-border px-1.5 py-1">
-          {modeButton('mine', 'aiChat.browser.modeMine', 'browser-mode-mine')}
           {modeButton('agent', 'aiChat.browser.modeAgent', 'browser-mode-agent')}
+          {modeButton('mine', 'aiChat.browser.modeMine', 'browser-mode-mine')}
+          <button
+            type="button"
+            onClick={() => void importCookies()}
+            disabled={importingCookies || controlling}
+            className="ml-auto shrink-0 inline-flex items-center gap-1 rounded border border-border/60 px-1.5 py-0.5 text-[10px] text-textMuted hover:bg-primary/10 hover:text-textMain disabled:opacity-40"
+            title={t('aiChat.browser.importCookiesHint')}
+            data-testid="browser-import-cookies"
+          >
+            <Cookie size={11} />
+            {t('aiChat.browser.importCookies')}
+          </button>
         </div>
       ) : null}
 
-      {mode === 'agent' ? (
-        <>
-          <div className="flex-shrink-0 flex items-center gap-1 border-b border-border px-1.5 py-1">
-            <button
-              type="button"
-              onClick={() => setRefreshKey((n) => n + 1)}
-              className="shrink-0 rounded p-1 text-textMuted hover:bg-primary/10"
-              title={t('aiChat.browser.reload')}
-              data-testid="browser-agent-refresh"
-            >
-              <RotateCw size={12} />
-            </button>
-            <span
-              className="min-w-0 flex-1 truncate font-mono text-[11px] text-textMuted"
-              data-testid="browser-agent-url"
-              title={agentUrl}
-            >
-              {agentUrl || t('aiChat.browser.agentIdle')}
-            </span>
-            <button
-              type="button"
-              onClick={externalAgentUrl}
-              disabled={!agentUrl}
-              className="shrink-0 rounded p-1 text-textMuted hover:bg-primary/10 disabled:opacity-40"
-              title={t('aiChat.browser.openExternal')}
-              data-testid="browser-agent-external"
-            >
-              <ExternalLink size={12} />
-            </button>
-          </div>
+      {cookieNotice ? (
+        <div
+          className="shrink-0 border-b border-border px-2 py-1 text-[11px] text-textMuted break-words"
+          data-testid="browser-cookie-notice"
+        >
+          {cookieNotice}
+        </div>
+      ) : null}
 
-          <div className="flex-1 min-h-0 overflow-auto bg-white dark:bg-neutral-900">
-            {frame ? (
-              // A picture, never a control surface: pointer-events off and no handler, so a
-              // click here cannot reach the session the agent is driving.
-              <img
-                src={`data:image/png;base64,${frame}`}
-                alt={agentTitle || agentUrl || 'agent browser'}
-                data-testid="browser-agent-frame"
-                draggable={false}
-                className="block w-full select-none pointer-events-none"
-              />
-            ) : (
-              <div className="h-full flex flex-col items-center justify-center gap-1 px-4 text-center">
-                <MonitorPlay size={20} className="text-textMuted/50" />
-                <div className="text-[11px] text-textMuted">
-                  {agentError || t('aiChat.browser.agentIdle')}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <div className="flex-shrink-0 px-2 py-0.5 text-[10px] leading-snug text-textMuted/70">
-            {agentError ? (
-              <span className="text-amber-500">{agentError}</span>
-            ) : (
-              <>
-                {agentNote}
-                {agentTitle ? ` · ${agentTitle}` : ''}
-              </>
-            )}
-          </div>
-        </>
+      {mode === 'agent' && agentId ? (
+        <SharedBrowserView
+          agent={agentId}
+          session={sessionId}
+          menu={moreMenu}
+          normalize={normalizeUrl}
+          onControl={setControlling}
+          onUrl={setAgentUrl}
+        />
       ) : (
         <>
           <div className="flex-shrink-0 flex items-center gap-1 border-b border-border px-1.5 py-1">
@@ -341,6 +395,8 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ suggestions, agentId
               data-testid="browser-address"
               className="min-w-0 flex-1 rounded-md border border-border bg-bgLight px-2 py-0.5 font-mono text-[11px] text-textMain outline-none focus:border-primary"
             />
+            {compactChrome ? moreMenu : (
+            <>
             <button
               type="button"
               onClick={() => go()}
@@ -360,9 +416,16 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ suggestions, agentId
             >
               <ExternalLink size={12} />
             </button>
+            </>
+            )}
           </div>
 
-          {links.length ? (
+          {agentId && (
+            <div className="shrink-0 border-b border-border bg-primary/5 px-2 py-1 text-[11px] text-textMuted">
+              {t('aiChat.browser.personalHint')}
+            </div>
+          )}
+          {links.length && !compactChrome ? (
             <div className="flex-shrink-0 flex flex-wrap items-center gap-1 border-b border-border/60 px-1.5 py-1">
               <Home size={10} className="text-textMuted" />
               {links.map((l) => (
@@ -396,7 +459,7 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ suggestions, agentId
           ) : null}
 
           <div className="flex-1 min-h-0 relative bg-white dark:bg-neutral-900">
-            {!url ? (
+            {!url && !refused ? (
               <div className="h-full flex flex-col items-center justify-center gap-1 px-4 text-center">
                 <Globe size={20} className="text-textMuted/50" />
                 <div className="text-[11px] text-textMuted">
@@ -443,9 +506,11 @@ export const BrowserPanel: React.FC<BrowserPanelProps> = ({ suggestions, agentId
             )}
           </div>
 
+          {compactChrome ? null : (
           <div className="flex-shrink-0 px-2 py-0.5 text-[10px] leading-snug text-textMuted/70">
             {isElectron ? t('aiChat.browser.electronNote') : t('aiChat.browser.framingNote')}
           </div>
+          )}
         </>
       )}
     </div>

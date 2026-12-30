@@ -294,16 +294,16 @@ jobs:
           with:
             python-version: "3.11"
 
-        - name: Sync dependencies with uv
-          run: uv sync --python 3.11
-
         - name: Install pip-audit
           run: pip install pip-audit
 
+        - name: Export locked runtime dependencies
+          # Audit uv.lock, not the scanner environment or the unpublished local project.
+          run: uv export --frozen --no-dev --no-emit-project --format requirements-txt --output-file requirements-audit.txt
+
         - name: Run pip-audit
-          # CI base Python ships setuptools 79.0.1 (PYSEC-2026-3447); upgrade
-          # before auditing so the scan is not poisoned by the runner image.
-          run: pip install -U setuptools && pip-audit --strict --progress-spinner=off --desc on
+          # The export includes transitive pins and hashes; do not resolve newer versions.
+          run: pip-audit -r requirements-audit.txt --no-deps --require-hashes --strict --progress-spinner=off --desc on
 
     codeql:
       name: CodeQL analysis

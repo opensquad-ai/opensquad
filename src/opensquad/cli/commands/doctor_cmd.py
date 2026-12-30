@@ -32,6 +32,31 @@ def _port_listening(host, port, timeout=1.0):
         return False
 
 
+def _browser_diagnostic() -> tuple[bool, str]:
+    """Probe the local CLI environment without installing software or opening a site."""
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return False, "Playwright unavailable in this interpreter. Install the Python playwright package."
+    try:
+        with sync_playwright() as driver:
+            executable = driver.chromium.executable_path
+            browser = driver.chromium.launch(headless=True, timeout=7000, args=["--disable-background-networking"])
+            try:
+                return True, f"Chromium {browser.version} started (headless). Configured executable {executable}"
+            finally:
+                browser.close()
+    except Exception as exc:
+        detail = str(exc).lower()
+        if "executable doesn't exist" in detail or "playwright install" in detail:
+            return False, "Missing Chromium revision. Run python -m playwright install chromium in this environment."
+        if isinstance(exc, PermissionError) or any(
+            k in detail for k in ("access denied", "eacces", "permission denied")
+        ):
+            return False, "Access denied starting Chromium. Check driver permissions and browser cache access."
+        return False, f"Chromium launch failed ({type(exc).__name__}). Check system dependencies and browser settings."
+
+
 def run_doctor(args):
     print(f"\n{'=' * 60}")
     print(f"  OpenSquad Doctor — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
@@ -55,6 +80,11 @@ def run_doctor(args):
         except ImportError:
             print(_err(f"{pkg} NOT INSTALLED"))
             issues += 1
+
+    ready, detail = _browser_diagnostic()
+    print((_ok if ready else _warn)(detail))
+    if not ready:
+        issues += 1
 
     # ── 2. Workspace ──
     print(

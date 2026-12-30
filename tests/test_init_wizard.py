@@ -105,6 +105,43 @@ def test_init_data_init_default_data_only_seeds_agents():
     )
 
 
+async def test_gateway_boot_leaves_first_registration_open_and_preserves_existing_web_users(monkeypatch):
+    """Run the real seeding logic, including any helpers hidden from the AST test."""
+    from app.api import registration_status
+    from app.models import Base, User
+    from sqlalchemy import select
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+    from opensquad.gateway.backend import init_data
+
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(init_data, "AsyncSessionLocal", sessions)
+    monkeypatch.setattr(
+        init_data, "_discover_seed_agents", lambda: [{"name": "Demo", "email": "demo@ai", "password": "local"}]
+    )
+    monkeypatch.setattr(init_data, "get_password_hash", lambda value: "seed-hash")
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+        await init_data.init_default_data()
+        await init_data.init_default_data()
+        async with sessions() as db:
+            assert (await registration_status(db))["registration_required"] is True
+            assert list(await db.scalars(select(User.email))) == ["demo@ai"]
+            db.add(User(id="local-web", name="User", email="user@example.com", hashed_password="chosen-by-user"))
+            await db.commit()
+        await init_data.init_default_data()
+        async with sessions() as db:
+            assert (await registration_status(db))["registration_required"] is False
+            assert dict((await db.execute(select(User.email, User.hashed_password))).all()) == {
+                "demo@ai": "seed-hash",
+                "user@example.com": "chosen-by-user",
+            }
+    finally:
+        await engine.dispose()
+
+
 # ── 2. /auth/register first-user gate (unit-level with mocked DB) ─────────
 
 

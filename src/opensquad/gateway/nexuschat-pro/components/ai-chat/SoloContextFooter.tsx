@@ -272,6 +272,11 @@ export const SoloContextFooter: React.FC<SoloContextFooterProps> = ({
       hitShare: billed > 0 ? (hit / billed) * 100 : 0,
       /** No turn ever reported usage yet → nothing to divide by. */
       unavailable: reported <= 0,
+      /** Usage was reported, but not one turn ever reported a cache hit.
+       *  Local relays (trae2api-web, measured 2026-10-31) answer an
+       *  OpenAI-compatible endpoint with Claude-shaped usage where the cache
+       *  field is always 0 — the panel then reads 0.0% with no explanation. */
+      unreported: reported > 0 && hit <= 0,
       /** Turns excluded from the split — reported to the reader, not hidden. */
       estimatedTurns,
     };
@@ -448,6 +453,19 @@ export const SoloContextFooter: React.FC<SoloContextFooterProps> = ({
                           : `${cache.hitPct.toFixed(1)}%`}
                       </span>
                     </div>
+                    {!cache.unavailable && cache.unreported ? (
+                      // A flat 0.0% is indistinguishable from a broken counter.
+                      // Say what it means instead of leaving the number bare.
+                      <p
+                        data-testid="cache-hit-unreported"
+                        className="text-[11px] leading-snug text-textMuted/80"
+                      >
+                        {t('contextViewer.cacheHitNone', {
+                          defaultValue:
+                            'No cache hits were reported. Some models or local gateways omit the cache breakdown — 0% does not mean caching is off.',
+                        })}
+                      </p>
+                    ) : null}
                     {cache.unavailable ? (
                       // No turn has ever reported usage: there is no denominator,
                       // so the split would be a fabricated 0 / everything-uncached
@@ -617,7 +635,11 @@ export const SoloContextFooter: React.FC<SoloContextFooterProps> = ({
 
       {/* One row: Folder | Mode | … | Model/Effort | Token ring */}
       <div className="flex items-center gap-1.5 min-h-[28px] px-0.5">
-        <div ref={cwdRootRef} className="relative min-w-0 max-w-[min(28%,180px)] shrink">
+        {/* Phone: the row has spare room, so the folder name may take up to
+            ~46% (still capped at 180px) instead of the old 28%; the span below
+            must carry min-w-0 or `truncate` never kicks in and a long workspace
+            name paints over the 本地/Worktree chip. */}
+        <div ref={cwdRootRef} className="relative min-w-0 max-w-[min(46%,200px)] md:max-w-[min(28%,180px)] shrink overflow-hidden">
           <button
             type="button"
             onClick={() => {
@@ -629,13 +651,13 @@ export const SoloContextFooter: React.FC<SoloContextFooterProps> = ({
               }
               void copyCwd();
             }}
-            className={`flex items-center gap-1 min-w-0 text-left border-0 bg-transparent p-0 group ${
+            className={`flex w-full items-center gap-1 min-w-0 text-left border-0 bg-transparent p-0 group ${
               canPick || cwd ? 'cursor-pointer' : 'cursor-default'
             }`}
             title={cwd || 'Select project folder'}
           >
-            <FolderOpen size={12} className="text-textMuted/70 shrink-0 group-hover:text-textMuted" />
-            <span className="text-[11px] text-textMuted/70 truncate group-hover:text-textMuted">
+            <FolderOpen size={12} className="text-textMuted shrink-0 group-hover:text-primary" />
+            <span className="min-w-0 flex-1 text-[12px] text-textMuted truncate group-hover:text-primary">
               {cwd ? displayName : 'No project directory'}
             </span>
             {canPick && (
@@ -745,7 +767,7 @@ export const SoloContextFooter: React.FC<SoloContextFooterProps> = ({
             {max ? `${pct}%` : '—'}
           </span>
           {max > 0 ? (
-            <span className="text-[10px] text-textMuted/65 tabular-nums">
+            <span className="text-[11px] text-textMuted tabular-nums">
               {fmtTokens(used)}
             </span>
           ) : null}

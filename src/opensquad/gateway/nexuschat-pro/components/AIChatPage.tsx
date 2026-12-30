@@ -35,7 +35,9 @@ import {
   Bot,
 } from 'lucide-react';
 
+import { sessionDisplayName } from '../utils/sessionDisplay';
 import { useTranslation } from 'react-i18next';
+import { nextPending, usePendingQueue, type PendingDelivery } from './ai-chat/usePendingQueue';
 import { getAiWsService, AIWebSocketStatus } from '../services/aiWebSocket';
 import { agentSessionAPI, authAPI, adminAPI, gitAPI, AdminAgent, modelCardAPI, ModelCardInfo, skillAPI, SkillInfo } from '../services/api';
 import type { AgentSession } from '../services/api';
@@ -51,6 +53,7 @@ import {
   formatUserSkillDisplayContent,
   genTimelineUID,
   isEmptySessionDraft,
+  isLifecycleInfoText,
   mergeAdjacentWorkflowEntries,
   previousRenderedEntryKind,
   sessionMessageIdentity,
@@ -64,8 +67,17 @@ import {
   type TimelineEntry,
   type WorkflowBlock,
   type WorkflowEvent,
+  timelineHasOpenTurn,
 } from '../utils/aiChatTimeline';
 import { pushCwdRecent } from '../utils/cwdRecents';
+import {
+  armCommandReceipt,
+  cancelCommandReceipt,
+  clearCommandReceipts,
+  frameSessionId,
+  setCommandReceiptFailureHandler,
+} from '../utils/commandReceipt';
+import { isSessionRowBusy } from '../utils/sessionBusy';
 import { exportSessionToMarkdown, type SessionExportResult } from '../utils/sessionExport';
 import {
   clearComposerDraft,
@@ -87,10 +99,13 @@ import { pickSessionLiveTimeline } from '../utils/sessionLiveTimeline';
 import {
   mergeSessionTokenStats,
 } from '../utils/sessionTokenStats';
+import { useSessionPaging } from '../hooks/useSessionPaging';
+import { useWorkflowGroups } from '../hooks/useWorkflowGroups';
 import { useTextSelectionFreeze } from '../hooks/useTextSelectionFreeze';
 import { useIsCompactAgentWeb, useIsMobileViewport } from '../hooks/useMatchMedia';
 import { useAgentWebVoice } from '../hooks/useAgentWebVoice';
 import { useAgentWebSocket } from '../hooks/useAgentWebSocket';
+import type { SessionHydrationReplay } from '../utils/sessionHydrationReplay';
 import {
   flattenArchivedSections,
   logMediaDebug,
@@ -150,12 +165,17 @@ import {
 } from '../utils/workspaceStore';
 // Cross-surface event names — shared with the panels that ask for a tab.
 import { OPEN_SESSION_TAB_EVENT, openFilesRail } from '../utils/uiEvents';
+import {
+  OPEN_TOOL_TARGET_EVENT,
+  type OpenToolTargetDetail,
+} from '../utils/toolActionCard';
+import { OPEN_NOTES_TAB_EVENT, type OpenNotesTabDetail } from '../utils/notesTab';
 import { paneViewForKey, type PaneViewId } from '../utils/paneViews';
 
 // AI Chat sub-components
 import { MessageBubble, ChatMessage, FileAttachment } from './ai-chat/MessageBubble';
 import { StreamingMessage } from './ai-chat/StreamingMessage';
-import { SoloActivityRow, mergeWorkflowBlocks } from './ai-chat/SoloActivityRow';
+import { SoloActivityRow } from './ai-chat/SoloActivityRow';
 import {
   indexHtmlEmbedsByAssistantMessage,
   HtmlEmbedBlock,
@@ -167,6 +187,8 @@ import { SessionChangesBar, COMMIT_PUSH_MESSAGE, type SessionChangesSummary } fr
 import { GitRepoBar } from './ai-chat/GitRepoBar';
 import { RestoreCheckpointModal } from './ai-chat/RestoreCheckpointModal';
 import { WorkspaceTabBar } from './ai-chat/WorkspaceTabBar';
+import { MobileTopBar } from './ai-chat/MobileTopBar';
+import { MobileTabBar, type MobileTabId } from './ai-chat/MobileTabBar';
 import { CloseWorkspaceModal } from './ai-chat/CloseWorkspaceModal';
 import { CreateWorkspaceModal } from './ai-chat/CreateWorkspaceModal';
 import { confirmDiscardFileDirty, prefetchWorkspaceFile, getWorkspaceFileCache } from './ai-chat/WorkspaceFileEditor';
@@ -474,13 +496,8 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   /** Narrow viewports: side rails overlay so the chat column never collapses. */
   const isCompactLayout = useIsCompactAgentWeb();
   const isMobileViewport = useIsMobileViewport();
-  const [sessionSidebarOpen, setSessionSidebarOpen] = useState(() => {
-    if (typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches) {
-      return false;
-    }
-    return true;
-  });
-  /** Session search modal — Ctrl/Cmd+K or "搜索" sidebar button. */
+  const [sessionSidebarOpen, setSessionSidebarOpen] = useState(!isCompactLayout);
+  /** Session search modal. */
   const [sessionSearchOpen, setSessionSearchOpen] = useState(false);
   /** Mirrored from SessionSidebar — used by the search modal for title lookup. */
   const [sidebarSessions, setSidebarSessions] = useState<AgentSession[]>([]);
@@ -517,18 +534,15 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   const closeAgentSwitcher = useCallback(() => setAgentSwitcherOpen(false), []);
   /** In-chat Skill 库 / 插件 / 角色 / 统计：keep SessionSidebar, replace center + files. */
   const [libraryView, setLibraryView] = useState<null | 'skills' | 'plugins' | 'roles' | 'stats'>(null);
-  const [filesPanelOpen, setFilesPanelOpen] = useState(() => {
+  const [initialDesktopFilesOpen] = useState(() => {
     try {
-      if (typeof window !== 'undefined' && window.matchMedia('(max-width: 767px)').matches) {
-        return false;
-      }
       const raw = localStorage.getItem('opensquad.filesPanel.open');
-      if (raw === null) return true;
-      return raw === 'true';
+      return raw === null || raw === 'true';
     } catch {
       return true;
     }
   });
+  const [filesPanelOpen, setFilesPanelOpen] = useState(!isCompactLayout && initialDesktopFilesOpen);
   const [filesPanelWidth, setFilesPanelWidth] = useState(() => {
     try {
       const raw = localStorage.getItem('opensquad.filesPanel.width');
@@ -551,6 +565,44 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
    * directory with nothing on screen to say so.
    */
   const [workspaceWarning, setWorkspaceWarning] = useState('');
+  /**
+   * A user command that never produced its confirming frame. The agent is
+   * allowed to answer with "nothing to do" (empty-draft reuse, a switch to the
+   * session you are on), and from here that is indistinguishable from a lost
+   * command — so the receipt turns silence into this notice instead of leaving
+   * the button looking dead. See utils/commandReceipt.
+   */
+  const [commandFailure, setCommandFailure] = useState<{
+    kind?: 'agent-error';
+    label: string;
+    hint: string;
+    waitedMs: number;
+  } | null>(null);
+  const commandFailureTimerRef = useRef<number | null>(null);
+
+  // The WS layer calls this when a receipt times out; register once.
+  useEffect(() => {
+    setCommandReceiptFailureHandler((f) => {
+      setCommandFailure({ kind: f.kind, label: f.label, hint: f.hint, waitedMs: f.waitedMs });
+    });
+    return () => {
+      setCommandReceiptFailureHandler(null);
+      clearCommandReceipts();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!commandFailure) return;
+    if (commandFailureTimerRef.current) window.clearTimeout(commandFailureTimerRef.current);
+    commandFailureTimerRef.current = window.setTimeout(() => setCommandFailure(null), 15000);
+    return () => {
+      if (commandFailureTimerRef.current) window.clearTimeout(commandFailureTimerRef.current);
+      commandFailureTimerRef.current = null;
+    };
+  }, [commandFailure]);
+
+  // A receipt armed against the old agent means nothing after a switch.
+  useEffect(() => () => clearCommandReceipts(), [agentId]);
   const [fileDirtyMap, setFileDirtyMap] = useState<Record<string, boolean>>({});
   const [tabSessionTitles, setTabSessionTitles] = useState<Record<string, string>>({});
   const pendingOpenSessionTabRef = useRef(false);
@@ -592,7 +644,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     setFilesPanelOpen(true);
     if (isCompactLayout) setSessionSidebarOpen(false);
     try {
-      localStorage.setItem('opensquad.filesPanel.open', 'true');
+      if (!isCompactLayout) localStorage.setItem('opensquad.filesPanel.open', 'true');
     } catch {
       /* ignore */
     }
@@ -611,7 +663,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       setFilesPanelOpen(true);
     }
     try {
-      localStorage.setItem('opensquad.filesPanel.open', mobile ? 'false' : 'true');
+      if (!mobile) localStorage.setItem('opensquad.filesPanel.open', 'true');
     } catch {
       /* ignore */
     }
@@ -695,10 +747,8 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   const messagesContainerRef = useRef<HTMLDivElement>(null); // messages scroll container
   const pendingFilePushesRef = useRef<ChatMessage[]>([]);
   const pendingHydrationMediaRef = useRef<ChatMessage[]>([]); // media history received while hydrating
-  /** Workflow WS events buffered while hydrating so they are not double-appended after snapshot replace. */
-  const pendingHydrationWorkflowEventsRef = useRef<Array<{ event: WorkflowEvent; status: string | null }>>([]);
-  /** Final assistant replies that arrived while hydrating (avoid full-replace wipe). */
-  const pendingHydrationFinalsRef = useRef<ChatMessage[]>([]);
+  /** Per-session ordered replay log: a snapshot must not overwrite concurrent live frames. */
+  const pendingHydrationReplayRef = useRef<SessionHydrationReplay>(new Map());
   /** When true, next hydrate merges archive into the live timeline instead of full replace. */
   const compressionHydrationPendingRef = useRef(false);
   const filePushDedupRef = useRef<Map<string, number>>(new Map());
@@ -760,7 +810,16 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     isFrozenRef: textSelectFrozenRef,
   } = useTextSelectionFreeze(messagesContainerRef, liveSelectView);
   const displayTimeline = selectFrozenView.entries;
-  const displayStreamingText = composeAssistantDisplayContent(selectFrozenView.streaming || '').trim();
+  // `streaming` only changes when the stream advances, but this component
+  // re-renders for hovers, tab switches and every timeline commit — and the
+  // cleanup pipeline runs ~15 regex passes over the full text. Memoize on the
+  // text itself; dependencies must stay primitive or this defeats the purpose.
+  const displayStreamingText = useMemo(
+    () => composeAssistantDisplayContent(selectFrozenView.streaming || '').trim(),
+    [selectFrozenView.streaming],
+  );
+
+  const { lastIncompleteWorkflowIdx, getMergedWorkflow } = useWorkflowGroups(displayTimeline);
 
   const sessionBootstrapDoneRef = useRef(false); // true after first canonical timeline set on connect
   const sessionReloadSeqRef = useRef(0);
@@ -834,51 +893,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   const [contextViewerSessionId, setContextViewerSessionId] = useState<string | null>(null);
   const [isCompressingContext, setIsCompressingContext] = useState(false);
 
-  // Lazy loading state — **per session**.
-  //
-  // This used to be a single `hasMoreHistory` + offset/anchor pair guarded by
-  // `hasMoreHistorySid`. That made "scroll up for older" impossible for any
-  // session that was not the one those refs described: opening an older session
-  // from the sidebar renders it as a *mirrored* pane (AIChatPage owns its live
-  // bucket), so the pane's own pager is off and the parent's flags belonged to
-  // another session — the reported "刷新后只能看到上一个任务流，更早的加载不出来".
-  const [pagingBySid, setPagingBySid] = useState<
-    Record<string, { hasMore: boolean; loading: boolean }>
-  >({});
-  const pagingBySidRef = useRef(pagingBySid);
-  pagingBySidRef.current = pagingBySid;
-  const setPaging = useCallback(
-    (sid: string, patch: Partial<{ hasMore: boolean; loading: boolean }>) => {
-      const id = String(sid || '').trim();
-      if (!id) return;
-      setPagingBySid((prev) => {
-        const cur = prev[id] || { hasMore: false, loading: false };
-        const next = { ...cur, ...patch };
-        if (next.hasMore === cur.hasMore && next.loading === cur.loading) return prev;
-        return { ...prev, [id]: next };
-      });
-    },
-    [],
-  );
-  /**
-   * Per-session paging cursor.
-   * `offset` counts messages already painted (from the tail) and `anchor` is the
-   * identity of the OLDEST painted message. The anchor pins the window to a
-   * message, so pages can never overlap: a tail-relative offset silently re-aims
-   * backwards every time the live turn appends messages, which re-fetches a
-   * window that is already on screen (nothing visibly changes) and can paint the
-   * user's own bubble twice.
-   */
-  const pagingCursorRef = useRef<Record<string, { offset: number; anchor: string | null }>>({});
-  const setPagingCursor = useCallback(
-    (sid: string, patch: Partial<{ offset: number; anchor: string | null }>) => {
-      const id = String(sid || '').trim();
-      if (!id) return;
-      const cur = pagingCursorRef.current[id] || { offset: 0, anchor: null };
-      pagingCursorRef.current[id] = { ...cur, ...patch };
-    },
-    [],
-  );
+  const { pagingBySid, pagingBySidRef, setPaging, pagingCursorRef, setPagingCursor } = useSessionPaging();
   /** Paging state of the session the live chat slot is showing. */
   const livePaging = currentSessionId ? pagingBySid[currentSessionId] : undefined;
   const loadingSessionIdRef = useRef<string | null>(null); // session being lazily loaded
@@ -919,8 +934,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   // ---- Pending message queue (per-session only; other sessions run in parallel) ----
   // When a *specific* session is busy, further sends to that same session park here.
   // Different sessions send immediately (backend parallel turns).
-  interface PendingMessage {
-    id: string;
+  interface PendingMessage extends PendingDelivery {
     text: string;
     images: string[];
     attachments: UploadedFile[];
@@ -929,20 +943,17 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     skillName?: string;
     /** Selections (chat / workspace file) carried by this parked message. */
     quotes?: ComposerQuote[];
-    /** Target session for multi-pane / multi-tab sends */
-    sessionId?: string;
     paneId?: string;
-    /** 引导注入：已发往后端注入队列，等当前工具轮结束后的下一轮进模型上下文。 */
-    steered?: boolean;
   }
-  const [pendingMessages, setPendingMessages] = useState<PendingMessage[]>([]);
+  const { pendingMessages, setPendingMessages, pendingMessagesRef, onChatReceipt } =
+    usePendingQueue<PendingMessage>(currentUser?.id, agentId, setWorkspaceWarning);
+  const [queueReady, setQueueReady] = useState(false);
+  useEffect(() => { setQueueReady(false); }, [agentId, currentUser?.id]);
   const [pendingCollapsed, setPendingCollapsed] = useState(false);
-  const pendingMessagesRef = useRef<PendingMessage[]>([]);
   const isFlushingPendingRef = useRef(false);
   /** Blocks rapid double-send per session until the backend acknowledges the turn. */
   const outboundPendingBySessionRef = useRef<Record<string, boolean>>({});
   const outboundPendingTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
-  const pendingQueueHydratedKeyRef = useRef<string | null>(null);
   /** Session ids currently running a parallel turn (from busy_sessions events). */
   const [busySessions, setBusySessions] = useState<string[]>([]);
   const busySessionsRef = useRef<string[]>([]);
@@ -955,7 +966,6 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   useEffect(() => {
     pendingPrimarySessionIdRef.current = pendingPrimarySessionId;
   }, [pendingPrimarySessionId]);
-  useEffect(() => { pendingMessagesRef.current = pendingMessages; }, [pendingMessages]);
   useEffect(() => { busySessionsRef.current = busySessions; }, [busySessions]);
   // Publish the in-flight turn count so the desktop-update flow can warn before
   // quitting to install (warn-only; see utils/agentActivity).
@@ -1058,79 +1068,6 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   const isOutboundPending = useCallback((sid: string) => {
     return !!outboundPendingBySessionRef.current[sid || '__default__'];
   }, []);
-
-  /** One queue per agent so split panes can park messages for different sessions. */
-  const pendingQueueStorageKey = useCallback(() => {
-    return `ai_chat_pending_queue:${agentId}`;
-  }, [agentId]);
-
-  // Hydrate agent-level pending queue (migrate legacy per-session keys once).
-  useEffect(() => {
-    if (!agentId) return;
-    const key = pendingQueueStorageKey();
-    if (pendingQueueHydratedKeyRef.current === key) return;
-    pendingQueueHydratedKeyRef.current = key;
-    try {
-      let merged: PendingMessage[] = [];
-      const raw = localStorage.getItem(key);
-      if (raw) {
-        const parsed = JSON.parse(raw);
-        if (Array.isArray(parsed)) {
-          // `steered` items are already inside the agent's turn: the runner
-          // persists them as messages with `steer: true`, and the rebuild renders
-          // them as rows in the tool fold. Restoring them here would show the same
-          // interjection a second time as an ordinary outgoing bubble.
-          merged = parsed.filter((m) => m && typeof m.id === 'string' && !m.steered);
-        }
-      }
-      // Migrate legacy per-session queues into the agent-level key
-      const prefix = `ai_chat_pending_queue:${agentId}:`;
-      for (let i = 0; i < localStorage.length; i++) {
-        const k = localStorage.key(i);
-        if (!k || !k.startsWith(prefix) || k === key) continue;
-        try {
-          const legacy = JSON.parse(localStorage.getItem(k) || '[]');
-          if (Array.isArray(legacy)) {
-            const sid = k.slice(prefix.length);
-            for (const m of legacy) {
-              if (m && typeof m.id === 'string' && !m.steered) {
-                merged.push({
-                  ...m,
-                  sessionId: m.sessionId || (sid !== 'nosession' ? sid : undefined),
-                });
-              }
-            }
-          }
-          localStorage.removeItem(k);
-        } catch { /* ignore */ }
-      }
-      // Dedupe by id
-      const seen = new Set<string>();
-      merged = merged.filter((m) => {
-        if (seen.has(m.id)) return false;
-        seen.add(m.id);
-        return true;
-      });
-      setPendingMessages(merged);
-      if (merged.length) localStorage.setItem(key, JSON.stringify(merged));
-    } catch {
-      setPendingMessages([]);
-    }
-  }, [agentId, pendingQueueStorageKey]);
-
-  // Persist pending queue for refresh recovery.
-  useEffect(() => {
-    if (!agentId) return;
-    if (pendingQueueHydratedKeyRef.current == null) return;
-    const key = pendingQueueStorageKey();
-    try {
-      // A consumed steer belongs to the tool fold, never to the queue: keep it out
-      // of storage so a refresh cannot resurrect it as an outgoing bubble.
-      const persistable = pendingMessages.filter((m) => !m.steered);
-      if (persistable.length === 0) localStorage.removeItem(key);
-      else localStorage.setItem(key, JSON.stringify(persistable));
-    } catch { /* ignore quota */ }
-  }, [pendingMessages, agentId, pendingQueueStorageKey]);
 
   // Workflow fold auto-expand level (Settings → General); does not override manual toggles.
   const [workflowExpandLevel] = useWorkflowExpandLevel();
@@ -1286,14 +1223,17 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   );
 
   const contextEntries = useMemo(
-    () => flattenTimelineToContextEntries(timeline, currentSessionId),
-    [flattenTimelineToContextEntries, timeline, currentSessionId],
+    () => showContextViewer && (!contextViewerSessionId || contextViewerSessionId === currentSessionId)
+      ? flattenTimelineToContextEntries(timeline, currentSessionId)
+      : [],
+    [showContextViewer, contextViewerSessionId, flattenTimelineToContextEntries, timeline, currentSessionId],
   );
 
   // 详情面板的数据源跟随 contextViewerSessionId，而不是焦点会话：非焦点会话
   // 按 tokenStats 同一套优先级解析（live bucket → 磁盘缓存），保证面板里的
   // 「上下文构成」与「原始消息」永远来自同一条会话。
   const contextViewerEntries = useMemo((): ContextEntry[] => {
+    if (!showContextViewer) return [];
     const sid = contextViewerSessionId;
     if (!sid || sid === currentSessionId) return contextEntries;
     const live = pickSessionLiveTimeline(liveTimelinesBySession, sid);
@@ -1302,6 +1242,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       ?? [];
     return flattenTimelineToContextEntries(source, sid);
   }, [
+    showContextViewer,
     contextViewerSessionId,
     currentSessionId,
     contextEntries,
@@ -1535,14 +1476,13 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     if (!sid) return;
     const paging = pagingBySidRef.current[sid];
     if (!paging?.hasMore || paging.loading) return;
-    const cursor = pagingCursorRef.current[sid] || { offset: 0, anchor: null };
+    const requestedCursor = pagingCursorRef.current[sid];
+    const cursor = requestedCursor || { offset: 0, anchor: null };
 
     setPaging(sid, { loading: true });
-    const el = messagesContainerRef.current;
-    const prevScrollHeight = el ? el.scrollHeight : 0;
-    // Snapshot BEFORE this page is counted; the state updater below runs after
-    // the synchronous body, so reading the cursor there would double-count.
-    const loadedBeforePage = cursor.offset;
+    // A mirrored panel has its own scroll element. Never move another pane.
+    const el = loadingSessionIdRef.current === sid ? messagesContainerRef.current : null;
+    let previousHeight: number | undefined;
     let olderEntries: TimelineEntry[] = [];
     /** Merge this page into whichever timeline owns `sid`. */
     const mergeInto = (prev: TimelineEntry[]) =>
@@ -1558,6 +1498,8 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         agentId, sid, cursor.offset, SESSION_HISTORY_PAGE_SIZE,
         cursor.anchor || undefined,
       );
+      // A newer hydrate may have replaced this session while the page was in flight.
+      if (pagingCursorRef.current[sid] !== requestedCursor) return;
       const session = resp.session;
       if (session && (session.messages?.length > 0 || session.events?.length > 0)) {
         olderEntries = buildTimelineFromSession(
@@ -1569,20 +1511,18 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         // live turn has appended in the meantime.
         const nextAnchor =
           sessionMessageIdentity((session.messages || [])[0]) || cursor.anchor;
-        setPagingCursor(sid, { anchor: nextAnchor });
+        const loadedThroughPage = cursor.offset + (session.messages?.length || 0);
+        setPagingCursor(sid, { offset: loadedThroughPage, anchor: nextAnchor });
         if (olderEntries.length > 0) {
           const cacheWrite = (next: TimelineEntry[]) =>
             putCachedSessionTimeline(agentId, sid, next, {
               complete: !(session.has_more ?? false),
-              // NOTE: computed from the cursor's pre-increment value —
-              // reading it here would already include this page (React runs
-              // updaters after the synchronous body), inflating the count and
-              // desyncing the cursor on the next cache restore.
-              messageCount: loadedBeforePage,
+              messageCount: loadedThroughPage,
               totalMessages: session.total_messages,
               oldestMessageId: nextAnchor || undefined,
             });
           if (loadingSessionIdRef.current === sid) {
+            previousHeight = el?.scrollHeight;
             // The live slot's timeline is the top-level one.
             //
             // Cross-seam renormalization: each page is rebuilt independently,
@@ -1606,7 +1546,6 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
               return out;
             });
           }
-          setPagingCursor(sid, { offset: loadedBeforePage + (session.messages?.length || 0) });
         }
         setPaging(sid, { hasMore: session.has_more ?? false });
       } else {
@@ -1616,13 +1555,14 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       console.warn('[AIChatPage] Failed to load more history:', err.message);
     } finally {
       setPaging(sid, { loading: false });
-      // Restore scroll position after prepending
-      requestAnimationFrame(() => {
-        if (el) {
-          const newScrollHeight = el.scrollHeight;
-          el.scrollTop = newScrollHeight - prevScrollHeight;
-        }
-      });
+      if (el && previousHeight !== undefined) {
+        const height = previousHeight;
+        requestAnimationFrame(() => {
+          if (messagesContainerRef.current === el && loadingSessionIdRef.current === sid) {
+            el.scrollTop += el.scrollHeight - height;
+          }
+        });
+      }
     }
   }, [agentId, setPaging, setPagingCursor]);
 
@@ -1733,9 +1673,8 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     onBackendLost: handleBackendLost,
     pageActiveRef,
     pendingFilePushesRef,
-    pendingHydrationFinalsRef,
     pendingHydrationMediaRef,
-    pendingHydrationWorkflowEventsRef,
+    pendingHydrationReplayRef,
     pendingPrimarySessionIdRef,
     pendingSessionTitleRef,
     pinComposerLanding,
@@ -1753,6 +1692,8 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     setAgentModeBySession,
     setAgentStatus,
     setBusySessions,
+    setQueueReady,
+    onChatReceipt,
     setCardNameBySession,
     setCurrentCardName,
     setCurrentSessionId,
@@ -1818,6 +1759,28 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     () => Object.keys(isStreamingBySession).filter((sid) => isStreamingBySession[sid]),
     [isStreamingBySession],
   );
+
+  /**
+   * A session this device is NOT looking at that is producing output right now —
+   * in practice the other device (desktop ↔ phone) just switched to or created
+   * a session and started a turn. The gateway already forwards those frames to
+   * every device of the pair; this client just drops them because they belong
+   * to another session, so without this hint the pane looks frozen.
+   * Phone only: on desktop the session list / other panes already show it.
+   */
+  const remoteStreamingSessionId = useMemo(() => {
+    if (!isCompactLayout) return null;
+    const cur = currentSessionId || '';
+    const others = streamingSessionIds.filter((sid) => sid && sid !== cur);
+    return others.length ? others[others.length - 1] : null;
+  }, [isCompactLayout, streamingSessionIds, currentSessionId]);
+
+  const remoteStreamingTitle = useMemo(() => {
+    if (!remoteStreamingSessionId) return '';
+    const fromTabs = tabSessionTitles[remoteStreamingSessionId];
+    const fromList = sidebarSessions.find((s) => s.id === remoteStreamingSessionId)?.title;
+    return (fromTabs || fromList || '').trim() || remoteStreamingSessionId.slice(-6);
+  }, [remoteStreamingSessionId, tabSessionTitles, sidebarSessions]);
 
   // Whether the focused session is busy (other sessions may still accept parallel sends).
   const isAgentBusy = useMemo(
@@ -2056,7 +2019,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       try {
         // Avoid hydration merge resurrecting withdrawn turns from WS buffers.
         pendingHydrationMediaRef.current = [];
-        pendingHydrationWorkflowEventsRef.current = [];
+        pendingHydrationReplayRef.current.delete(targetSid);
 
         if (dirName && root && checkpointId) {
           await adminAPI.revertSessionChanges(dirName, checkpointId, root);
@@ -2093,8 +2056,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         setIsStreaming(false);
         setAgentStatus('idle');
         setTurnStartedMs(undefined);
-        setPendingMessages([]);
-        clearOutboundTurnPending();
+        clearOutboundTurnPending(targetSid || "__default__");
         const composer = resolveComposerApi(targetSid);
         if (composer) {
           composer.setText(refillText);
@@ -2273,7 +2235,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         (targetSessionId && cardNameBySessionRef.current[targetSessionId]) ||
         currentCardNameRef.current ||
         undefined;
-      wsServiceRef.current?.sendMessage(
+      const sent = wsServiceRef.current?.sendMessage(
         wsText,
         allImages.length > 0 ? allImages : undefined,
         nonImageAttachments,
@@ -2286,9 +2248,8 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       console.info('[AIChatPage] deliverMessage → WS steer', {
         targetSessionId,
         clientId: steerUid,
-        textHead: wsText.slice(0, 80),
       });
-      return;
+      return sent;
     }
 
     // Build structured file attachments for display
@@ -2313,7 +2274,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
 
     // Add user message to timeline (display text without [File: ...],
     // attachments stored separately for card rendering)
-    const userUid = genUID();
+    const userUid = payload.clientId || genUID();
     // Second-precision UTC to match server utc_now_iso(); store message_id for checkpoint/withdraw
     const userTs = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
     const userMsg: ChatMessage = {
@@ -2324,6 +2285,78 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       images: allImages.length > 0 ? allImages : undefined,
       attachments: fileAtts.length > 0 ? fileAtts : undefined,
     };
+    // Checkpoint dirty files at send time (for per-message withdraw).
+    {
+      const root = targetSessionId && targetSessionId !== currentSessionIdRef.current
+        ? getSessionMeta(agentId, targetSessionId)?.projectPath?.trim()
+        : (agentCwd || defaultCwd || '').trim();
+      const dirName = agentProfile?.dir_name || agentId;
+      if (root && dirName) {
+        void adminAPI.checkpointSessionChanges(dirName, userUid, root).catch(() => {});
+      }
+    }
+
+    // Lock project path for this session on first user message (Solo archive grouping).
+    {
+      // A parked turn already has a project. Never rebind it to the visible pane.
+      const pathToLock = payload.clientId ? '' : (
+        (targetSessionId && getSessionMeta(agentId, targetSessionId)?.projectPath)
+        || agentCwd || defaultCwd || ''
+      ).trim();
+      if (pathToLock) {
+        const sid = targetSessionId || currentSessionIdRef.current;
+        // 会话级 cwd 一并钉住：本地会话不得在别的草稿切到 Worktree 模式（改了
+        // agent 级 cwd）后被牵连改道，反之亦然。此后该会话的 cwd 不再跟随
+        // agent 级兜底值。
+        const lockDirName = agentProfile?.dir_name || agentId;
+        if (sid) {
+          setSessionProjectPath(agentId, sid, pathToLock);
+          void adminAPI.setWorkingDirectory(lockDirName, pathToLock, sid).catch(() => {});
+          pendingProjectPathRef.current = null;
+        } else {
+          pendingProjectPathRef.current = pathToLock;
+        }
+      }
+    }
+
+    logMediaDebug('handleSend-payload', {
+      textLength: wsText.length,
+      nonImageAttachmentCount: nonImageAttachments.length,
+      viewingHistorySession: viewingHistorySessionRef.current,
+      currentSessionId: currentSessionIdRef.current,
+      targetSessionId,
+    });
+
+    // Always route by explicit targetSessionId via sendMessage.
+    // Do NOT branch on viewingHistorySession React state: prepareSessionForSend
+    // clears the ref synchronously but setState is async, so a stale `true`
+    // would call switchAndReply(oldCurrentSessionId) and crosstalk to session A.
+    const paneCard =
+      (targetSessionId && cardNameBySessionRef.current[targetSessionId]) ||
+      (!payload.clientId || targetSessionId === currentSessionIdRef.current ? currentCardNameRef.current : '') ||
+      undefined;
+    console.info('[AIChatPage] deliverMessage → WS', {
+      targetSessionId,
+      viewingHistorySession: viewingHistorySessionRef.current,
+      currentSessionId: currentSessionIdRef.current,
+      wsStatus: wsServiceRef.current?.getStatus?.() ?? 'n/a',
+      model_card: paneCard || null,
+    });
+    const sent = wsServiceRef.current?.sendMessage(
+      wsText,
+      allImages.length > 0 ? allImages : undefined,
+      nonImageAttachments,
+      {
+        client_id: userUid,
+        session_id: targetSessionId || undefined,
+        model_card: paneCard,
+      },
+    );
+    if (!sent) {
+      setWorkspaceWarning(t('aiChat.sendUnavailable'));
+      clearOutboundTurnPending(targetSessionId || '__default__');
+      return false;
+    }
     // Mid-turn insert: seal previous Working → Worked above the new user bubble.
     // Do NOT cancel open tools (unlike Stop) — the runner will continue / interrupt
     // via the new message; UI just closes the old fold's live timer.
@@ -2338,7 +2371,9 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         ? (liveTimelinesBySessionRef.current[sid] ?? [])
         : (timelineRef.current ?? []);
       const next: TimelineEntry[] = [
-        ...sealIncompleteWorkflows(prevBucket, {
+        ...sealIncompleteWorkflows(prevBucket.filter(entry =>
+          entry._uid !== userUid && !(entry.kind === 'message' && entry.data.message_id === userUid)
+        ), {
           fallbackStartedMs: turnStartedMsRef.current,
         }),
         {
@@ -2356,38 +2391,10 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         setTimelineState(next);
       }
     }
-    setTurnStartedMs(undefined);
-
-    // Checkpoint dirty files at send time (for per-message withdraw).
-    {
-      const root = (agentCwd || defaultCwd || '').trim();
-      const dirName = agentProfile?.dir_name || agentId;
-      if (root && dirName) {
-        void adminAPI.checkpointSessionChanges(dirName, userUid, root).catch(() => {});
-      }
-    }
-
-    // Lock project path for this session on first user message (Solo archive grouping).
-    {
-      const pathToLock = (agentCwd || defaultCwd || '').trim();
-      if (pathToLock) {
-        const sid = targetSessionId || currentSessionIdRef.current;
-        // 会话级 cwd 一并钉住：本地会话不得在别的草稿切到 Worktree 模式（改了
-        // agent 级 cwd）后被牵连改道，反之亦然。此后该会话的 cwd 不再跟随
-        // agent 级兜底值。
-        const lockDirName = agentProfile?.dir_name || agentId;
-        if (sid) {
-          setSessionProjectPath(agentId, sid, pathToLock);
-          void adminAPI.setWorkingDirectory(lockDirName, pathToLock, sid).catch(() => {});
-          pendingProjectPathRef.current = null;
-        } else {
-          pendingProjectPathRef.current = pathToLock;
-        }
-      }
-    }
+    if (!payload.clientId) setTurnStartedMs(undefined);
 
     // Provisional session title from the first user message (agent <title>/<task_start> may overwrite later).
-    if (userMsgCountRef.current === 0) {
+    if (!payload.clientId && userMsgCountRef.current === 0) {
       const provisional = (text || '')
         .trim()
         .replace(/\s+/g, ' ')
@@ -2405,43 +2412,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       }
     }
 
-    logMediaDebug('handleSend-payload', {
-      text,
-      wsTextHead: wsText.slice(0, 200),
-      allImages,
-      nonImageAttachmentCount: nonImageAttachments.length,
-      viewingHistorySession: viewingHistorySessionRef.current,
-      currentSessionId: currentSessionIdRef.current,
-      targetSessionId,
-    });
-
-    // Always route by explicit targetSessionId via sendMessage.
-    // Do NOT branch on viewingHistorySession React state: prepareSessionForSend
-    // clears the ref synchronously but setState is async, so a stale `true`
-    // would call switchAndReply(oldCurrentSessionId) and crosstalk to session A.
-    const paneCard =
-      (targetSessionId && cardNameBySessionRef.current[targetSessionId]) ||
-      currentCardNameRef.current ||
-      undefined;
-    console.info('[AIChatPage] deliverMessage → WS', {
-      targetSessionId,
-      viewingHistorySession: viewingHistorySessionRef.current,
-      currentSessionId: currentSessionIdRef.current,
-      textHead: wsText.slice(0, 80),
-      wsStatus: wsServiceRef.current?.getStatus?.() ?? 'n/a',
-      model_card: paneCard || null,
-    });
-    wsServiceRef.current?.sendMessage(
-      wsText,
-      allImages.length > 0 ? allImages : undefined,
-      nonImageAttachments,
-      {
-        client_id: userUid,
-        session_id: targetSessionId || undefined,
-        model_card: paneCard,
-      },
-    );
-    if (viewingHistorySessionRef.current) {
+    if (viewingHistorySessionRef.current && !payload.clientId) {
       viewingHistorySessionRef.current = false;
       setViewingHistorySession(false);
     }
@@ -2489,6 +2460,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       setStreamingText('');
       setIsStreaming(false);
     }
+    return true;
   }, [agentCwd, defaultCwd, agentId, agentProfile?.dir_name]);
 
   // When session id arrives after first send, persist pending project path / provisional title.
@@ -2535,8 +2507,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   const steerPendingSnapshot = useCallback((snapshot: PendingMessage) => {
     const sid = (snapshot.sessionId || '').trim() || (currentSessionIdRef.current || '').trim();
     if (!isTargetSessionBusy(sid)) return;
-    setPendingMessages((prev) => prev.map((m) => (m.id === snapshot.id ? { ...m, steered: true } : m)));
-    deliverMessage(
+    const sent = deliverMessage(
       {
         text: snapshot.text,
         images: snapshot.images,
@@ -2549,7 +2520,9 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       },
       { clearInputState: false, salvageStream: false, steer: true },
     );
-  }, [deliverMessage, isTargetSessionBusy]);
+    if (sent) setPendingMessages((prev) => prev.map((m) => (m.id === snapshot.id ? { ...m, steered: true } : m)));
+    else setWorkspaceWarning(t('aiChat.interjectionFailed'));
+  }, [deliverMessage, isTargetSessionBusy, setPendingMessages, t]);
 
   const handleSend = () => {
     // A user send consumes the agent's follow-up offer (see
@@ -2600,7 +2573,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
             }),
           sessionId: sid || undefined,
         };
-        setPendingMessages((prev) => [...prev, snapshot]);
+        if (!setPendingMessages(prev => [...prev, snapshot])) return;
         setInputText('');
         setImages([]);
         setAttachments([]);
@@ -2663,7 +2636,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
             }),
           sessionId: sid || undefined,
         };
-        setPendingMessages((prev) => [...prev, snapshot]);
+        if (!setPendingMessages(prev => [...prev, snapshot])) return;
         setInputText('');
         setImages([]);
         setAttachments([]);
@@ -2719,7 +2692,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         skillName: pendingSkill?.name,
         sessionId: sid || undefined,
       };
-      setPendingMessages(prev => [...prev, snapshot]);
+      if (!setPendingMessages(prev => [...prev, snapshot])) return;
       // Clear the composer only — do not touch streaming state (agent is busy).
       setInputText('');
       setPendingSkill(null);
@@ -2744,70 +2717,12 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     );
   };
 
-  // Flush one pending item: switch to its session without stop_task, then deliver.
+  // Dispatch directly to the original session without stealing focus or changing its project.
   const flushPendingMessage = useCallback(async (target: PendingMessage) => {
-    const sid = (target.sessionId || '').trim();
-    if (sid && sid !== currentSessionIdRef.current) {
-      wsServiceRef.current?.switchAndReply(sid, '', { stopCurrent: false });
-      pendingFilePushesRef.current = [];
-      currentSessionIdRef.current = sid;
-      viewingHistorySessionRef.current = false;
-      setCurrentSessionId(sid);
-      setViewingHistorySession(false);
-      try {
-        const resp = await agentSessionAPI.getSessionHistoryPaged(
-          agentId, sid, 0, SESSION_HISTORY_PAGE_SIZE,
-        );
-        if (currentSessionIdRef.current !== sid) return;
-        const session = resp.session;
-        if (session) {
-          const messages = session.messages || [];
-          const entries = buildTimelineFromSession(
-            messages,
-            session.events || [],
-            session.archived_messages,
-            session.archived_events,
-          );
-          const hasMore = !!session.has_more;
-          const oldest = sessionMessageIdentity(messages[0]) || null;
-          setPagingCursor(sid, { anchor: oldest, offset: messages.length });
-          putCachedSessionTimeline(agentId, sid, entries, {
-            complete: !hasMore,
-            messageCount: messages.length,
-            totalMessages: session.total_messages,
-            oldestMessageId: oldest || undefined,
-          });
-          setTimeline(entries);
-          setShellStreams(rebuildShellStreamsFromTimeline(entries));
-          loadingSessionIdRef.current = sid;
-          setPaging(sid, { hasMore });
-        }
-      } catch (err: any) {
-        console.error('[AIChatPage] Failed to reload session before pending flush:', err);
-      }
-      if (target.paneId) {
-        const snap = loadWorkspaceStore(agentId);
-        // Same owner rule as every other session-tab site (see
-        // resolveSessionWorkspaceId), falling back to the active workspace.
-        const wsId =
-          resolveSessionWorkspaceId(snap.workspaces, getSessionMeta(agentId, sid))
-          || snap.chrome.activeWorkspaceId;
-        if (wsId) {
-          const sameWorkspace = wsId === snap.chrome.activeWorkspaceId;
-          if (!sameWorkspace) openWorkspaceTab(agentId, wsId);
-          const pane = sameWorkspace ? target.paneId : null;
-          if (pane) setFocusedPane(agentId, pane);
-          openContentTab(agentId, wsId, { kind: 'session', id: sid }, pane);
-          setWsSnap(loadWorkspaceStore(agentId));
-        }
-      }
-    } else {
-      viewingHistorySessionRef.current = false;
-      setViewingHistorySession(false);
-    }
-    const flushSid = sid || (currentSessionIdRef.current || '').trim();
+    const flushSid = target.sessionId?.trim();
+    if (!flushSid || !wsServiceRef.current?.isConnected) return false;
     armOutboundTurnPending(flushSid);
-    deliverMessage(
+    return deliverMessage(
       {
         text: target.text,
         images: target.images,
@@ -2815,33 +2730,31 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         skillDir: target.skillDir,
         skillName: target.skillName,
         quotes: target.quotes,
-        sessionId: flushSid || undefined,
+        sessionId: flushSid,
+        clientId: target.id,
       },
       { clearInputState: false, salvageStream: false },
     );
-  }, [agentId, armOutboundTurnPending, deliverMessage]);
+  }, [armOutboundTurnPending, deliverMessage]);
 
-  // 出队并发出**一条**：手动发送与 auto-drain 共用这唯一入口，并且同样占住
-  // isFlushingPendingRef。手动那一下不占闸的话，它引起的 length 变化会让 drain
-  // 立刻把下一条也发出去 —— 一次点击连发两三条（点击「发送下一条」时的连发）。
-  // 发送失败就把条目原样放回队首：既不静默丢失，也不打乱顺序。
+  // Mark uncertainty durably before crossing the network. Only a receipt removes the item.
   const releasePending = useCallback((target: PendingMessage) => {
     if (isFlushingPendingRef.current) return;
+    if (target.delivery === 'sending' || target.steered) return;
+    if (!setPendingMessages(prev => prev.map(m => m.id === target.id ? { ...m, delivery: 'sending' } : m))) return;
     isFlushingPendingRef.current = true;
-    setPendingMessages((prev) => prev.filter((m) => m.id !== target.id));
     void (async () => {
       try {
-        await flushPendingMessage(target);
-      } catch (e) {
-        console.warn('[AIChatPage] pending send failed; re-queued', e);
-        setPendingMessages((prev) =>
-          prev.some((m) => m.id === target.id) ? prev : [target, ...prev],
-        );
+        if (!await flushPendingMessage(target)) {
+          onChatReceipt({ client_id: target.id, session_id: target.sessionId!, accepted: false });
+        }
+      } catch {
+        onChatReceipt({ client_id: target.id, session_id: target.sessionId!, accepted: false });
       } finally {
-        setTimeout(() => { isFlushingPendingRef.current = false; }, 0);
+        isFlushingPendingRef.current = false;
       }
     })();
-  }, [flushPendingMessage]);
+  }, [flushPendingMessage, onChatReceipt, setPendingMessages]);
 
   // 引导消息撤回：从注入队列撤回到输入框重新编辑（后端尚未消费时同步移除；
   // 已被模型消费的条目此前已随 steer_consumed 移出队列，不存在该入口）。
@@ -2880,7 +2793,11 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   // 忙态必须按**本条目**的会话判：park 时可能还没有会话号，空 sid 会让忙态判定
   // 落到 agent 级，把消息插进正在跑的回合里逐条封口切开。
   const handleSteerPending = useCallback((pm: PendingMessage) => {
-    if (pm.steered) return;
+    if (pm.steered || pm.delivery === 'sending') return;
+    if (pm.delivery === 'unknown') {
+      if (window.confirm(t('aiChat.confirmRetry'))) releasePending(pm);
+      return;
+    }
     const sid = (pm.sessionId || '').trim() || (currentSessionIdRef.current || '').trim();
     // 会话未知时不谈插话：注入会落进后端当前聚焦的那个回合，而这条消息的目标未必
     // 是它。正常发出即可（后端按自己的聚焦会话路由）。
@@ -2889,29 +2806,28 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       return;
     }
     releasePending(pm);
-  }, [isTargetSessionBusy, releasePending, steerPendingSnapshot]);
+  }, [isTargetSessionBusy, releasePending, steerPendingSnapshot, t]);
 
   // Header "Send now": the head of the queue, through the same single-send path.
   // 已引导注入的条目不重发（后端注入队列里已在排队）。它**不再**直接
   // flushPendingMessage：那条老路径会绕过在飞闸、并且在忙时把消息硬插进正在跑的
   // 回合（逐条封口 → 气泡散成一堆）。
-  const handleSendNextPending = useCallback(() => {
+  const handleSendNextPending = useCallback((sid: string) => {
     if (isFlushingPendingRef.current) return;
-    const next = pendingMessagesRef.current.find((m) => !m.steered);
+    const next = pendingMessagesRef.current.find((m) => m.sessionId === sid && !m.steered);
     if (!next) return;
     handleSteerPending(next);
   }, [handleSteerPending]);
 
   // Clear the entire queue without sending anything. 已引导条目需同步撤销后端注入。
-  const handleCancelAllPending = useCallback(() => {
+  const handleCancelAllPending = useCallback((sid: string) => {
     for (const m of pendingMessagesRef.current) {
-      if (m.steered) {
+      if (m.sessionId === sid && m.steered) {
         wsServiceRef.current?.cancelSteer((m.sessionId || '').trim() || undefined, m.id);
       }
     }
-    setPendingMessages([]);
-    clearOutboundTurnPending();
-  }, [clearOutboundTurnPending]);
+    setPendingMessages(prev => prev.filter(m => m.sessionId !== sid || m.delivery === 'sending'));
+  }, [setPendingMessages]);
 
   // 引导消息被模型消费（随本轮工具结果进入上下文）：把它作为一行插话嵌进当前
   // 正在跑的工具流（不封口、不切段），并从引导队列移除对应条目（按 client_id
@@ -3004,7 +2920,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
           fileAtts: [],
           sessionId: sid || undefined,
         };
-        setPendingMessages((prev) => [...prev, snapshot]);
+        if (!setPendingMessages(prev => [...prev, snapshot])) return;
         return;
       }
       armOutboundTurnPending(sid);
@@ -3016,26 +2932,25 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     [t],
   );
 
-  // Auto-drain: when idle, release exactly ONE pending message (any session),
-  // switching without stop_task, then wait for that turn before the next.
+  // Auto-drain only after the gateway has supplied the busy-session snapshot.
   useEffect(() => {
-    // Drain per-session queues independently — do not block on other sessions.
-    if (isFlushingPendingRef.current) return;
-    const queue = pendingMessagesRef.current;
-    if (queue.length === 0) return;
-    const next = queue.find((m) => {
-      // 已引导注入的条目由后端消费（steer_consumed / 回合结束清理），绝不重发。
-      if (m.steered) return false;
-      // 会话未知时不拿 agent 级忙态扣住它（见 isTargetSessionBusy）：新会话窗口
-      // 里那会把消息永远扣在队列里。但"刚发过"这道乐观锁照旧 —— 防止连发。
-      const sid = (m.sessionId || '').trim() || (currentSessionIdRef.current || '').trim();
-      if (isTargetSessionBusy(sid)) return false;
-      if (isOutboundPending(sid)) return false;
-      return true;
-    });
+    if (!queueReady || wsStatus !== 'connected' || isFlushingPendingRef.current) return;
+    const next = nextPending(pendingMessagesRef.current, sid =>
+      isTargetSessionBusy(sid) || isOutboundPending(sid));
     if (!next) return;
     releasePending(next);
-  }, [busySessions, isStreaming, agentStatus, pendingMessages.length, releasePending, isTargetSessionBusy, isOutboundPending]);
+  }, [queueReady, wsStatus, busySessions, pendingMessages, releasePending, isTargetSessionBusy, isOutboundPending]);
+
+  useEffect(() => {
+    const awaiting = pendingMessages.filter(m => m.delivery === 'sending');
+    if (!awaiting.length) return;
+    const timeout = setTimeout(() => {
+      for (const m of awaiting) {
+        onChatReceipt({ client_id: m.id, session_id: m.sessionId!, accepted: false });
+      }
+    }, 15000);
+    return () => clearTimeout(timeout);
+  }, [pendingMessages, onChatReceipt]);
 
   useEffect(() => () => {
     for (const key of Object.keys(outboundPendingTimersRef.current)) {
@@ -3224,91 +3139,29 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     // bucket is a "cleared view", not proof the transcript is empty, and
     // trusting it reused a real conversation's sid as the send target.
     const draftSid = String(previousSid || '').trim();
+    let draftEmpty = false;
     if (draftSid) {
       const draftEntries =
         liveTimelinesBySessionRef.current[draftSid]
         ?? (draftSid === (currentSessionIdRef.current || '') ? timelineRef.current : null);
       const draftCacheMeta = getCachedSessionTimelineMeta(agentId, draftSid);
-      const draftEmpty = isEmptySessionDraft({
+      draftEmpty = isEmptySessionDraft({
         liveEntries: draftEntries,
         cachedEntries: getCachedSessionTimeline(agentId, draftSid),
         cachedMessageCount: draftCacheMeta?.messageCount,
         cachedTotalMessages: draftCacheMeta?.totalMessages,
       });
-      if (draftEmpty) {
-        pendingOpenSessionTabRef.current = true;
-        if (!pendingTargetPaneIdRef.current && focusedPaneId) {
-          pendingTargetPaneIdRef.current = focusedPaneId;
-        }
-        delete userStoppedBySidRef.current[draftSid];
-        delete finalizingBySidRef.current[draftSid];
-        clearSessionRunState(draftSid);
-        setIsLoadingSession(false);
-        setSessionBootstrapped(true);
-        viewingHistorySessionRef.current = false;
-        setViewingHistorySession(false);
-        currentSessionIdRef.current = draftSid;
-        agentCurrentSessionIdRef.current = draftSid;
-        wsServiceRef.current?.setActiveSession(draftSid);
-        setCurrentSessionId(draftSid);
-        setTimeline([]);
-        setShellStreams({});
-        setOptionsProposals([]);
-        setFollowupSuggestions([]);
-        setModeApprovals([]);
-        setActiveGoal(null);
-        setPendingSkill(null);
-        setSessionChanges(null);
-        setFocusChangedNonce(Date.now());
-        streamingTextRef.current = '';
-        setStreamingText('');
-        diskSessionLoadedRef.current = false;
-        sessionBootstrapDoneRef.current = true;
-        setPlanSteps([]);
-        setImages([]);
-        setAttachments([]);
-        setPendingMessages([]);
-        clearOutboundTurnPending();
-        pinComposerLanding(draftSid);
-        if (activeWorkspace) {
-          // A folder-scoped new session targets `boundPath`, which is not
-          // necessarily the active workspace — file the draft tab under the
-          // workspace that owns it (see resolveSessionWorkspaceId).
-          const ownerId =
-            (boundPath
-              ? resolveSessionWorkspaceId(wsSnap.workspaces, { projectPath: boundPath })
-              : null) || activeWorkspace.id;
-          const sameWorkspace = ownerId === activeWorkspace.id;
-          // A pane id from the workspace we are leaving does not resolve in the
-          // new layout — let openContentTab pick that workspace's own pane.
-          const targetPane = sameWorkspace
-            ? (pendingTargetPaneIdRef.current || focusedPaneId || null)
-            : null;
-          pendingTargetPaneIdRef.current = null;
-          pendingOpenSessionTabRef.current = false;
-          if (!sameWorkspace) openWorkspaceTab(agentId, ownerId);
-          openContentTab(
-            agentId,
-            ownerId,
-            { kind: 'session', id: draftSid },
-            targetPane,
-          );
-          if (targetPane) setFocusedPane(agentId, targetPane);
-          refreshWsSnap();
-        }
-        if (boundPath) {
-          pendingProjectPathRef.current = boundPath;
-          setAgentCwd(boundPath);
-          const dirName = agentProfile?.dir_name || agentId;
-          void adminAPI.setWorkingDirectory(dirName, boundPath, currentSessionId || undefined)
-            .catch((err: any) => {
-              console.error('[AIChatPage] Failed to set working directory for folder session:', err);
-              setWorkspaceWarning(`工作目录未生效：${boundPath}（${err?.message || err}）`);
-            });
-        }
-        return;
-      }
     }
+    /**
+     * An empty draft is the one case the agent will NOT rotate away from:
+     * `SessionManager.start_new_session` reuses it and returns the same sid, so
+     * 「新建」 from an empty chat repainted nothing at all — reported as
+     * "移动端点新建会话没反应". `abandon_current_draft` always mints a fresh sid
+     * AND drops the never-sent shell, which is exactly "new chat" from where the
+     * operator stands. Never abandon a session that is mid-turn: `isSessionBusy`
+     * keeps a running turn (which can still look empty) out of this path.
+     */
+    const rotateByAbandon = draftEmpty && !(!!draftSid && isSessionBusy(draftSid));
 
     pendingOpenSessionTabRef.current = true;
     // Starting a session here must not stop a turn somewhere else. This used to stop "the previous
@@ -3316,8 +3169,10 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     // turn running in another: the id came from the focused pane, not from this one. Nothing needs
     // stopping anyway: the parallel turn scheduler defers a busy session and runs it when a slot
     // frees. The other switch paths already go without stop_task for the same reason.
-    if (previousSid) delete finalizingBySidRef.current[previousSid];
-    clearSessionRunState(previousSid);
+    if (previousSid && !isSessionBusy(previousSid)) {
+      delete finalizingBySidRef.current[previousSid];
+      clearSessionRunState(previousSid);
+    }
     newSessionPendingRef.current = true;
     newSessionHoldWarnedRef.current = false;
     setIsLoadingSession(false);
@@ -3325,7 +3180,25 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     // Optimistic clear so we never treat the pre-rotation empty sid as "new".
     currentSessionIdRef.current = null;
     setCurrentSessionId(null);
-    wsServiceRef.current?.newSession();
+    // Receipt: the rotation has to come back as a current_session naming a NEW
+    // sid. Without one the click is indistinguishable from a dead button — that
+    // is exactly how the empty-draft reuse kept hiding.
+    armCommandReceipt({
+      key: 'rotate-session',
+      label: '新建会话',
+      types: ['current_session'],
+      accept: (_type, msg) => {
+        const next = frameSessionId(msg);
+        return !!next && next !== (previousSid || '');
+      },
+      timeoutMs: 12000,
+      hint: 'Agent 可能离线，或仍在处理上一回合。',
+    });
+    if (rotateByAbandon) {
+      wsServiceRef.current?.abandonCurrent();
+    } else {
+      wsServiceRef.current?.newSession();
+    }
     requestSessionListRefresh(agentId, null);
     setTimeline([]);
     setShellStreams({});
@@ -3341,7 +3214,8 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     diskSessionLoadedRef.current = false;
     pendingFilePushesRef.current = [];
     pendingHydrationMediaRef.current = [];
-    pendingHydrationWorkflowEventsRef.current = [];
+    // Other panes keep their replay logs if a hydration is still in flight.
+    if (previousSid) pendingHydrationReplayRef.current.delete(previousSid);
     compressionHydrationPendingRef.current = false;
     sessionBootstrapDoneRef.current = false;
     viewingHistorySessionRef.current = false;
@@ -3356,14 +3230,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     });
     setImages([]);
     setAttachments([]);
-    // Drop parked sends for the previous session; new session starts empty.
-    try {
-      if (previousSid) localStorage.removeItem(pendingQueueStorageKey());
-      localStorage.removeItem(pendingQueueStorageKey());
-    } catch { /* ignore */ }
-    setPendingMessages([]);
-    clearOutboundTurnPending();
-    pendingQueueHydratedKeyRef.current = null;
+    // Pending messages and busy guards belong to their original session.
     pendingSessionTitleRef.current = null;
     // Folder-scoped new session: bind cwd to that project path immediately.
     if (boundPath) {
@@ -3395,6 +3262,10 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     const finishNewSession = () => {
       if (fallbackSeq !== newSessionFallbackSeqRef.current) return;
       if (!newSessionPendingRef.current) return;
+      // The HTTP fallback resolves the rotation without a `current_session`
+      // frame (or gives up and says so in the timeline) — either way the receipt
+      // has done its job and must not fire a duplicate "没有生效" banner.
+      cancelCommandReceipt('rotate-session');
       newSessionPendingRef.current = false;
       setIsLoadingSession(false);
       sessionBootstrapDoneRef.current = true;
@@ -3736,6 +3607,15 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     setCurrentSessionId(sessionId);
     viewingHistorySessionRef.current = true;
     setViewingHistorySession(true);
+    // `streamingTextRef` is the FOCUSED pane's buffer, not this session's — it
+    // is only appended to while sid === currentSessionIdRef. Switching without
+    // clearing it left the previous session's half-written answer in place, so
+    // the next chunk of the newly focused session was prefixed with it (and a
+    // pending 66ms flush timer painted it into the new pane outright). The
+    // per-session buckets in `streamingTextBySessionRef` are keyed by sid and
+    // are deliberately left alone — that session is still streaming.
+    cancelStreamFlush();
+    streamingTextRef.current = '';
     setStreamingText('');
     setIsStreaming(false);
     const meta = getCachedSessionTimelineMeta(agentId, sessionId);
@@ -3861,6 +3741,17 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     }
     const stopCurrent = opts?.stopCurrent !== false;
     const content = opts?.content ?? '';
+    // Receipt: a switch must come back as a current_session for this sid. A
+    // history file that was deleted behind our back answers with silence, and
+    // the pane would sit there looking like the click never registered.
+    armCommandReceipt({
+      key: 'switch-session',
+      label: '切换会话',
+      types: ['current_session'],
+      accept: (_type, msg) => frameSessionId(msg) === sessionId,
+      timeoutMs: 12000,
+      hint: '该会话可能已不存在（被删除或归档）。',
+    });
     wsServiceRef.current?.switchAndReply(sessionId, content, { stopCurrent });
     pendingFilePushesRef.current = [];
     currentSessionIdRef.current = sessionId;
@@ -4080,6 +3971,16 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
   const focusedPaneId = wsSnap.chrome.focusedPaneId;
   focusedPaneIdRef.current = focusedPaneId;
 
+  /** Which bottom-nav tab is lit: the focused pane's content-tab kind. */
+  const mobileActiveTab: MobileTabId = useMemo(() => {
+    if (activeWorkspace && agentId) {
+      const tab = parseContentTabKey(getFocusedPaneTabs(agentId, activeWorkspace.id).activeKey);
+      if (tab?.kind === 'tasks') return 'tasks';
+      if (tab?.kind === 'scheduled-tasks') return 'scheduled';
+    }
+    return 'chat';
+  }, [wsSnap, activeWorkspace, agentId]);
+
   /** Sidebar highlight: focused pane's active session tab (not backend session.current). */
   const sidebarSelectedSessionId = useMemo(() => {
     if (activeWorkspace && agentId) {
@@ -4100,6 +4001,33 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     );
   }, [sidebarSelectedSessionId]);
 
+  /**
+   * Phone: the session in the one visible tab IS the current session.
+   *
+   * After a desktop created a new chat (or the agent rotated its own
+   * `current_session`), the phone restored its tab from the workspace store
+   * while the page pointer still named the agent's last session. Every live
+   * signal is keyed to that pointer — `isFocusedTurn` in the WS hook gates the
+   * turn timer, the "thinking" status and the streaming reset on it — so a
+   * 7-minute turn ran with no ticking tool-flow time and no red Stop button,
+   * and the phone even showed it as *another* session's stream. Desktop is
+   * untouched: it has real panes and its pointer is deliberately pinned to the
+   * focused one.
+   */
+  useEffect(() => {
+    if (!isCompactLayout) return;
+    const sid = (sidebarSelectedSessionId || '').trim();
+    if (!sid || sid === (currentSessionIdRef.current || '')) return;
+    // A new chat clears the pointer before its tab exists; adopting the tab we
+    // are leaving would drag the pointer back and strand the new session.
+    if (newSessionPendingRef.current) return;
+    currentSessionIdRef.current = sid;
+    viewingHistorySessionRef.current = false;
+    setViewingHistorySession(false);
+    wsServiceRef.current?.setActiveSession(sid);
+    setCurrentSessionId(sid);
+  }, [isCompactLayout, sidebarSelectedSessionId]);
+
   // Ensure project files panel is open when a workspace is active (desktop only).
   // On compact/mobile, both rails overlay — auto-opening would hide the chat.
   useEffect(() => {
@@ -4114,11 +4042,22 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     }
   }, [activeWorkspace?.id, isCompactLayout]);
 
-  // Entering a narrow viewport: keep chat full-width (close in-flow rails).
+  // Narrow drawers are temporary. Start with desktop defaults even on a phone-first load.
+  const desktopRails = useRef<{ sessions: boolean; files: boolean } | null>(
+    isCompactLayout ? { sessions: true, files: initialDesktopFilesOpen } : null,
+  );
   useEffect(() => {
-    if (!isCompactLayout) return;
-    setSessionSidebarOpen(false);
-    setFilesPanelOpen(false);
+    if (isCompactLayout) {
+      if (!desktopRails.current) {
+        desktopRails.current = { sessions: sessionSidebarOpen, files: filesPanelOpen };
+      }
+      setSessionSidebarOpen(false);
+      setFilesPanelOpen(false);
+    } else if (desktopRails.current) {
+      setSessionSidebarOpen(desktopRails.current.sessions);
+      setFilesPanelOpen(desktopRails.current.files);
+      desktopRails.current = null;
+    }
   }, [isCompactLayout]);
 
   useEffect(() => {
@@ -4203,7 +4142,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       const next = { ...prev };
       for (const s of sessions) {
         const title = (s.title || '').trim();
-        if (!title) continue;
+        if (!title || title === s.id) continue;
         if (next[s.id] !== title) {
           next[s.id] = title;
           changed = true;
@@ -4604,7 +4543,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         sessionId,
         paneId,
       };
-      setPendingMessages((prev) => [...prev, snapshot]);
+      if (!setPendingMessages(prev => [...prev, snapshot])) return false;
       return;
     }
 
@@ -4614,7 +4553,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     // stay / cross-session: do not salvage focused-pane stream text into the
     // target sid (and vice versa) — follow-up must only APPEND on that sid.
     const sameFocused = sessionId === (currentSessionIdRef.current || '');
-    deliverMessage(
+    const sent = deliverMessage(
       {
         text: payload.text,
         images: payload.images,
@@ -4626,6 +4565,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       },
       { clearInputState: false, salvageStream: sameFocused && !opts?.stay },
     );
+    if (!sent) return false;
   };
 
   const resolveTokenStatsForSession = (sessionId: string | null | undefined) => {
@@ -4696,7 +4636,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
             <div className="flex-1" />
             <button
               type="button"
-              onClick={handleSendNextPending}
+              onClick={() => handleSendNextPending(sessionId)}
               className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-primary hover:bg-primary/10 transition-colors"
               title={t('aiChat.sendNext')}
             >
@@ -4705,7 +4645,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
             </button>
             <button
               type="button"
-              onClick={handleCancelAllPending}
+              onClick={() => handleCancelAllPending(sessionId)}
               className="flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium text-textMuted hover:bg-primary/10 transition-colors"
               title={t('aiChat.pendingClearAll')}
             >
@@ -4743,6 +4683,9 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
                       {t('aiChat.pendingQueuePosition', { index: idx + 1 })}
                     </span>
                     <div className="flex-1 min-w-0 flex items-center gap-2">
+                      {pm.delivery && <span role="status" className="shrink-0 text-xs text-primary">
+                        {pm.delivery === 'sending' ? t('aiChat.receiptWaiting') : t('aiChat.deliveryUnknown')}
+                      </span>}
                       {preview ? (
                         <span className="truncate text-[12px] text-textMain">{preview}</span>
                       ) : (
@@ -4760,7 +4703,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
                     </div>
                     <div className="flex-shrink-0 flex items-center gap-0.5 opacity-60 group-hover:opacity-100 transition-opacity">
                       {/* 已注入的条目没有"再插话"可言 —— 按钮会是一个点了没反应的摆设 */}
-                      {!pm.steered && (
+                      {!pm.steered && pm.delivery !== 'sending' && (
                         <button
                           type="button"
                           onClick={(e) => {
@@ -4840,8 +4783,9 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     getSessionTokenStats: (sessionId: string) =>
       resolveTokenStatsForSession(sessionId),
     isSessionBusy: (sessionId: string) => isSessionBusy(sessionId),
-    sendToSessionStay: (sessionId, payload) =>
-      handlePaneComposerSend(paneId, sessionId, payload, { stay: true }),
+    sendToSessionStay: async (sessionId, payload) => {
+      await handlePaneComposerSend(paneId, sessionId, payload, { stay: true });
+    },
     stopSession: (sessionId: string) => handleStop(sessionId),
     renderSessionPendingPanel: renderPendingFor,
     ensureSessionWatched: (sessionId: string) => {
@@ -4991,8 +4935,28 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
           setComposerDraft(sessionId, t);
         }}
         landing={isSessionComposerLanding(sessionId)}
-        disabled={isLoadingSession || (!sessionBootstrapped && !composerLandingSessionsRef.current.has(sessionId))}
-        busy={isSessionBusy(sessionId)}
+        disabled={isLoadingSession || (!sessionBootstrapped && !composerLandingSessionsRef.current.has(sessionId)) || agentStarting}
+        // Stop vs Send must follow THIS session, never the agent. `isSessionBusy('')`
+        // falls back to the agent-wide flag — right for "should this send queue?",
+        // wrong for the button: a brand-new chat showed a red Stop while another
+        // session was running (and pressing it would have stopped *everything*).
+        busy={
+          isSessionRowBusy({
+            sessionId,
+            busySessionIds: busySessions,
+            streamingSessionIds,
+          })
+          // A turn can be running in this session without ever appearing in
+          // `busy_sessions` — started from a group message, the other device,
+          // or a scheduled job. The rendered timeline is per-session evidence
+          // that exists on every surface, so the Stop button no longer depends
+          // on the agent's ~5s snapshot alone (reported 2026-10-31: a tool card
+          // saying "STATUS Running…" with a Send arrow and no way to stop it).
+          || (agentStatus !== 'disconnected'
+            && timelineHasOpenTurn(
+              flattenArchivedSections(liveTimelinesBySession[sessionId] || []),
+            ))
+        }
         terminalsPanel={
           runningShellJobs.length > 0 ? (
             <ShellTerminalsBar
@@ -5343,7 +5307,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     if (view === 'changes' || view === 'files') {
       setFilesPanelOpen(true);
       try {
-        localStorage.setItem('opensquad.filesPanel.open', 'true');
+        if (!isCompactLayout) localStorage.setItem('opensquad.filesPanel.open', 'true');
       } catch {
         /* storage unavailable: the rail still opens for this session */
       }
@@ -5423,7 +5387,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       const next = !open;
       if (next && isCompactLayout) setSessionSidebarOpen(false);
       try {
-        localStorage.setItem('opensquad.filesPanel.open', String(next));
+        if (!isCompactLayout) localStorage.setItem('opensquad.filesPanel.open', String(next));
       } catch {
         /* ignore */
       }
@@ -5486,6 +5450,59 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       window.removeEventListener('opensquad-open-roles', openRoles as EventListener);
     };
   }, []);
+
+  // Tool-action cards in the workflow stream open the page behind the tool:
+  // a scheduled execution's conversation, the tasks page, or an edited file.
+  // Dependencies are explicit — a [] effect would capture a stale workspace.
+  useEffect(() => {
+    const onOpenToolTarget = (ev: Event) => {
+      const d = (ev as CustomEvent<OpenToolTargetDetail>).detail || ({} as OpenToolTargetDetail);
+      if (!activeWorkspace) return;
+      let tab: ContentTab | null = null;
+      if (d.target === 'session' && d.sessionId) {
+        tab = { kind: 'session', id: d.sessionId };
+      } else if (d.target === 'scheduled-tasks') {
+        tab = { kind: 'scheduled-tasks', id: 'scheduled-tasks' };
+      } else if (d.target === 'tasks') {
+        tab = { kind: 'tasks', id: 'tasks' };
+      } else if (d.target === 'file' && d.filePath) {
+        tab = { kind: 'file', id: d.filePath };
+      }
+      if (!tab) return;
+      setLibraryView(null);
+      if (isCompactLayout) {
+        setSessionSidebarOpen(false);
+        setFilesPanelOpen(false);
+      }
+      const pane = focusedPaneId;
+      openContentTab(agentId, activeWorkspace.id, tab, pane);
+      if (pane) setFocusedPane(agentId, pane);
+      refreshWsSnap();
+    };
+    window.addEventListener(OPEN_TOOL_TARGET_EVENT, onOpenToolTarget as EventListener);
+    return () => window.removeEventListener(OPEN_TOOL_TARGET_EVENT, onOpenToolTarget as EventListener);
+  }, [agentId, activeWorkspace, focusedPaneId, isCompactLayout, refreshWsSnap]);
+
+  // Notes pads are tabs, like 定时任务 — the rail row and the sidebar row only
+  // say WHICH scope; this is the only place that knows the pane and workspace.
+  useEffect(() => {
+    const onOpenNotes = (ev: Event) => {
+      const d = (ev as CustomEvent<OpenNotesTabDetail>).detail || ({ scope: 'user' } as OpenNotesTabDetail);
+      if (!activeWorkspace) return;
+      const scope = d.scope || 'user';
+      setLibraryView(null);
+      if (isCompactLayout) {
+        setSessionSidebarOpen(false);
+        setFilesPanelOpen(false);
+      }
+      const pane = focusedPaneId;
+      openContentTab(agentId, activeWorkspace.id, { kind: 'notes', id: `notes:${scope}` }, pane);
+      if (pane) setFocusedPane(agentId, pane);
+      refreshWsSnap();
+    };
+    window.addEventListener(OPEN_NOTES_TAB_EVENT, onOpenNotes as EventListener);
+    return () => window.removeEventListener(OPEN_NOTES_TAB_EVENT, onOpenNotes as EventListener);
+  }, [agentId, activeWorkspace, focusedPaneId, isCompactLayout, refreshWsSnap]);
 
   // ---- Image upload ----
 
@@ -5652,6 +5669,30 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
     onBack();           // return to main view (triggers login screen)
   }, [onBack]);
 
+  /**
+   * The full-screen "agent starting" overlay is honest but it also blocks the
+   * whole page (it sits above the phone chrome AND the composer, with no close
+   * affordance). It is driven by `agent-starting`, which the WS enters on code
+   * 1013 and leaves only when a handshake succeeds — there is no timeout. A
+   * backend that keeps answering 1013 therefore leaves the page untouchable
+   * indefinitely, which is what "手机上点哪儿都没反应" looked like.
+   *
+   * Past the threshold the overlay degrades to a status strip: the composer is
+   * still disabled (the agent really cannot take a message yet, and letting a
+   * send queue silently would be worse than a visible "not ready"), but the
+   * rest of the page stays usable and the reason is stated on screen.
+   */
+  const [agentStartDegraded, setAgentStartDegraded] = useState(false);
+  useEffect(() => {
+    if (agentStatus !== 'agent-starting' && wsStatus !== 'agent-starting') {
+      setAgentStartDegraded(false);
+      return;
+    }
+    const timer = setTimeout(() => setAgentStartDegraded(true), 25_000);
+    return () => clearTimeout(timer);
+  }, [agentStatus, wsStatus]);
+  const agentStarting = agentStatus === 'agent-starting' || wsStatus === 'agent-starting';
+
   // ---- Guard ----
   if (!agentId) {
     onBack();
@@ -5680,14 +5721,27 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         </div>
       )}
 
-      {/* Agent starting overlay */}
-      {(agentStatus === 'agent-starting' || wsStatus === 'agent-starting') && (
+      {/* Agent starting overlay — full-screen only while it is still plausible
+          that this finishes soon. Past 25s it degrades to a strip so the page
+          (phone chrome included) stays usable; the composer stays disabled and
+          says why. */}
+      {agentStarting && !agentStartDegraded && (
         <div className="absolute inset-0 z-40 flex items-center justify-center bg-stage/80 backdrop-blur-sm">
           <div className="flex flex-col items-center gap-3 p-6 bg-panel border border-border rounded-2xl shadow-xl">
             <OpenSquadLoader size={56} />
             <p className="text-base font-medium text-textMain">{t('chat.agentStarting')}</p>
             <p className="text-xs text-textMuted">{t('chat.agentStartingHint')}</p>
           </div>
+        </div>
+      )}
+
+      {agentStarting && agentStartDegraded && (
+        <div
+          data-testid="agent-starting-strip"
+          className="flex items-center justify-center gap-2 px-3 py-1.5 text-xs text-yellow-600 bg-yellow-500/10 border-b border-yellow-500/20"
+        >
+          <OpenSquadLoader size={14} />
+          <span>{t('chat.agentStartingStillWaiting')}</span>
         </div>
       )}
 
@@ -5745,6 +5799,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
         agentsActive={agentSwitcherOpen}
         isOpen={sessionSidebarOpen}
         sessionTitleUpdate={sessionTitleUpdate}
+        tabTitles={tabSessionTitles}
         busySessionIds={busySessions}
         streamingSessionIds={streamingSessionIds}
         unseenCompleteSessionIds={unseenCompleteSessionIds}
@@ -5845,7 +5900,49 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       <div className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col os-depth-panel relative z-0">
         {/* L1 nest chrome — active workspace tab is panel and joins L2 with no seam */}
         <div className="flex-shrink-0 bg-nest">
-          <div className="h-11 px-2 sm:px-2.5 box-border flex items-end gap-1.5 sm:gap-2 min-w-0 pb-0">
+          {/* Phone chrome: one line instead of the L1 tab strip + four icon
+              groups. Hamburger opens the session drawer; the second line is
+              「工作区 · 会话」; the files panel is the only panel control left —
+              everything else lives in the strip's ⋯. */}
+          <div className="md:hidden shrink-0">
+          <MobileTopBar
+            title={sidebarSelectedSessionId
+                ? sessionDisplayName(sidebarSelectedSessionId, tabSessionTitles[sidebarSelectedSessionId], t('aiChat.draftTitle'), t('aiChat.systemThread'))
+                : agentProfile?.agent_name || agentId}
+            subtitle={activeWorkspace ? workspaceDisplayName(activeWorkspace) : undefined}
+            sidebarOpen={sessionSidebarOpen}
+            onToggleSidebar={toggleSessionSidebar}
+            onNewSession={handleNewSessionInWorkspace}
+            onOpenScheduled={handleOpenScheduledTasks}
+            onOpenTasks={handleOpenTasks}
+            onOpenFiles={toggleFilesPanel}
+            onOpenStats={handleOpenStats}
+            onOpenSettings={onOpenSettings}
+            uiMode={uiMode}
+            onToggleUiMode={() => setUiMode(uiMode === 'solo' ? 'classic' : 'solo')}
+          />
+          {/* Workspace switching stays reachable on the phone, but only pays
+              its row when there is something to switch between. */}
+          {wsSnap.chrome.openWorkspaceIds.length > 1 ? (
+            <div className="px-1.5 pb-1">
+              <WorkspaceTabBar
+                compact
+                workspaces={wsSnap.workspaces}
+                openIds={wsSnap.chrome.openWorkspaceIds}
+                activeId={wsSnap.chrome.activeWorkspaceId}
+                onSelect={handleSelectWorkspace}
+                onRequestClose={(id) => {
+                  const ws = wsSnap.workspaces.find((w) => w.id === id);
+                  if (ws) setCloseWorkspaceTarget(ws);
+                }}
+                onOpenExisting={handleOpenExistingWorkspace}
+                onCreateNew={() => setCreateWorkspaceOpen(true)}
+              />
+            </div>
+          ) : null}
+        </div>
+
+          <div className="hidden md:flex h-11 px-2 sm:px-2.5 box-border items-end gap-1.5 sm:gap-2 min-w-0 pb-0">
             <div className="flex h-8 items-center gap-1 sm:gap-1.5 min-w-0 shrink-0">
               <button
                 type="button"
@@ -5921,6 +6018,35 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
           </button>
         </div>
       ) : null}
+      {/* A user command that never produced its confirming frame (or that the
+          agent answered with an error). Without this the click just looks dead —
+          see utils/commandReceipt. */}
+      {commandFailure ? (
+        <div
+          data-testid="command-failure-banner"
+          className="px-4 py-2 bg-amber-500/15 border-b border-amber-500/30 flex items-center justify-between gap-3 flex-shrink-0"
+        >
+          <span className="text-sm text-amber-800 dark:text-amber-200 break-all">
+            {commandFailure.kind === 'agent-error'
+              ? t('aiChat.commandReceipt.agentError')
+              : commandFailure.waitedMs > 0
+                ? t('aiChat.commandReceipt.failed', {
+                    label: commandFailure.label,
+                    seconds: commandFailure.waitedMs,
+                  })
+                : t('aiChat.commandReceipt.failedNow', { label: commandFailure.label })}
+            {commandFailure.hint ? (
+              <span className="ml-2 text-[12px] opacity-80">{commandFailure.hint}</span>
+            ) : null}
+          </span>
+          <button
+            onClick={() => setCommandFailure(null)}
+            className="px-3 py-1 text-xs font-medium bg-amber-500/20 hover:bg-amber-500/30 text-amber-800 dark:text-amber-200 rounded transition-colors whitespace-nowrap"
+          >
+            {t('aiChat.commandReceipt.dismiss')}
+          </button>
+        </div>
+      ) : null}
       {activeWorkspace && workspaceLayout ? (
         <>
         {/* Auth expired banner */}
@@ -5981,6 +6107,23 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
           nearTopEnabled={!!livePaging?.hasMore && !livePaging?.loading}
           onUnpin={markUnpinnedFromBottom}
         />
+        {remoteStreamingSessionId ? (
+          <button
+            type="button"
+            data-testid="remote-session-banner"
+            onClick={() => handleSidebarViewSession(remoteStreamingSessionId)}
+            className="absolute left-1/2 top-2 z-30 flex max-w-[calc(100%-1rem)] -translate-x-1/2 items-center gap-1.5 rounded-full border border-border bg-panel/95 px-3 py-1.5 text-[12px] text-textMain shadow-lg backdrop-blur active:scale-[0.98] transition-transform"
+            title={t('aiChat.remoteSession.openHint')}
+          >
+            <OpenSquadLoader size={12} />
+            <span className="min-w-0 truncate">
+              {t('aiChat.remoteSession.streaming', { title: remoteStreamingTitle })}
+            </span>
+            <span className="shrink-0 font-medium text-primary">
+              {t('aiChat.remoteSession.view')}
+            </span>
+          </button>
+        ) : null}
         <ChatTimeline
           scrollRef={messagesContainerRef}
           entries={displayTimeline}
@@ -6124,14 +6267,14 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
                 ) : null;
               if (replyEmbeds.length === 0 && !turnFilesCard) {
                 return (
-                  <TimelineRow key={entryKey} lockLayout={lockLayout} style={revealStyle}>
+                  <TimelineRow key={entryKey} index={i} lockLayout={lockLayout} style={revealStyle}>
                     <MessageBubble {...msgProps} anchorId={entryKey} />
                     <ModSlotHost sid={currentSessionId || ''} slot="AssistantMessage" className="mt-1 flex flex-col gap-1" />
                   </TimelineRow>
                 );
               }
               return (
-                <TimelineRow key={entryKey} lockLayout={lockLayout} style={revealStyle}>
+                <TimelineRow key={entryKey} index={i} lockLayout={lockLayout} style={revealStyle}>
                   <MessageBubble {...msgProps} anchorId={entryKey} />
                   <ModSlotHost sid={currentSessionId || ''} slot="AssistantMessage" className="mt-1 flex flex-col gap-1" />
                   {(replyEmbeds.length > 0 || turnFilesCard) && (
@@ -6152,12 +6295,6 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
               );
             }
             if (entry.kind === 'workflow') {
-              const lastIncompleteIdx = (() => {
-                for (let j = displayTimeline.length - 1; j >= 0; j--) {
-                  if (displayTimeline[j].kind === 'workflow' && !(displayTimeline[j] as { kind: 'workflow'; data: WorkflowBlock }).data.completed) return j;
-                }
-                return -1;
-              })();
               // Classic + Solo: document-style activity rows (thinking / tools)
               const curBlock = (entry as { kind: 'workflow'; data: WorkflowBlock }).data;
               // 'prompt' entries render as null — they must not split the
@@ -6173,7 +6310,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
                 }
                 j += 1;
               }
-              const merged = blocks.length > 1 ? mergeWorkflowBlocks(blocks) : curBlock;
+              const merged = getMergedWorkflow(blocks);
               const groupHasIncomplete = !merged.completed;
               // 任务已交付判定：该工作流组之后紧跟 assistant 最终回复 →
               // 即使块未密封/有未闭合工具，也停止"执行中"动画与流光。
@@ -6186,10 +6323,11 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
                 && !!(nextAfterGroup.data as ChatMessage).content.trim();
               const turnMs = groupHasIncomplete
                 ? turnStartedMs
-                : (i === lastIncompleteIdx ? turnStartedMs : undefined);
+                : (i === lastIncompleteWorkflowIdx ? turnStartedMs : undefined);
               return (
                 <TimelineRow
                   key={entryKey}
+                  index={i}
                   lockLayout={lockLayout || (groupHasIncomplete && !turnDelivered)}
                   style={revealStyle}
                 >
@@ -6202,9 +6340,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
                         if (e.type !== 'info') return true;
                         const c = e.content as any;
                         const s = (typeof e.content === 'string' ? e.content : c?.text || c?.message || '').trim();
-                        return !!s
-                          && !/^New session started$/i.test(s)
-                          && !/^Workflow started$/i.test(s);
+                        return !!s && !isLifecycleInfoText(s);
                       }) && (
                         <div className="text-[11px] font-medium text-textMuted/70 mb-2">
                           {agentProfile.agent_name}
@@ -6254,7 +6390,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
                 ? t('aiChat.modelSwitched', { model: sw.model })
                 : sw.text;
               return (
-                <TimelineRow key={entryKey} style={revealStyle}>
+                <TimelineRow key={entryKey} index={i} style={revealStyle}>
                   <div className="flex items-center gap-1.5 py-0.5 my-0.5 mx-0">
                     <div className="flex-1 h-px bg-border/25" />
                     <RefreshCw size={11} className="text-textMuted/50 shrink-0" />
@@ -6268,7 +6404,7 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
               const fold = entry.data;
               const foldEmbedIndex = indexHtmlEmbedsByAssistantMessage(fold.entries);
               return (
-                <TimelineRow key={entryKey} lockLayout={lockLayout} style={revealStyle}>
+                <TimelineRow key={entryKey} index={i} lockLayout={lockLayout} style={revealStyle}>
                 <TaskFoldBlock
                   title={fold.title}
                   messageCount={fold.messageCount}
@@ -6510,6 +6646,21 @@ export const AIChatPage: React.FC<AIChatPageProps> = ({ agentId, onBack, current
       </>
       )}
       </div>
+
+      {/* Phone bottom navigation (reference redesign): the four places a
+          phone user goes. Desktop keeps its rails — this is md-and-down only. */}
+      {isCompactLayout && activeWorkspace ? (
+        <MobileTabBar
+          active={mobileActiveTab}
+          onChat={() => {
+            setSessionSidebarOpen(false);
+            setFilesPanelOpen(false);
+          }}
+          onTasks={handleOpenTasks}
+          onScheduled={handleOpenScheduledTasks}
+          onMe={() => onOpenSettings?.()}
+        />
+      ) : null}
 
       <RestoreCheckpointModal
         open={!!restoreConfirm}

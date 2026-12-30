@@ -134,7 +134,7 @@ async def test_tool_result_includes_return_value(turn_loop):
 async def test_stop_requested_cancels_remaining_tools(turn_loop, monkeypatch):
     loop, fake, fake_sm = turn_loop
 
-    async def stop_requested():
+    def stop_requested():
         return True
 
     from opensquad.input_hub import input_hub as _hub
@@ -287,3 +287,95 @@ async def test_a_runnable_tool_call_resets_the_no_output_budget(turn_loop):
 
     assert fake._no_output_retries == 0
     fake.tool_registry.call.assert_awaited()
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "raw", "state"),
+    [
+        ("system__run_session_job", {"status": "error", "return_code": 7, "data": "执行失败\n第二行"}, "error"),
+        ("system__run_session_job", {"status": "success", "return_code": 0, "data": "error count = 0"}, "done"),
+        ("read_file", {"status": "error", "message": "文件不存在"}, "error"),
+        (
+            "browser__browser_click",
+            {"ok": False, "status": "error", "code": "user_in_control", "error": "handoff"},
+            "paused",
+        ),
+        (
+            "browser__browser_click",
+            {"ok": False, "status": "error", "code": "refresh_required", "error": "stale ref"},
+            "review",
+        ),
+    ],
+)
+async def test_tool_outcome_reaches_terminal_independent_of_model_text(turn_loop, tool_name, raw, state):
+    from opensquad._runner._result_formatter import format_result_for_llm
+    from opensquad.cli.tui.tool_feedback import tool_event
+
+    loop, runner, store = turn_loop
+    runner.tool_registry.call.return_value = raw
+    await loop.handle_turn_result("<thought>tool check</thought>", tool_data_from_api=[(tool_name, {"ref": "e1"})])
+    wire = next(c.args[1] for c in runner._emit.await_args_list if c.args[0] == "tool_result")
+    persisted = next(c.args[1] for c in store.add_event.call_args_list if c.args[0] == "tool_result")
+    assert wire == persisted
+    assert wire["outcome"]["status"] == raw["status"]
+    assert runner.chat_api.add_tool_result.call_args.kwargs["result"] == format_result_for_llm(raw)
+    result = tool_event(wire, result=True)
+    assert result.state == state
+    if "return_code" in raw:
+        assert f"exit {raw['return_code']}" in result.summary
+        assert result.detail == raw["data"]
+    if state != "done":
+        assert result.marker != "✓"
+
+
+@pytest.mark.asyncio
+async def test_board_index_and_failure_details_reach_the_model(turn_loop):
+    loop, runner, _ = turn_loop
+    rows = [{"collab_id": "team", "item_type": "discussion", "content": "notes" * 800, "id": str(i)} for i in range(12)]
+    rows.append(
+        {"collab_id": "team", "id": "blocked-task", "item_key": "ledger", "item_type": "task", "status": "blocked"}
+    )
+    runner.tool_registry.call.return_value = {"status": "success", "items": rows}
+    await loop.handle_turn_result("", tool_data_from_api=[("collaboration__board_list", {"collab_id": "team"})])
+    text = runner.chat_api.add_tool_result.call_args.kwargs["result"]
+    assert "item_id" in text and "blocked-task" in text and "ledger" in text and len(text) < 17000
+    runner.tool_registry.call.return_value = {
+        "status": "error",
+        "collab_id": "team",
+        "item_key": "ledger",
+        "message": "failed",
+        "reason": "unavailable",
+    }
+    await loop.handle_turn_result("", tool_data_from_api=[("collaboration__board_list", {"collab_id": "team"})])
+    receipt = runner.chat_api.add_tool_result.call_args.kwargs["result"]
+    assert all(value in receipt for value in ("failed", "team", "ledger", "unavailable"))
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_marks_tool_running_before_execution_and_persists_failure(turn_loop):
+    loop, runner, _ = turn_loop
+    name = "system.echo"
+    args = {"text": "hi"}
+
+    async def fail(_name, _args):
+        runner._record_tool_checkpoint.assert_called_once_with(name, args, "running")
+        return {"status": "error", "message": "temporarily offline"}
+
+    runner.tool_registry.call = fail
+    await loop.handle_turn_result("", tool_data_from_api=[(name, args)])
+    assert runner._record_tool_checkpoint.call_args.args[:3] == (name, args, "failed")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_args", [[], ["oops"], None, 42, "not json"])
+async def test_malformed_arguments_do_not_abort_the_rest_of_a_batch(turn_loop, bad_args):
+    loop, runner, _ = turn_loop
+    await loop.handle_turn_result("", tool_data_from_api=[("system.echo", bad_args), ("system.echo", '{"text": "hi"}')])
+    runner.tool_registry.call.assert_awaited_once_with("system.echo", {"text": "hi"})
+    assert runner.chat_api.add_tool_result.call_count == 2
+    assert "JSON object" in runner.chat_api.add_tool_result.call_args_list[0].kwargs["result"]
+    assert [entry.args[2] for entry in runner._record_tool_checkpoint.call_args_list] == [
+        "failed",
+        "running",
+        "completed",
+    ]

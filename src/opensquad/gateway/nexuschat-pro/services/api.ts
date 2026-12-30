@@ -3,117 +3,21 @@
  */
 import { Message, MessageType, Attachment, User } from '../types';
 import config from '../config.example.json';
+import { resolveGatewayEndpoints } from './gatewayEndpoints';
 
-// 从配置文件读取服务器配置
-const getConfigUrl = (url: string) => {
-  if (typeof window === 'undefined') return url;
-  const host = window.location.hostname;
-  // 如果当前是通过 IP 访问，而配置是 localhost，则自动替换为当前 IP
-  if (host !== 'localhost' && host !== '127.0.0.1' && (url.includes('localhost') || url.includes('127.0.0.1'))) {
-    return url.replace('localhost', host).replace('127.0.0.1', host);
-  }
-  return url;
-};
+const env = (import.meta as any).env;
+const endpoints = resolveGatewayEndpoints({
+  page: typeof window === 'undefined' ? undefined : window.location,
+  host: env?.VITE_BACKEND_HOST || config.backend?.host || 'localhost',
+  port: Number(env?.VITE_BACKEND_PORT) || config.backend?.port || 9555,
+  dev: Boolean(env?.DEV),
+  wsDirect: env?.VITE_WS_DIRECT,
+});
 
-// 从配置文件读取后端地址（可被 VITE_BACKEND_HOST / VITE_BACKEND_PORT 环境变量覆盖）
-const BACKEND_HOST = (import.meta as any).env?.VITE_BACKEND_HOST || config.backend?.host || 'localhost';
-const BACKEND_PORT = Number((import.meta as any).env?.VITE_BACKEND_PORT) || config.backend?.port || 9555;
-
-const isPageHttps = () =>
-  typeof window !== 'undefined' && window.location.protocol === 'https:';
-
-// 后端主机解析：当页面通过局域网 IP 访问时，避免把后端固定到 localhost/127.0.0.1
-// 导致浏览器去“客户端本机”而不是服务端主机。
-const getBackendHost = () => {
-  if (typeof window !== 'undefined') {
-    const pageHost = window.location.hostname;
-    const isPageLan = pageHost !== 'localhost' && pageHost !== '127.0.0.1';
-    const backendIsLocal = BACKEND_HOST === 'localhost' || BACKEND_HOST === '127.0.0.1' || BACKEND_HOST === '0.0.0.0';
-    if (isPageLan && backendIsLocal) {
-      return pageHost;
-    }
-  }
-  if (BACKEND_HOST === '0.0.0.0') {
-    return typeof window !== 'undefined' ? window.location.hostname : '127.0.0.1';
-  }
-  return BACKEND_HOST;
-};
-
-/**
- * How ANOTHER machine reaches this deployment's gateway.
- *
- * Deliberately not `getBackendAuthority()`: that one returns the Vite dev/proxy
- * authority so the browser can go through the dev server, which means nothing to
- * another machine — an invite built from it read `127.0.0.1:5173` (the dev server)
- * instead of the gateway on :9555.
- */
-export const GATEWAY_ENDPOINT = {
-  host: getBackendHost(),
-  port: BACKEND_PORT,
-  secure: isPageHttps(),
-};
-
-// Prefer same-origin authority when the page host already proxies the backend:
-// - HTTPS reverse proxy (:9443 → gateway)
-// - Vite DEV (:5173 proxies /api + /ai-web/ws) — critical for LAN; clients only
-//   need the frontend port open, not :9555.
-const getBackendAuthority = () => {
-  if (typeof window !== 'undefined') {
-    const pageHost = window.location.hostname;
-    const pagePort = window.location.port;
-    const pageAuthority = pagePort ? `${pageHost}:${pagePort}` : pageHost;
-    if (isPageHttps()) {
-      const backendHost = getBackendHost();
-      if (pageHost === backendHost && pagePort) {
-        return pageAuthority;
-      }
-    }
-    // Vite DEV: HTTP page → use page host so HTTP hits the Vite proxy
-    // (`/api` → gateway) instead of dialing :9555 directly.
-    if (Boolean((import.meta as any).env?.DEV)) {
-      return pageAuthority;
-    }
-  }
-  return `${getBackendHost()}:${BACKEND_PORT}`;
-};
-
-/**
- * WebSocket authority. In local Vite DEV, dial the gateway port directly —
- * Vite's `/ai-web` WS proxy frequently sticks in CONNECTING (readyState=0)
- * after long uptime / reconnect storms, which queues chat with no delivery.
- * LAN pages still use same-origin (page:5173) so only the frontend port is needed.
- *
- * Override: VITE_WS_DIRECT=1|0  (force on/off)
- */
-const getWsAuthority = () => {
-  if (typeof window === 'undefined') {
-    return `${getBackendHost()}:${BACKEND_PORT}`;
-  }
-  const pageHost = window.location.hostname;
-  const pagePort = window.location.port;
-  const pageAuthority = pagePort ? `${pageHost}:${pagePort}` : pageHost;
-  if (isPageHttps()) {
-    return getBackendAuthority();
-  }
-  const envDirect = String((import.meta as any).env?.VITE_WS_DIRECT || '').toLowerCase();
-  const forceDirect = envDirect === '1' || envDirect === 'true' || envDirect === 'on';
-  const forceProxy = envDirect === '0' || envDirect === 'false' || envDirect === 'off';
-  const isLocalPage = pageHost === 'localhost' || pageHost === '127.0.0.1';
-  if (Boolean((import.meta as any).env?.DEV) && !forceProxy && (forceDirect || isLocalPage)) {
-    return `${getBackendHost()}:${BACKEND_PORT}`;
-  }
-  if (Boolean((import.meta as any).env?.DEV)) {
-    return pageAuthority;
-  }
-  return `${getBackendHost()}:${BACKEND_PORT}`;
-};
-
-const httpScheme = () => (isPageHttps() ? 'https' : 'http');
-const wsScheme = () => (isPageHttps() ? 'wss' : 'ws');
-
-export const SERVER_BASE_URL = `${httpScheme()}://${getBackendAuthority()}`;
+export const GATEWAY_ENDPOINT = endpoints.gateway;
+export const SERVER_BASE_URL = endpoints.http;
+export const WS_BASE_URL = endpoints.ws;
 const API_BASE_URL = '/api';
-export const WS_BASE_URL = `${wsScheme()}://${getWsAuthority()}`;
 
 // 安全地访问 localStorage
 const safeGetStorage = (key: string): string | null => {
@@ -485,7 +389,8 @@ export interface MessageResponse {
   sender_id: string;
   sender_name?: string;
   content: string;
-  timestamp: string;
+  timestamp: string | number;
+  timestamp_us?: number;
   type: string;
   attachments?: Array<{
     id: string;
@@ -504,11 +409,33 @@ export interface MessageResponse {
   mentions?: string[];
 }
 
+/**
+ * Normalize a cursor that callers pass in three different shapes into the one
+ * the gateway expects.
+ *
+ * `before` on /messages is a message id (page back from the oldest row the
+ * client holds). `timestamp` on /messages-around is ISO-8601. Callers routinely
+ * hold `Message.timestamp` (epoch ms) instead, which used to be sent raw and
+ * either 400'd the request or made the backend drop the cursor entirely.
+ */
+function _cursorParam(value: string | number): string {
+  if (typeof value === 'number') {
+    return new Date(value).toISOString();
+  }
+  const raw = String(value || '').trim();
+  if (!raw) return '';
+  if (/^\d+$/.test(raw)) return new Date(Number(raw)).toISOString();
+  return raw;
+}
+
 export const messageAPI = {
-  getMessages: async (groupId: string, before?: string, limit = 20) => {
+  getMessages: async (groupId: string, before?: string | number, limit = 20, after?: string) => {
     let url = `/groups/${groupId}/messages?token=${authToken}&limit=${limit}`;
-    if (before) {
-      url += `&before=${encodeURIComponent(before)}`;
+    if (after) url += '&after=' + encodeURIComponent(after);
+    if (before != null) {
+      // A number is an epoch-ms cursor, which the gateway reads as a timestamp;
+      // send it as ISO so the value cannot be mistaken for a message id.
+      url += `&before=${encodeURIComponent(typeof before === 'number' ? _cursorParam(before) : String(before).trim())}`;
     }
     return apiRequest<MessageResponse[]>(url);
   },
@@ -636,11 +563,14 @@ export const messageAPI = {
   // 以时间戳为中心加载消息（双向懒加载）
   getMessagesAround: async (
     groupId: string,
-    timestamp: string,
+    timestamp: string | number,
     beforeLimit: number = 10,
-    afterLimit: number = 10
+    afterLimit: number = 10,
+    messageId?: string,
   ) => {
-    const url = `/groups/${groupId}/messages-around?token=${authToken}&timestamp=${encodeURIComponent(timestamp)}&before_limit=${beforeLimit}&after_limit=${afterLimit}`;
+    const center = _cursorParam(timestamp);
+    let url = `/groups/${groupId}/messages-around?token=${authToken}&timestamp=${encodeURIComponent(center)}&before_limit=${beforeLimit}&after_limit=${afterLimit}`;
+    if (messageId) url += "&message_id=" + encodeURIComponent(messageId);
     return apiRequest<MessageResponse[]>(url);
   },
 
@@ -2165,6 +2095,61 @@ export interface ScheduledExecution {
   delegate_agent?: string | null;
 }
 
+export interface NoteItem {
+  id: string;
+  content: string;
+  scope: string;
+  tags: string[];
+  /** Web-relative /uploads/<file> URLs, max 8 (a screenshot-only note is valid). */
+  images?: string[];
+  done: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NotesResult {
+  success: boolean;
+  total?: number;
+  notes?: NoteItem[];
+  note?: NoteItem;
+  error?: string;
+}
+
+/**
+ * Operator notes, keyed by scope ("user" | "agent:<id>" | "group:<id>").
+ * Backed by the same store the agent's `notes` tool reads, so a note typed in
+ * the rail is visible to the agent and vice versa.
+ */
+export const notesAPI = {
+  list: async (scope: string, q = '', limit = 50): Promise<NotesResult> => {
+    const params = new URLSearchParams({ scope, limit: String(limit) });
+    if (q) params.set('q', q);
+    return apiRequest<NotesResult>(`/ai-web/notes?${params.toString()}`);
+  },
+  create: async (
+    scope: string,
+    content: string,
+    tags: string[] = [],
+    images: string[] = [],
+  ): Promise<NotesResult> =>
+    apiRequest<NotesResult>('/ai-web/notes', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ scope, content, tags, images }),
+    }),
+  update: async (
+    id: string,
+    patch: { content?: string; done?: boolean; tags?: string[]; images?: string[] },
+  ): Promise<NotesResult> =>
+    apiRequest<NotesResult>(`/ai-web/notes/${encodeURIComponent(id)}/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    }),
+  remove: async (id: string): Promise<NotesResult> =>
+    apiRequest<NotesResult>(`/ai-web/notes/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+};
+
 export const scheduledTaskAPI = {
   list: async (agentName: string) => {
     return apiRequest<{ tasks: ScheduledTask[] }>(`/ai-web/admin/agents/${encodeURIComponent(agentName)}/scheduled-tasks`);
@@ -2587,6 +2572,41 @@ export const terminalAPI = {
     ),
 };
 
+export interface SharedBrowserFrame {
+  ok: boolean;
+  error?: string;
+  code?: string;
+  session_id?: string;
+  png?: string;
+  jpeg?: string;
+  frame_id?: string;
+  document_id?: string;
+  unchanged?: boolean;
+  refresh?: boolean;
+  url?: string;
+  title?: string;
+  captured_at?: number;
+  headed?: boolean;
+  window_note?: string;
+  control?: { paused: boolean; mine: boolean; available: boolean };
+  viewport?: { width: number; height: number };
+  active_tab?: string;
+  tabs?: Array<{ id: string; url: string; active: boolean }>;
+  last_action?: { kind?: string; at?: number; point?: { x: number; y: number } };
+}
+
+export type BrowserInput =
+  | { kind: 'click'; x: number; y: number; double?: boolean }
+  | { kind: 'move'; x: number; y: number }
+  | { kind: 'drag'; x: number; y: number; endX: number; endY: number }
+  | { kind: 'wheel'; x: number; y: number; dx: number; dy: number }
+  | { kind: 'text'; text: string }
+  | { kind: 'key'; key: string }
+  | { kind: 'navigate'; url: string }
+  | { kind: 'resize'; width: number; height: number }
+  | { kind: 'back' | 'forward' | 'reload' }
+  | { kind: 'tab' | 'close_tab'; tab: string };
+
 /** The built-in browser: one Playwright session in the launcher, shared with the agent's
  *  browser_* tools — the panel shows its frames, so both look at the same page. */
 export const browserAPI = {
@@ -2631,26 +2651,51 @@ export const browserAPI = {
       `/ai-web/admin/agents/${encodeURIComponent(name)}/browser/press`,
       { method: 'POST', body: JSON.stringify({ session_id: sessionId, key }) },
     ),
-  /** The poll: the last captured frame, without re-rendering the page. */
-  frame: (name: string, sessionId: string) =>
-    apiRequest<{
-      ok: boolean;
-      png?: string;
-      url?: string;
-      title?: string;
-      captured_at?: number;
-      headed?: boolean;
-      window_note?: string;
-      error?: string;
-    }>(`/ai-web/admin/agents/${encodeURIComponent(name)}/browser/frame`, {
+  frame: (name: string, sessionId: string, frameId?: string, owner?: string) =>
+    apiRequest<SharedBrowserFrame>(`/ai-web/admin/agents/${encodeURIComponent(name)}/browser/frame`, {
       method: 'POST',
-      body: JSON.stringify({ session_id: sessionId }),
+      body: JSON.stringify({ session_id: sessionId, frame_id: frameId, owner }),
+    }),
+  control: (name: string, sessionId: string, owner: string, op: 'take' | 'release' | 'detach') =>
+    apiRequest<SharedBrowserFrame>(`/ai-web/admin/agents/${encodeURIComponent(name)}/browser/control`, {
+      method: 'POST',
+      keepalive: op === 'detach',
+      body: JSON.stringify({ session_id: sessionId, owner, op }),
+    }),
+  input: (name: string, sessionId: string, owner: string, sequence: number, documentId: string,
+          frameId: string | undefined, events: BrowserInput[]) =>
+    apiRequest<SharedBrowserFrame>(`/ai-web/admin/agents/${encodeURIComponent(name)}/browser/input`, {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId, owner, sequence, document_id: documentId, frame_id: frameId, events }),
     }),
   screenshot: (name: string, sessionId: string, fullPage = false) =>
     apiRequest<{ ok: boolean; png?: string; url?: string; title?: string; error?: string }>(
       `/ai-web/admin/agents/${encodeURIComponent(name)}/browser/screenshot`,
       { method: 'POST', body: JSON.stringify({ session_id: sessionId, full_page: fullPage }) },
     ),
+  /**
+   * Load a cookie export into the agent's browser (the same Playwright profile the
+   * `browser_*` tools and the Playwright MCP drive). Electron sends the file `path` it just
+   * picked; the web build sends the file's `text`. The reply echoes the parsed cookies so the
+   * panel can mirror them into its own webview, which is a different Chromium.
+   */
+  importCookies: (name: string, sessionId: string, source: { path?: string; text?: string }) =>
+    apiRequest<{
+      ok: boolean;
+      error?: string;
+      session_id?: string;
+      added?: number;
+      total?: number;
+      failed?: string[];
+      parsed?: number;
+      skipped?: string[];
+      skipped_total?: number;
+      source?: string;
+      cookies?: Array<Record<string, unknown>>;
+    }>(`/ai-web/admin/agents/${encodeURIComponent(name)}/browser/cookies/import`, {
+      method: 'POST',
+      body: JSON.stringify({ session_id: sessionId, ...source }),
+    }),
   close: (name: string, sessionId: string) =>
     apiRequest<{ ok: boolean }>(
       `/ai-web/admin/agents/${encodeURIComponent(name)}/browser/close`,

@@ -125,7 +125,7 @@ export function ChatTimeline<T extends TimelineKeyed>({
 
   if (layout.padTopPx > 0) {
     nodes.push(
-      <div key="virt-pad-top" className="timeline-virt-pad" style={{ height: layout.padTopPx }} aria-hidden />,
+      <div key="virt-pad-top" data-virtual-start={0} className="timeline-virt-pad" style={{ height: layout.padTopPx }} aria-hidden />,
     );
   }
   for (let i = layout.midStart; i <= layout.midEnd; i++) {
@@ -133,7 +133,7 @@ export function ChatTimeline<T extends TimelineKeyed>({
   }
   if (layout.padMidPx > 0) {
     nodes.push(
-      <div key="virt-pad-mid" className="timeline-virt-pad" style={{ height: layout.padMidPx }} aria-hidden />,
+      <div key="virt-pad-mid" data-virtual-start={layout.midEnd + 1} className="timeline-virt-pad" style={{ height: layout.padMidPx }} aria-hidden />,
     );
   }
   for (let i = layout.tailStart; i < entries.length; i++) {

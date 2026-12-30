@@ -6,6 +6,7 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useIsCompactAgentWeb } from '../../hooks/useMatchMedia';
 import {
   Check,
   Copy,
@@ -657,7 +658,13 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
    */
   viewTabs = false,
 }) => {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  // Touch has no hover. Keep/revert/copy-path were `opacity-0 group-hover` only,
+  // so on a phone a single file's keep and revert were unreachable — while the
+  // invisible buttons still occupied the row's right edge and swallowed taps.
+  const compactChrome = useIsCompactAgentWeb();
+  const rowIconBtnClass = (extra: string) =>
+    `${compactChrome ? '' : 'opacity-0 group-hover:opacity-100 '}p-0.5 rounded shrink-0${extra ? ' ' + extra : ''}`;
   /** Work(classic) 模式：变动区 = 产物（本次会话产出的文件），不展示代码变更。 */
   const isArtifactsMode = uiMode === 'classic';
   const [browsePath, setBrowsePath] = useState('');
@@ -2364,15 +2371,15 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
               if (tt.id === 'changed') setShowPreview(false);
               else setShowPreview(true);
             }}
-            className={`px-2.5 py-1.5 text-[11px] relative transition-colors ${
+            className={`px-2.5 py-2 text-[12px] relative transition-colors ${
               tab === tt.id
                 ? 'text-textMain font-medium'
-                : 'text-textMuted/55 hover:text-textMuted'
+                : 'text-textMuted hover:text-textMain'
             }`}
           >
             {tt.label}
             {tab === tt.id ? (
-              <span className="absolute left-2 right-2 bottom-0 h-[1.5px] rounded-full bg-textMain/50" />
+              <span className="absolute left-2 right-2 bottom-0 h-0.5 rounded-full bg-primary" />
             ) : null}
           </button>
         ))}
@@ -2387,7 +2394,7 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
                 className={`px-2 py-0.5 rounded-full text-[10px] transition-colors ${
                   changedScope === id
                     ? 'bg-black/[0.07] dark:bg-white/[0.10] text-textMain font-medium'
-                    : 'text-textMuted/55 hover:text-textMuted'
+                    : 'text-textMuted hover:text-textMain'
                 }`}
               >
                 {t(id === 'session' ? 'git.changes.scopeSession' : 'git.changes.scopeAll')}
@@ -2400,7 +2407,7 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
 
       {/* Tree status — all-files only */}
       {tab === 'all' && !hideAllFiles && rootPath && !listLoading ? (
-        <div className="px-2.5 py-1 border-b border-border/40 text-[10px] text-textMuted/50 flex-shrink-0 flex items-center gap-2">
+        <div className="px-2.5 py-1 border-b border-border/40 text-[11px] text-textMuted flex-shrink-0 flex items-center gap-2">
           <span>
             {t('aiChat.loadedItems', { count: treeCount.toLocaleString() })}
             {treeTruncated ? t('aiChat.truncatedLimit') : ''}
@@ -2463,7 +2470,8 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
           ) : changedError && filteredChanged.length === 0 ? (
             <div className="px-3 py-3 text-[11px] text-textMuted">{changedError}</div>
           ) : filteredChanged.length === 0 ? (
-            <div className="px-3 py-3 text-[11px] text-textMuted/60" data-fs-empty="1">
+            <div className="flex flex-col items-center gap-3 px-3 py-10 text-[13px] text-textMuted" data-fs-empty="1">
+              <FileText size={26} strokeWidth={1.35} className="text-primary/70" />
               {t('aiChat.noChangedFiles')}
             </div>
           ) : (
@@ -2533,7 +2541,7 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
                       </span>
                       <button
                         type="button"
-                        className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-emerald-500/15 shrink-0 disabled:opacity-40"
+                        className={rowIconBtnClass('hover:bg-emerald-500/15 disabled:opacity-40')}
                         title={t('aiChat.keepAllChangesTitle')}
                         disabled={isKeeping || isReverting}
                         onClick={(ev) => {
@@ -2549,7 +2557,7 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
                       </button>
                       <button
                         type="button"
-                        className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-primary/15 shrink-0 disabled:opacity-40"
+                        className={rowIconBtnClass('hover:bg-primary/15 disabled:opacity-40')}
                         title={t('aiChat.revertFile')}
                         disabled={isReverting || isKeeping}
                         onClick={(ev) => {
@@ -2565,7 +2573,7 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
                       </button>
                       <button
                         type="button"
-                        className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-primary/15 shrink-0"
+                        className={rowIconBtnClass('hover:bg-primary/15')}
                         title="Copy Path"
                         onClick={(ev) => {
                           ev.stopPropagation();
@@ -2676,10 +2684,10 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
                 return (
                   <div
                     key={`${e.type}:${e.path}`}
-                    className={`group os-interactive relative flex items-center gap-0.5 pr-2 py-[4px] text-[11px] rounded-none ${
+                    className={`group os-interactive relative flex items-center gap-0.5 pr-2 py-[5px] text-[12px] rounded-none ${
                       selected
-                        ? 'is-active text-textMuted'
-                        : 'text-textMuted/70'
+                        ? 'is-active text-primary'
+                        : 'text-textMain/90'
                     } ${isMissing ? 'opacity-80' : ''}`}
                     style={{ paddingLeft: 8 + e.depth * 12 }}
                     onMouseEnter={() => {
@@ -2694,7 +2702,7 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
                     {e.type === 'dir' ? (
                       <button
                         type="button"
-                        className="w-4 h-4 flex items-center justify-center shrink-0 border-0 bg-transparent p-0 cursor-pointer text-textMuted/45"
+                        className="w-4 h-4 flex items-center justify-center shrink-0 border-0 bg-transparent p-0 cursor-pointer text-textMuted/80"
                         onClick={() => {
                           if (e.skipped) return;
                           toggleExpand(e.path);
@@ -2737,7 +2745,7 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
                     ) : (
                       <button
                         type="button"
-                        className={`flex-1 min-w-0 ml-1 text-left truncate font-mono border-0 bg-transparent p-0 cursor-pointer ${nameClass}`}
+                        className={`flex-1 min-w-0 ml-1.5 text-left truncate font-sans border-0 bg-transparent p-0 cursor-pointer ${nameClass}`}
                         title={
                           isMissing
                             ? `${e.path}${t('aiChat.revertDeletedSuffix')}`
@@ -2777,7 +2785,7 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
                     {!isRenaming ? (
                       <button
                         type="button"
-                        className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-primary/15 shrink-0 border-0 bg-transparent cursor-pointer"
+                        className={rowIconBtnClass('hover:bg-primary/15 border-0 bg-transparent cursor-pointer')}
                         title={t('aiChat.more')}
                         onClick={(ev) =>
                           openContextMenu(ev, { path: e.path, type: e.type, name: e.name })
@@ -2821,18 +2829,20 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
 
       {/* Top-level tabs — the row that used to be this panel's title. 浏览器 / 终端 / 文件 sit
           side by side here; the chat drawer (treeOnly) keeps the plain title. */}
-      <div className="h-11 px-1.5 border-b border-border box-border flex-shrink-0 flex items-center gap-1">
+      <div className="h-12 px-1.5 border-b border-border box-border flex-shrink-0 flex items-center gap-1">
         {viewTabs ? (
           <div
             role="tablist"
             aria-label={t('aiChat.workspaceViews')}
             data-testid="rail-tabs"
-            className="flex min-w-0 flex-1 items-center gap-0.5"
+            lang={i18n.language}
+            className="os-rail-tabs flex min-w-0 flex-1 items-center gap-0.5"
           >
             {RAIL_TABS.map((id) => {
               const view = PANE_VIEWS.find((v) => v.id === id);
               const Icon = view?.Icon ?? FileText;
               const active = railTab === id;
+              const label = t(`aiChat.panelTabs.${id}`);
               return (
                 <button
                   key={id}
@@ -2842,19 +2852,16 @@ export const ProjectFilesPanel: React.FC<ProjectFilesPanelProps> = ({
                   data-testid={`rail-tab-${id}`}
                   data-active={active ? '1' : '0'}
                   onClick={() => selectRailTab(id)}
-                  title={t('aiChat.panelTabs.filesHint')}
-                  className={`flex min-w-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors ${
+                  aria-label={label}
+                  title={id === 'files' ? t('aiChat.panelTabs.filesHint') : view ? t(view.hintKey) : label}
+                  className={`flex min-w-0 items-center justify-center gap-1 rounded-md px-1.5 py-1.5 text-[12px] font-medium transition-colors ${
                     active
                       ? 'bg-black/[0.06] text-textMain dark:bg-white/10'
                       : 'text-textMuted hover:text-textMain'
                   }`}
                 >
                   <Icon size={12} strokeWidth={1.75} className="shrink-0" />
-                  <span className="truncate">
-                    {id === 'files'
-                      ? t('aiChat.panelTabs.files')
-                      : t(id === 'browser' ? 'aiChat.panelTabs.browser' : 'aiChat.panelTabs.terminal')}
-                  </span>
+                  <span className="truncate">{label}</span>
                 </button>
               );
             })}

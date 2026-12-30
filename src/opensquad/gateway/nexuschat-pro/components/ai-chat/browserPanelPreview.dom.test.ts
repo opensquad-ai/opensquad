@@ -1,20 +1,5 @@
 // @vitest-environment jsdom
-/**
- * 浏览器面板的第二个视图：agent 那个内置浏览器的**只读**预览。
- *
- * 这一份真的把面板挂到 DOM 上，回答三件事：
- *
- *   1. 切到「Agent 浏览器」时用的是 agent 自己的会话 id（`agent-<dir_name>`，见
- *      `opensquad/tools/browser.py`），并以 headless 启动——看着它不该在桌面上多出一个窗口；
- *   2. 它轮询的是 `frame`（缓存好的那张图），拿到的帧会渲染成一张 `<img>`；
- *   3. 它是只读的：点那张图不会回传任何输入。
- *
- * 第 3 条是这份测试存在的理由。早先的版本会把点击转发给那个会话，于是点到了本机的另一个
- * 窗口、还追不上 700ms 的轮询，整个面板视图被回退（commit b7df0c0）。看着是功能，操作留给
- * agent——别再把这条退回去。
- *
- * `React.createElement` 而非 JSX：vitest 的 include 是 `**\/*.test.ts`。
- */
+/** Watching stays read-only. Only explicit ownership allows input, on the same page. */
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -29,14 +14,16 @@ declare global {
 const h = React.createElement;
 
 // The panel talks to the launcher over HTTP; keep it off the network.
-const { open, frame, click, type, press } = vi.hoisted(() => ({
+const { open, frame, click, type, press, input, control } = vi.hoisted(() => ({
   open: vi.fn(),
   frame: vi.fn(),
   click: vi.fn(),
   type: vi.fn(),
   press: vi.fn(),
+  input: vi.fn(),
+  control: vi.fn(),
 }));
-vi.mock('../../services/api', () => ({ browserAPI: { open, frame, click, type, press } }));
+vi.mock('../../services/api', () => ({ browserAPI: { open, frame, click, type, press, input, control } }));
 
 let container: HTMLDivElement;
 let root: Root;
@@ -107,5 +94,175 @@ describe('the agent browser preview', () => {
     // …and the user's own view is what is left
     expect(container.querySelector('[data-testid="browser-address"]')).toBeTruthy();
     expect(frame).not.toHaveBeenCalled();
+  });
+});
+
+describe('explicit shared-browser handoff', () => {
+  const button = (id: string) =>
+    container.querySelector<HTMLButtonElement>(`[data-testid="browser-${id}"]`)!;
+  const img = () => container.querySelector<HTMLImageElement>('[data-testid="browser-agent-frame"]');
+  const base = {
+    ok: true, session_id: 'agent-ai002', url: 'https://example.com/start', title: 'Shared',
+    viewport: { width: 1280, height: 800 }, frame_id: 'f1', document_id: 'd1', png: 'UE5H',
+    control: { paused: false, available: true, mine: false },
+  };
+  const mine = {
+    ...base, frame_id: 'f2', document_id: 'd2', jpeg: 'SlBFRw==',
+    control: { paused: true, available: true, mine: true },
+  };
+  const mount = async () => {
+    await act(async () => { root.render(h(BrowserPanel, { agentId: 'ai002' })); });
+  };
+  const tap = async (id: string) => {
+    await act(async () => { button(id).click(); });
+  };
+  const pointer = (target: Element, type: string, x: number, y: number) => {
+    const e = new MouseEvent(type, { bubbles: true, clientX: x, clientY: y });
+    Object.defineProperties(e, { pointerId: { value: 1 }, pointerType: { value: 'mouse' }, isPrimary: { value: true } });
+    target.dispatchEvent(e);
+  };
+  beforeEach(() => {
+    vi.useFakeTimers();
+    frame.mockResolvedValue(base);
+    control.mockReset().mockImplementation(async (_a, _s, _o, op) =>
+      ({ ok: true, control: op === 'take' ? mine.control : base.control }));
+    input.mockReset().mockResolvedValue({ ...mine, frame_id: 'f3', jpeg: 'TmV3' });
+  });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('waits for open, defaults to the shared page and never sends an implicit click', async () => {
+    let resolve!: (value: unknown) => void;
+    open.mockReturnValueOnce(new Promise((r) => { resolve = r; }));
+    await mount();
+    expect(frame).not.toHaveBeenCalled();
+    await act(async () => { resolve({ ok: true }); });
+    expect(img()?.alt).toBe('Shared');
+    expect(button('mode-agent').getAttribute('aria-pressed')).toBe('true');
+    pointer(img()!, 'pointerdown', 14, 15);
+    pointer(img()!, 'pointerup', 14, 15);
+    await act(async () => { await vi.advanceTimersByTimeAsync(610); });
+    expect(frame).toHaveBeenLastCalledWith('ai002', 'agent-ai002', 'f1', undefined);
+    expect(control).not.toHaveBeenCalled();
+    expect(input).not.toHaveBeenCalled();
+    await tap('mode-mine');
+    expect(img()).toBeNull();
+    const count = frame.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(frame).toHaveBeenCalledTimes(count);
+  });
+
+  it('keeps the previous tab visible and read-only while waiting for the first controlled frame', async () => {
+    await mount();
+    let finish!: (value: typeof mine) => void;
+    frame.mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await tap('take');
+    expect(img()?.src).toBe('data:image/png;base64,UE5H');
+    expect(container.querySelector('[data-testid="browser-agent-url"]')?.textContent).toContain(base.url);
+    expect(container.querySelector('[data-testid="browser-agent-address"]')).toBeNull();
+    await act(async () => {
+      pointer(img()!, 'pointerdown', 50, 100);
+      pointer(img()!, 'pointerup', 50, 100);
+      await vi.advanceTimersByTimeAsync(120);
+    });
+    expect(input).not.toHaveBeenCalled();
+    await act(async () => { finish(mine); });
+    expect(img()?.src).toBe('data:image/jpeg;base64,SlBFRw==');
+    expect(container.querySelector<HTMLInputElement>('[data-testid="browser-agent-address"]')?.value).toBe(base.url);
+    let release!: (value: typeof base) => void;
+    frame.mockReturnValueOnce(new Promise((resolve) => { release = resolve; }));
+    await tap('release');
+    expect(img()).toBeNull();
+    await act(async () => { release(base); });
+    expect(img()?.src).toBe('data:image/png;base64,UE5H');
+  });
+
+  it('keeps the pointer-down frame when a new image arrives before pointer-up', async () => {
+    await mount();
+    frame.mockResolvedValue(mine);
+    await tap('take');
+    const surface = img()!;
+    surface.getBoundingClientRect = () => new DOMRect(0, 0, 640, 400);
+    pointer(surface, 'pointerdown', 160, 150);
+    frame.mockResolvedValue({ ...mine, frame_id: 'replaced', jpeg: 'TmV3' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(img()?.src).toBe('data:image/jpeg;base64,TmV3');
+    await act(async () => {
+      pointer(surface, 'pointerup', 160, 150);
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(input.mock.calls[0].slice(4, 6)).toEqual(['d2', 'f2']);
+  });
+
+  it('maps CSS coordinates, commits Chinese input once and stops sending on handback', async () => {
+    await mount();
+    frame.mockResolvedValue(mine);
+    await tap('take');
+    const owner = control.mock.calls[0][2];
+    expect(owner).toMatch(/^[0-9a-f]{32}$/);
+    expect(img()?.src).toBe('data:image/jpeg;base64,SlBFRw==');
+    expect(button('mode-mine').disabled).toBe(true);
+    const surface = img()!;
+    surface.getBoundingClientRect = () => new DOMRect(10, 50, 640, 400);
+    await act(async () => {
+      pointer(surface, 'pointerdown', 330, 250);
+      pointer(surface, 'pointerup', 330, 250);
+      await vi.advanceTimersByTimeAsync(1);
+    });
+    expect(input).toHaveBeenCalledWith('ai002', 'agent-ai002', owner, 1, 'd2', 'f2',
+      [{ kind: 'click', x: 640, y: 400, double: false }]);
+    expect(img()?.src).toBe('data:image/jpeg;base64,TmV3');
+    const keyboard = container.querySelector<HTMLTextAreaElement>('[data-testid="browser-agent-keyboard"]')!;
+    await act(async () => {
+      keyboard.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+      keyboard.value = '协作';
+      keyboard.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+      keyboard.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: '协作' }));
+      await vi.advanceTimersByTimeAsync(30);
+    });
+    expect(input).toHaveBeenCalledTimes(2);
+    expect(input.mock.calls[1][6]).toEqual([{ kind: 'text', text: '协作' }]);
+    expect(keyboard.value).toBe('');
+    frame.mockResolvedValue(base);
+    await tap('release');
+    expect(control).toHaveBeenLastCalledWith('ai002', 'agent-ai002', owner, 'release');
+    expect(container.querySelector('[data-testid="browser-agent-keyboard"]')).toBeNull();
+    expect(button('mode-mine').disabled).toBe(false);
+    expect(img()?.src).toBe('data:image/png;base64,UE5H');
+  });
+
+  it('retains an unchanged image, pauses hidden polls and clears it when another viewer takes control', async () => {
+    await mount();
+    frame.mockResolvedValue({ ...base, png: undefined, unchanged: true, title: 'Updated' });
+    await act(async () => { await vi.advanceTimersByTimeAsync(620); });
+    expect(img()?.alt).toBe('Updated');
+    expect(img()?.src).toBe('data:image/png;base64,UE5H');
+    const panel = container.querySelector('[data-testid="browser-panel"]')!;
+    await act(async () => { panel.setAttribute('aria-hidden', 'true'); });
+    const count = frame.mock.calls.length;
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(frame).toHaveBeenCalledTimes(count);
+    frame.mockResolvedValue({ ok: true, control: { paused: true, mine: false, available: false } });
+    await act(async () => { panel.removeAttribute('aria-hidden'); });
+    expect(img()).toBeNull();
+    expect(button('take').disabled).toBe(true);
+    expect(container.textContent).not.toContain('example.com');
+  });
+
+  it('never shows frames or forwards queued input from a previous agent', async () => {
+    await mount();
+    frame.mockResolvedValue(mine);
+    await tap('take');
+    const owner = control.mock.calls[0][2];
+    let resolve!: (value: unknown) => void;
+    frame.mockReturnValueOnce(new Promise((r) => { resolve = r; }));
+    await act(async () => { await vi.advanceTimersByTimeAsync(240); });
+    frame.mockResolvedValue({ ...base, session_id: 'agent-other', url: 'https://other.example/', title: 'Other' });
+    await act(async () => { root.render(h(BrowserPanel, { agentId: 'other' })); });
+    expect(control).toHaveBeenLastCalledWith('ai002', 'agent-ai002', owner, 'detach');
+    await act(async () => { resolve(mine); });
+    expect(img()?.alt).toBe('Other');
+    expect(button('release')).toBeNull();
+    expect(frame).toHaveBeenLastCalledWith('other', 'agent-other');
+    expect(input).not.toHaveBeenCalled();
   });
 });

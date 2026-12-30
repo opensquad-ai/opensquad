@@ -5,25 +5,6 @@ import os from 'os';
 import { defineConfig, loadEnv, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
 
-/**
- * Strip modulepreload for the two heavy deferred chunks (mermaid graph
- * renderer + TipTap/ProseMirror editor). Vite adds a <link rel=modulepreload>
- * for every dynamic-import dependency, so a refresh would otherwise download
- * ~3.7MB of editor/mermaid code (it just wouldn't *execute*). Both chunks are
- * loaded on demand at runtime — chat hydrate / file-tab open fetch them when
- * actually needed.
- */
-function stripDeferredChunkPreload(): Plugin {
-  return {
-    name: 'strip-deferred-chunk-preload',
-    transformIndexHtml(html: string) {
-      return html
-        .replace(/<link[^>]*rel="modulepreload"[^>]*href="[^"]*vendor-mermaid-[^"]*\.js"[^>]*>\s*/g, '')
-        .replace(/<link[^>]*rel="modulepreload"[^>]*href="[^"]*vendor-editor-[^"]*\.js"[^>]*>\s*/g, '');
-    },
-  };
-}
-
 // 查找 system_config.json：优先工作区，回退到安装目录，再回退到 example 模板，最后使用默认值
 function loadSystemConfig(): { ports: Record<string, number>; hosts: Record<string, string> } {
     const defaultConfig = {
@@ -116,6 +97,32 @@ function loadAppVersion(): string {
     return '0.0.0';
 }
 
+// Check the actual static import graph, including shared transitive imports.
+// Ignoring a preload tag alone cannot keep a statically imported library lazy.
+function guardLazyDiagrams(): Plugin {
+    return {
+        name: 'guard-lazy-diagrams',
+        apply: 'build',
+        generateBundle(_, bundle) {
+            const seen = new Set<string>();
+            const visit = (file: string) => {
+                const chunk = bundle[file];
+                if (!chunk || chunk.type !== 'chunk' || seen.has(file)) return;
+                seen.add(file);
+                if (chunk.name === 'vendor-mermaid' || chunk.moduleIds.some(id =>
+                    id.split('/node_modules/').pop()?.startsWith('mermaid/'),
+                )) {
+                    this.error('Mermaid entered the initial bundle through a static import: ' + file);
+                }
+                chunk.imports.forEach(visit);
+            };
+            for (const chunk of Object.values(bundle)) {
+                if (chunk.type === 'chunk' && chunk.isEntry) visit(chunk.fileName);
+            }
+        },
+    };
+}
+
 const rawConfig = loadSystemConfig();
 
 // 映射到旧的配置结构，并对缺失字段提供安全默认值
@@ -176,13 +183,22 @@ export default defineConfig(({ mode }) => {
             timeout: 60_000,
             proxyTimeout: 60_000,
           },
+          // Group-chat WebSocket. It shares WS_BASE_URL with /ai-web, so a LAN
+          // page (whose authority is the Vite port) dials /ws here. Without this
+          // entry that request 404'd at Vite and group messages stopped arriving
+          // live — only the local-direct path masked it.
+          '/ws': {
+            target: backendUrl,
+            changeOrigin: true,
+            ws: true,
+            timeout: 60_000,
+            proxyTimeout: 60_000,
+          },
         }
       },
-      plugins: [react(), stripDeferredChunkPreload()],
+      plugins: [react(), guardLazyDiagrams()],
       define: {
         'import.meta.env.VITE_APP_VERSION': JSON.stringify(loadAppVersion()),
-        'process.env.API_KEY': JSON.stringify(env.GEMINI_API_KEY),
-        'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY)
       },
       resolve: {
         alias: {
@@ -193,17 +209,18 @@ export default defineConfig(({ mode }) => {
       build: {
         chunkSizeWarningLimit: 500,
         modulePreload: {
-          // Disable Vite's runtime modulepreload polyfill. Without this the
-          // polyfill preloads EVERY chunk in the entry's __vite__mapDeps list —
-          // including vendor-mermaid (3.2MB) — on first paint even when no
-          // message contains a mermaid block. With it off, dynamic chunks load
-          // only when actually imported (chat message with mermaid, opening a
-          // file tab, navigating to a route page).
+          // Supported browsers implement modulepreload natively.
           polyfill: false,
         },
         rollupOptions: {
           output: {
-            manualChunks(id) {
+            manualChunks(id, { getModuleInfo }) {
+              // Both Markdown sanitization and the dynamic-import helper are on
+              // the entry path. Rollup otherwise puts them inside the lazy graph
+              // chunk, which creates a static import even without preload links.
+              if (id.includes('node_modules/dompurify/') || id.includes('vite/preload-helper')) {
+                return 'vendor-shared';
+              }
               // React core
               if (id.includes('node_modules/react-dom') || id.includes('node_modules/react/') || id.includes('node_modules/scheduler/')) {
                 return 'vendor-react';
@@ -216,13 +233,11 @@ export default defineConfig(({ mode }) => {
               if (id.includes('node_modules/marked') || id.includes('node_modules/highlight.js')) {
                 return 'vendor-markdown';
               }
-              // Lucide icons — NOT grouped into a manual chunk. Return
-              // undefined so Rollup tree-shakes them into whichever chunk
-              // imports them: the first-paint bundle only carries the icons
-              // the chat path actually renders, and async route chunks carry
-              // their own. (Forcing them into vendor-icons merged ~876KB of
-              // icons into the critical path.)
+              // Group only tree-shaken icon implementations. Grouping the barrel
+              // pulls in the entire library, leaving each icon separate costs
+              // dozens of small shared requests when opening Code.
               if (id.includes('node_modules/lucide-react')) {
+                if (id.includes('/icons/') && getModuleInfo(id)?.isIncluded) return 'shared-icons';
                 return undefined;
               }
               // Recharts (the token-statistics charts) + the deps only it pulls.
@@ -233,9 +248,7 @@ export default defineConfig(({ mode }) => {
               //   * es-toolkit — also imported by an eager module (verified: with
               //     it listed this chunk appeared in index.html's preload)
               //   * react-is   — recharts peer, needed eagerly elsewhere
-              //   * d3-*       — also needed by the eager graph (verified the
-              //     same way), so it stays in the mermaid branch below; a switch
-              //     to reading a single model must not add a first-paint cost.
+              //   * d3-* stays with the lazy Mermaid graph dependencies.
               if (
                 id.includes('node_modules/recharts')
                 || id.includes('node_modules/victory-vendor')
@@ -248,7 +261,7 @@ export default defineConfig(({ mode }) => {
                 return 'vendor-charts';
               }
               // Mermaid + its whole dependency tree (cytoscape, d3, dagre,
-              // katex, dompurify, …). mermaidHydrate already loads mermaid via
+              // katex, …). mermaidHydrate already loads mermaid via
               // dynamic import; grouping it here keeps the huge graph libraries
               // out of vendor-other so they are only fetched when a chat
               // message actually contains a mermaid block.
@@ -258,7 +271,6 @@ export default defineConfig(({ mode }) => {
                 || id.includes('node_modules/cytoscape')
                 || id.includes('node_modules/d3')
                 || id.includes('node_modules/dagre')
-                || id.includes('node_modules/dompurify')
                 || id.includes('node_modules/katex')
                 || id.includes('node_modules/dayjs')
                 || id.includes('node_modules/khroma')

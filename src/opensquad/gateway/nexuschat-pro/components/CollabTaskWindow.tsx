@@ -13,7 +13,9 @@ import { useTranslation } from 'react-i18next';
 import { Check, CheckCircle2, ChevronDown, Circle, Copy, FolderOpen, Loader2, MessageSquare, Target, X } from 'lucide-react';
 
 import { AI_MARKDOWN_CLASS, renderFencedMarkdown } from '../utils/fencedMarkdown';
-import { type ParsedStep, PlanStatusIcon, groupByWorker, parseTaskSteps } from '../utils/taskSteps';
+import { type ParsedStep, PlanStatusIcon, groupByWorker } from '../utils/taskSteps';
+import { assignmentProgress } from '../utils/assignmentProgress';
+import './collabAssignments.css';
 import { CollabTaskComposer } from './CollabTaskComposer';
 import { SoftOverlay } from './SoftOverlay';
 import {
@@ -294,7 +296,7 @@ export const AssignmentGroup: React.FC<{ agentId: string; tasks: CollabBoardItem
       </div>
       <div className="space-y-2">
         {tasks.map((task) => {
-          const steps = parseTaskSteps(task, t);
+          const { steps, stage, done, total } = assignmentProgress(task, t);
           return (
             <div key={task.id} className="space-y-1" data-testid="collab-task-subgroup">
               <div className="flex items-center gap-1.5">
@@ -302,7 +304,9 @@ export const AssignmentGroup: React.FC<{ agentId: string; tasks: CollabBoardItem
                 <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-primary">
                   {task.title || task.item_key}
                 </span>
-                <Count n={steps.length} />
+                <span className="os-step-stat" data-stage={stage}>
+                  {t(`collabBoard.${stage}`)} · {done}/{total}
+                </span>
               </div>
               {steps.map((step, i) => (
                 <StepRow key={`${task.id}:${i}`} step={step} />
@@ -317,8 +321,8 @@ export const AssignmentGroup: React.FC<{ agentId: string; tasks: CollabBoardItem
 };
 
 const Section: React.FC<{ title: string; count?: number; children: React.ReactNode }> = ({ title, count, children }) => (
-  <div className="mt-3">
-    <div className="mb-1 text-[11px] font-semibold uppercase tracking-wide text-textMuted">
+  <div className="mt-4">
+    <div className="mb-2 text-[13px] font-semibold text-textMain">
       {title}
       {typeof count === 'number' ? <span className="ml-1 font-normal">({count})</span> : null}
     </div>
@@ -356,6 +360,7 @@ const GateApprovalCard: React.FC<{
   const approvalId = String(item.item_key || '');
   const messageId = String((item.extra as any)?.message_id || '');
   // Only a gate posted into a group can be resolved from here.
+  const superseded = item.extra?.superseded === true;
   const canResolve = item.status === 'pending' && !!groupId && !!messageId;
   return (
     <div className="rounded-lg border border-border bg-bgLight px-2.5 py-2" data-testid="collab-gate-approval">
@@ -364,7 +369,7 @@ const GateApprovalCard: React.FC<{
           {String(meta.step || item.title || '')}
         </span>
         <span className="shrink-0 rounded bg-panel px-1.5 py-0.5 text-[10px] text-textMuted">
-          {t(`collabTask.${approvalStatusKey(item.status)}`)}
+          {superseded ? t('collabTask.superseded') : t(`collabTask.${approvalStatusKey(item.status)}`)}
         </span>
       </div>
       {item.content ? <MarkdownText text={item.content} className="mt-1" /> : null}
@@ -381,7 +386,7 @@ const GateApprovalCard: React.FC<{
         ) : null}
         {meta.resolve_note ? <span>· {String(meta.resolve_note)}</span> : null}
       </div>
-      {item.status === 'pending' ? (
+      {!superseded && item.status === 'pending' ? (
         canResolve ? (
           <div className="mt-1.5 flex gap-2">
             <button
@@ -503,8 +508,8 @@ export const CollabTaskWindow: React.FC<CollabTaskWindowProps> = ({ collabId, on
   const gateOf = (item: CollabBoardItem) => String((item.extra?.approval as any)?.step || '');
   const latestForGate = (gate: string) =>
     approvals
-      .filter((a) => gateOf(a) === gate)
-      .sort((a, b) => String(a.updated_at || '').localeCompare(String(b.updated_at || '')))
+      .filter((a) => gateOf(a) === gate && !a.extra?.superseded)
+      .sort((a, b) => String(a.created_at || a.updated_at || '').localeCompare(String(b.created_at || b.updated_at || '')))
       .pop() || null;
   const otherApprovals = approvals.filter((a) => !GATES.includes(gateOf(a)));
   // Content on the board per gate, for the gates nobody posted a card for.
@@ -590,24 +595,24 @@ export const CollabTaskWindow: React.FC<CollabTaskWindowProps> = ({ collabId, on
   };
 
   return (
-    <div className="h-full min-h-0 flex flex-col">
+    <div className="os-task-window mobile-safe-shell h-full min-h-0 flex flex-col">
       <div className="shrink-0 border-b border-border px-4 py-3 flex items-center gap-2">
-        <span className="min-w-0 flex-1 truncate text-sm font-bold text-textMain">
+        <span className="min-w-0 flex-1 truncate text-base font-semibold text-textMain">
           {summary?.title || t('collabTask.title')}
         </span>
         {summary ? (
           <span className="shrink-0 rounded-md bg-bgLight px-1.5 py-0.5 text-[11px] text-textMuted">
-            {summary.status || 'active'}
+            {t(`collabBoard.${summary.status || 'active'}`, { defaultValue: summary.status || '' })}
           </span>
         ) : null}
-        <span className="shrink-0 font-mono text-[11px] text-textMuted">{collabId}</span>
+        <span className="hidden sm:block truncate max-w-[22%] font-mono text-xs text-textMuted" title={collabId}>{collabId}</span>
         <button
           type="button"
           onClick={onClose}
           className="shrink-0 rounded-lg p-1 text-textMuted hover:bg-primary/10 hover:text-textMain"
           aria-label={t('common.close')}
         >
-          <X size={14} />
+          <X size={18} />
         </button>
       </div>
 
@@ -626,7 +631,7 @@ export const CollabTaskWindow: React.FC<CollabTaskWindowProps> = ({ collabId, on
               </div>
             ) : null}
 
-            <Section title={t('collabTask.card')} count={summary?.card ? 1 : 0}>
+            {summary?.card && <Section title={t('collabTask.card')} count={1}>
               {summary?.card ? (
                 <div className="rounded-lg border border-border bg-bgLight px-2.5 py-2 text-[12px] text-textMain">
                   {summary.card}
@@ -634,9 +639,9 @@ export const CollabTaskWindow: React.FC<CollabTaskWindowProps> = ({ collabId, on
               ) : (
                 <Empty />
               )}
-            </Section>
+            </Section>}
 
-            <Section title={t('collabTask.skills')} count={summary?.skills?.length || 0}>
+            {!!summary?.skills?.length && <Section title={t('collabTask.skills')} count={summary.skills.length}>
               {(summary?.skills || []).length ? (
                 <div className="flex flex-wrap gap-1.5">
                   {(summary?.skills || []).map((s) => (
@@ -648,7 +653,7 @@ export const CollabTaskWindow: React.FC<CollabTaskWindowProps> = ({ collabId, on
               ) : (
                 <Empty />
               )}
-            </Section>
+            </Section>}
 
             {(summary?.participants || []).length ? (
               <Section title={t('collabTask.participants')} count={summary?.participants?.length}>
@@ -667,7 +672,7 @@ export const CollabTaskWindow: React.FC<CollabTaskWindowProps> = ({ collabId, on
 
             <Section title={t('collabTask.approvals')} count={approvals.length}>
               {/* 四个门闸就是 tab：点哪个看哪个，它的内容渲染在下面那一页 */}
-              <div className="flex flex-wrap items-center gap-1.5" role="tablist" data-testid="collab-task-gates">
+              <div className="os-task-gates" role="tablist" data-testid="collab-task-gates">
                 {tabs.map((tabDef) => {
                   const isGate = GATES.includes(tabDef.id);
                   const display = isGate ? gateDisplay(tabDef.id) : null;
@@ -704,9 +709,9 @@ export const CollabTaskWindow: React.FC<CollabTaskWindowProps> = ({ collabId, on
                         active ? 'bg-primary/10 ring-1 ring-primary/40' : 'hover:bg-primary/5'
                       }`}
                     >
-                      <Icon size={11} />
-                      {tabDef.label}
-                      {label ? <span className="text-[10px] opacity-80">· {label}</span> : null}
+                      <Icon size={15} />
+                      <span>{tabDef.label}</span>
+                      {label ? <small>{label}</small> : null}
                     </button>
                   );
                 })}
@@ -764,7 +769,7 @@ export const CollabTaskWindow: React.FC<CollabTaskWindowProps> = ({ collabId, on
               <>
                 <Section title={t('collabTask.assign')} count={tasks.length}>
                   {tasks.length ? (
-                    <div className="space-y-2" data-testid="collab-task-assignments">
+                    <div className="os-task-groups" data-testid="collab-task-assignments">
                       {groupByWorker(tasks).map(({ agentId, items }) => (
                         <AssignmentGroup key={agentId} agentId={agentId} tasks={items} />
                       ))}

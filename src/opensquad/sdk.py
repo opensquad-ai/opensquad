@@ -396,7 +396,9 @@ class BaseAgent:
                     payload[key] = val
             await self.ws.send(json.dumps(payload))
 
-    async def send_response_to_user(self, user_id: str, content: str, msg_type: str = "message", sid: str = "", **meta):
+    async def send_response_to_user(
+        self, user_id: str, content: str | dict, msg_type: str = "message", sid: str = "", **meta
+    ):
         """Send a reply to a specific user (with sequence number for deduplication)."""
         if self.ws and self.connected:
             self._send_seq += 1

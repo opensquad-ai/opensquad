@@ -809,7 +809,8 @@ def build_session_menu(
     for s in sessions:
         sid = str(s.get("id") or "")
         title = _truncate(str(s.get("title") or "(untitled)"), 36)
-        mark = "*" if (s.get("current") or sid == current_id) else " "
+        selected = sid == current_id if current_id else s.get("current")
+        mark = "*" if selected else " "
         items.append(
             NavItem(
                 id=sid,

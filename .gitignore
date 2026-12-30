@@ -405,6 +405,7 @@ promo_demo/
 promo_v4/
 promo_v5/
 promo_v6/
+promo_v7/
 
 # ===== Runtime / private stores (never commit these) =====
 # Task and reminder data written while the agent runs. Untracked today, but with

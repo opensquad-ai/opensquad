@@ -14,8 +14,6 @@ import pytest
 from opensquad._context import get_current_context
 from opensquad.runner import AgentRunner
 
-pytestmark = pytest.mark.asyncio
-
 # ===================================================================
 # Helper: minimal runner with mocked deps (for method-level tests)
 # ===================================================================

@@ -1,0 +1,154 @@
+/* Settings have their own scrolling navigation and editing surface. */
+.os-preferences {
+  --line: rgb(var(--color-border));
+  --muted: rgb(var(--color-text-muted));
+  --accent: rgb(var(--color-primary));
+  --paper: rgb(var(--color-panel));
+  --wash: rgb(var(--color-rail));
+  --active: rgb(var(--color-primary) / .1);
+  --page-width: 824px;
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  overflow: hidden;
+  color: rgb(var(--color-text-main));
+  font-size: 14px;
+}
+.os-preferences button:focus-visible, .os-preferences select:focus-visible,
+.os-pref-search:focus-within, .os-pref-options label:has(:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+.os-pref-rail, .os-pref-main { display: flex; flex-direction: column; min-height: 0; }
+.os-pref-rail {
+  width: clamp(226px, 20vw, 278px);
+  flex: none;
+  background: var(--wash);
+  border-right: 1px solid var(--line);
+  padding: 14px 14px 0;
+}
+.os-pref-rail button, .os-pref-head button, .os-pref-footer button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  min-height: 34px;
+  padding: 6px 10px;
+  gap: 9px;
+  color: var(--muted);
+  font-weight: 500;
+  border-radius: 8px;
+}
+.os-pref-rail button:hover, .os-pref-head button:hover, .os-pref-footer button:hover { background: var(--active); }
+.os-pref-rail .os-pref-back { align-self: flex-start; font-size: 13px; }
+.os-pref-rail h1 { font-size: 20px; font-weight: 650; margin: 18px 10px 14px; }
+.os-pref-search {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  color: var(--muted);
+  border-radius: 9px;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  padding: 0 10px;
+  margin: 0 4px 4px;
+  min-height: 36px;
+}
+.os-pref-search input { min-width: 0; background: transparent; flex: 1; outline: none; color: rgb(var(--color-text-main)); font-size: 13px; }
+.os-pref-search button { min-height: 24px; padding: 3px; }
+.os-pref-rail nav { overflow-y: auto; padding: 0 4px 20px; scrollbar-width: thin; flex: 1; }
+.os-pref-rail nav h2, .os-pref-rail nav p { color: var(--muted); margin: 19px 10px 6px; font-size: 12px; font-weight: 500; }
+.os-pref-rail nav button { justify-content: flex-start; text-align: left; width: 100%; color: inherit; font-weight: 400; gap: 12px; margin-bottom: 1px; }
+.os-pref-rail nav button span { overflow-wrap: anywhere; }
+.os-pref-rail nav svg { flex: none; color: var(--muted); }
+.os-pref-rail button[aria-current], .os-pref-rail button[aria-current] svg { color: var(--accent); font-weight: 600; }
+.os-pref-rail button[aria-current] { background: var(--active); }
+.os-pref-main { flex: 1; min-width: 0; }
+.os-pref-head { flex: none; display: flex; align-items: center; gap: 8px; min-height: 58px; padding: 0 20px 0 28px; }
+.os-pref-head > span { flex: 1; color: var(--muted); font-size: 13px; }
+.os-pref-head > span span { margin-inline: 11px; opacity: .55; }
+.os-pref-head strong { font-weight: 500; color: rgb(var(--color-text-main)); }
+.os-preferences .os-pref-mobile { display: none; }
+.os-pref-content { flex: 1; overflow-y: auto; scrollbar-gutter: stable; padding: clamp(12px, 3.8vh, 44px) 32px 48px; }
+.os-pref-column, .os-pref-footer > div { margin-inline: auto; width: min(100%, var(--page-width)); }
+.os-pref-column > h2 { font-weight: 650; font-size: 26px; letter-spacing: -.025em; }
+.os-pref-column > p { color: var(--muted); margin: 6px 0 30px; }
+.os-pref-general h3 { font-size: 15px; font-weight: 600; margin-bottom: 12px; }
+.os-pref-general h3:not(:first-child) { margin-top: 30px; }
+.os-pref-box { border-radius: 14px; border: 1px solid var(--line); padding-inline: 20px; min-width: 0; }
+.os-pref-row, .os-pref-field, .os-pref-footer > div { display: flex; justify-content: space-between; align-items: center; gap: 20px; }
+.os-pref-row, .os-pref-field, .os-pref-options label { padding-block: 17px; }
+.os-pref-row + section, .os-pref-options label + label, .os-pref-field + label, .os-pref-ports section + section { border-top: 1px solid var(--line); }
+.os-pref-row h4, .os-pref-options strong, .os-pref-ports h4 { font-weight: 550; }
+.os-pref-row p, .os-pref-options label span span { display: block; margin-top: 4px; line-height: 1.55; font-size: 13px; color: var(--muted); }
+.os-pref-row select, .os-pref-segments {
+  flex: none;
+  border-radius: 9px;
+  background: var(--wash);
+  border: 1px solid var(--line);
+  padding: 8px 12px;
+  min-width: 154px;
+  font-size: 13px;
+}
+.os-pref-segments { display: inline-flex; padding: 3px; }
+.os-pref-segments button { display: flex; align-items: center; gap: 6px; color: var(--muted); border-radius: 6px; padding: 6px 11px; }
+.os-pref-segments button[aria-pressed=true] { background: var(--paper); color: var(--accent); box-shadow: 0 1px 4px #0001; font-weight: 600; }
+.os-pref-options label { display: flex; align-items: center; gap: 14px; cursor: pointer; }
+.os-pref-options label:hover strong, .os-pref-options label[data-picked=true] strong { color: var(--accent); }
+.os-pref-options input {
+  appearance: none;
+  width: 17px;
+  height: 17px;
+  flex: none;
+  border-radius: 50%;
+  border: 1.5px solid var(--muted);
+  cursor: pointer;
+}
+.os-pref-options input:checked { border: 5px solid var(--accent); background: var(--paper); }
+.os-pref-startup { margin-top: 22px; padding-block: 16px; }
+.os-pref-advanced { padding-block: 18px; }
+.os-pref-advanced h3 { font-size: 15px; margin-bottom: 6px; font-weight: 600; }
+.os-pref-field { padding-block: 12px; }
+.os-pref-field > div { width: min(100%, 360px); display: flex; justify-content: end; }
+.os-pref-field > div > div { width: 100%; }
+.os-pref-field > div > label { flex: 1; }
+.os-pref-switch { width: 34px; height: 20px; border-radius: 16px; padding: 3px; background: var(--muted); flex: none; }
+.os-pref-switch span { display: block; background: var(--paper); height: 14px; width: 14px; border-radius: 100%; }
+.os-pref-switch[aria-checked=true] { background: var(--accent); }
+.os-pref-switch[aria-checked=true] span { margin-left: auto; }
+.os-pref-ports section { display: grid; grid-template-columns: 1fr 1fr 1.4fr; gap: 24px; align-items: center; padding-block: 18px; }
+.os-pref-ports label { font-size: 12px; color: var(--muted); min-width: 0; }
+.os-pref-ports input { margin-top: 5px; color: rgb(var(--color-text-main)); font-variant-numeric: tabular-nums; }
+.os-pref-advanced input, .os-pref-advanced select { min-width: 0; }
+.os-pref-footer { border-top: 1px solid var(--line); padding: 13px 32px; }
+.os-pref-footer > div { gap: 8px; }
+.os-pref-footer span[role] { font-size: 13px; color: var(--muted); margin-right: auto; display: flex; align-items: center; gap: 5px; }
+.os-pref-footer button:last-child { padding-inline: 18px; background: var(--accent); color: rgb(var(--color-on-primary)); }
+.os-pref-footer button:disabled { opacity: .55; }
+.os-pref-error { color: rgb(var(--color-text-main)); background: #e7892d21; padding: 10px 20px; overflow-wrap: anywhere; }
+@media (max-width: 1000px) {
+  .os-pref-row, .os-pref-field { align-items: flex-start; flex-direction: column; gap: 10px; }
+  .os-pref-field > div { justify-content: start; }
+  .os-pref-ports section { grid-template-columns: 1fr 1.4fr; gap: 12px; }
+  .os-pref-ports h4 { grid-column: 1 / -1; }
+}
+@media (max-width: 767px) {
+  .os-pref-rail { width: 100%; border: 0; padding-top: 0; }
+  .os-preferences[data-menu-open=false] .os-pref-rail,
+  .os-preferences[data-menu-open=true] .os-pref-main { display: none; }
+  .os-preferences .os-pref-mobile { display: flex; }
+  .os-pref-rail button, .os-pref-head button, .os-pref-footer button { min-height: 40px; }
+  .os-pref-head { padding: 0 5px; min-height: 46px; border-bottom: 1px solid var(--line); }
+  .os-pref-content { padding: 20px 16px 32px; }
+  .os-pref-column > h2 { font-size: 22px; }
+  .os-pref-column > p { margin-bottom: 20px; }
+  .os-pref-box { padding-inline: 14px; }
+  .os-pref-options label { align-items: start; gap: 10px; padding-block: 14px; }
+  .os-pref-options input { margin-top: 2px; }
+  .os-pref-segments { width: 100%; }
+  .os-pref-segments button { padding: 8px 2px; flex: 1 0 auto; justify-content: center; gap: 3px; font-size: 12px; }
+  .os-pref-footer { padding: 9px 12px max(9px, env(safe-area-inset-bottom)); }
+  .os-pref-footer > div { gap: 2px; }
+  .os-pref-footer span[role] { font-size: 12px; }
+  .os-pref-footer button { padding-inline: 8px; }
+}

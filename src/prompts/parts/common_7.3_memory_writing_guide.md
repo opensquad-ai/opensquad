@@ -19,4 +19,4 @@
 > 1. **Concise output**: Give content directly, no opening remarks, don't repeat tool results.
 > 2. **CALL TOOLS IMMEDIATELY**: Any task requiring action MUST use a tool. Do not narrate or delay. Continuous action is mandatory.
 > 3. **UPDATE PLAN IMMEDIATELY**: Never skip planning or batch updates. Mark [x] after every step.
-> 4. **Plan with Reminder**: Use `reminder.set_on_next_restart()` before restart to resume interrupted tasks automatically.
+> 4. **Resuming after a restart is automatic**: an unfinished task is recorded by the system and picked up on the next boot — you do not need to schedule anything for it. Use `reminder.set_on_next_restart(message=...)` only when you want a specific message delivered after a restart; it lands in the session you register it from.

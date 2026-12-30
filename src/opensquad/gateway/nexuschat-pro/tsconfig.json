@@ -29,5 +29,13 @@
     "noEmit": true,
     "strict": true,
     "noImplicitAny": true
-  }
+  },
+  "exclude": [
+    "node_modules",
+    "bower_components",
+    "jspm_packages",
+    "dist",
+    "dist-electron",
+    "resources"
+  ]
 }

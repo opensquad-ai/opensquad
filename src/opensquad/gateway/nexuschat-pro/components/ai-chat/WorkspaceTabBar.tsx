@@ -3,7 +3,7 @@
  */
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Check, Folder, FolderOpen, Plus, X } from 'lucide-react';
+import { Check, ChevronDown, Folder, FolderOpen, Plus, X } from 'lucide-react';
 import type { Workspace } from '../../utils/workspaceStore';
 import { workspaceDisplayName } from '../../utils/workspaceStore';
 import { pickFolder } from '../../utils/cwdRecents';
@@ -16,6 +16,12 @@ interface WorkspaceTabBarProps {
   onRequestClose: (id: string) => void;
   onOpenExisting: (rootPath: string) => void;
   onCreateNew: () => void;
+  /**
+   * Phone chrome: a single dropdown trigger (folder + name) instead of the tab
+   * strip. The chips need ~180px each and were the densest row of the mobile
+   * header — the same menu already lists every workspace.
+   */
+  compact?: boolean;
 }
 
 export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
@@ -26,6 +32,7 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
   onRequestClose,
   onOpenExisting,
   onCreateNew,
+  compact = false,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
@@ -202,6 +209,33 @@ export const WorkspaceTabBar: React.FC<WorkspaceTabBarProps> = ({
           document.body,
         )
       : null;
+
+  if (compact) {
+    const activeWs = activeId ? byId.get(activeId) || null : null;
+    return (
+      <div className="relative min-w-0">
+        <button
+          ref={plusBtnRef}
+          type="button"
+          onClick={() => setMenuOpen((v) => !v)}
+          className={`flex max-w-full min-w-0 items-center gap-1 rounded-md px-1 py-0.5 text-[11px] leading-none text-textMuted hover:bg-primary/10 active:bg-primary/15 ${
+            menuOpen ? 'bg-black/[0.06] dark:bg-white/10' : ''
+          }`}
+          title={activeWs?.rootPath || '打开或创建工作区'}
+          aria-haspopup="menu"
+          aria-expanded={menuOpen}
+          data-testid="workspace-switch-compact"
+        >
+          <Folder size={11} className="shrink-0 text-amber-500" />
+          <span className="min-w-0 truncate">
+            {activeWs ? workspaceDisplayName(activeWs) : '选择工作区'}
+          </span>
+          <ChevronDown size={11} className="shrink-0 opacity-70" />
+        </button>
+        {menu}
+      </div>
+    );
+  }
 
   return (
     <div className="flex items-stretch gap-0.5 min-w-0 flex-1 h-full overflow-visible">

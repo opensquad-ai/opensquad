@@ -29,6 +29,7 @@ const COMPOSER = read('components/ai-chat/AgentWebComposer.tsx');
 const HOST_PREFS = read('utils/hostUiPrefs.ts');
 const AGENT_MANAGER = read('components/AgentManagerPage.tsx');
 const APP = read('App.tsx');
+const IM_DIR = read('utils/agentImDirectory.ts');
 const ZH = read('locales/zh.json');
 const EN = read('locales/en.json');
 
@@ -150,11 +151,18 @@ describe('C4 「详细」抽屉挂在 DM 窗口一侧', () => {
     expect(DRAWER).toMatch(/t\('aiChat\.chat\.history'\)/);
   });
 
-  it('私信地址来自群成员映射，不按目录名推导', () => {
-    expect(DRAWER).toMatch(/groupAPI\.getGroup\('g-default'\)/);
-    expect(DRAWER).toMatch(/m\.is_agent && m\.agent_id/);
+  it('私信地址来自**任意群**的成员映射，不按目录名推导', () => {
+    // Reported 2026-10-31: game_qa-001 sits in the project group, not in
+    // `g-default`, and the private-chat entry answered 「还没有 IM 账号」.
+    // Both call sites must go through the shared directory, which reads every
+    // group, and neither may hard-code the default group again.
     expect(APP).toMatch(/resolveDmContact/);
-    expect(APP).toMatch(/m\.is_agent && m\.agent_id/);
+    expect(APP).toMatch(/loadAgentImDirectory\(/);
+    expect(DRAWER).toMatch(/loadAgentImDirectory\(/);
+    expect(APP).not.toMatch(/getGroup\('g-default'\)/);
+    expect(DRAWER).not.toMatch(/getGroup\('g-default'\)/);
+    // The single place that decides "this member is an agent with an IM account".
+    expect(IM_DIR).toMatch(/if \(!m\?\.is_agent \|\| !m\.agent_id\) continue;/);
   });
 
   it('抽屉的文件区只要本次会话的产出，不铺整棵目录树', () => {

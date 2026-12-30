@@ -12,8 +12,6 @@ import json
 import os
 import sys
 
-import pytest
-
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -22,8 +20,6 @@ def _agent_config_path(agent_name: str = "ultimate") -> str:
     project_root = os.environ.get("OPENSQUAD_WORKSPACE", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     return os.path.join(project_root, "agents", agent_name, "config.json")
 
-
-pytestmark = pytest.mark.asyncio
 
 from opensquad.registry import ToolRegistry
 from opensquad.tool_call_strategy import ToolCallStrategySelector

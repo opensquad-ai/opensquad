@@ -63,7 +63,9 @@ describe('R1 — the chat image has no hover chrome of its own', () => {
 
   it('and no hover opacity swap on the img itself', () => {
     expect(IMAGE_BRANCH).not.toMatch(/hover:opacity/);
-    expect(IMAGE_BRANCH).toMatch(/className="max-w-full rounded-lg max-h-80 object-cover"/);
+    // The className is a template literal now (radius depends on image-only), but
+    // the img must keep the same sizing contract and no hover utilities.
+    expect(IMAGE_BRANCH).toMatch(/block max-w-full max-h-80 object-cover/);
   });
 });
 
@@ -92,5 +94,72 @@ describe('R3 — click interactions are unchanged', () => {
 describe('R4 — the row-hover interaction itself is still there', () => {
   it('the action menu is revealed by hovering the row', () => {
     expect(ACTION_MENU).toMatch(/opacity-0 group-hover:opacity-100/);
+  });
+});
+
+/**
+ * R5 —— 纯媒体消息（图片 / 视频）「媒体即气泡」。
+ *
+ * 2026-10-29 报：群聊里每条图片外面还套着一层灰底色 + 边框 + 内边距，像相框；
+ * 2026-10-31 视频同样。微信/QQ 的媒体消息没有气泡，媒体自己就是气泡；只有带
+ * 文字、引用或其它附件时才需要气泡承载。视频按附件类型判定（历史消息里视频是
+ * FILE 类型发出的），所以判定条件不看 msg.type。
+ *
+ * Mutations verified:
+ *   MA5 删掉 `attachmentOnlyBubble ? 'relative max-w-full'` 分支        → R5a
+ *   MA6 `every` 改成 `some`（混排附件也会被当成纯媒体）            → R5b
+ *   MA7 附件 wrapper 的 `mt-1` 恢复常显（无气泡时会多出空隙）       → R5c
+ */
+describe('R5 — media-only messages carry no bubble chrome', () => {
+  const BUBBLE = slice('msg.isDeleted ? (', 'msg.replyToId && (');
+  const FLAG = slice('const attachmentOnlyBubble =', 'return (');
+
+  it('R5a: the borderless branch wins over the padded bubble', () => {
+    expect(BUBBLE, 'the borderless bubble branch is gone').toMatch(
+      /attachmentOnlyBubble\s*\?\s*'relative max-w-full'/,
+    );
+    // The padded branch must stay for text / replies / mixed attachments.
+    expect(BUBBLE, 'the padded bubble disappeared').toMatch(/bg-chatBubbleSelf/);
+    expect(BUBBLE, 'the padded bubble disappeared').toMatch(/border border-border/);
+    const borderless = BUBBLE.slice(BUBBLE.indexOf("attachmentOnlyBubble"));
+    expect(borderless.slice(0, 60)).not.toMatch(/px-3|py-2|border|bg-chatBubble|shadow/);
+  });
+
+  it('R5b: the flag requires no quote, no text and every attachment image-or-video', () => {
+    expect(FLAG, 'media-only detection is gone').toMatch(/attachmentOnlyBubble/);
+    expect(FLAG, 'a quoted image would lose the bubble that carries the quote').toMatch(
+      /!msg\.replyToId/,
+    );
+    expect(FLAG, 'a caption would lose the bubble that carries it').toMatch(
+      /!\(msg\.content \|\| ''\)\.trim\(\)/,
+    );
+    expect(FLAG, 'the attachment kinds are not the shared bubble-less set').toMatch(
+      /every\(\(a\) => ATTACHMENT_ONLY_KINDS\.has\(a\.type\)\)/,
+    );
+    // Files/folders belong to that set too; voice keeps its own bubble shape.
+    expect(SRCCODE, 'file/folder attachments still get a bubble').toMatch(
+      /ATTACHMENT_ONLY_KINDS = new Set\(\['image', 'video', 'file', 'folder'\]\)/,
+    );
+    expect(SRCCODE, 'voice was folded into the bubble-less set').not.toMatch(
+      /ATTACHMENT_ONLY_KINDS = new Set\([^)]*'voice'/,
+    );
+  });
+
+  it('R5d: the file/folder card loses its hairline (no frame at all)', () => {
+    expect(SRCCODE, 'the attachment card still draws a border').not.toMatch(
+      /flex items-center gap-3 p-3 bg-bgLight border border-border/,
+    );
+    expect(SRCCODE, 'the attachment card lost its surface').toContain(
+      'flex items-center gap-3 p-3 bg-bgLight rounded-xl',
+    );
+  });
+
+  it('R5c: the media loses the inner gap and gets its own radius', () => {
+    expect(SRCCODE, 'media spacing still assumes a bubble inset').toMatch(
+      /<div key=\{att\.id\} className=\{attachmentOnlyBubble \? '' : 'mt-1'\}>/,
+    );
+    expect(IMAGE_BRANCH, 'the borderless image keeps the small in-bubble radius').toContain(
+      "attachmentOnlyBubble ? 'rounded-xl' : 'rounded-lg'",
+    );
   });
 });

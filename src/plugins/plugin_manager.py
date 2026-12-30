@@ -138,6 +138,10 @@ def merge_plugin_manifest(existing: dict, generated: dict) -> dict:
     """Overlay generated @register metadata onto disk plugin.json, keep runtime keys."""
     merged = dict(existing)
     merged.update(generated)
+    # Older manifests omit the optional wizard. Loading a plugin should
+    # leave their bytes untouched when the decorator has no recipe.
+    if "setup" not in existing and merged.get("setup") == {}:
+        del merged["setup"]
     for runtime_key in _RUNTIME_MANIFEST_KEYS:
         if runtime_key in existing:
             merged[runtime_key] = existing[runtime_key]

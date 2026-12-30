@@ -1,0 +1,34 @@
+{
+  "name": "screenshot",
+  "display_name": "Screen Capture",
+  "version": "1.0.0",
+  "type": "tool",
+  "enabled": true,
+  "node_scope": "all",
+  "description": "Capture the current screen (every display) into an image the agent can look at.",
+  "author": "OpenSquad",
+  "tags": [
+    "screen",
+    "screenshot",
+    "vision"
+  ],
+  "tools": [
+    {
+      "name": "screenshot",
+      "module": "plugin_api",
+      "level": "extended",
+      "auto_register": true,
+      "requires_agent_id": false
+    }
+  ],
+  "hooks": [],
+  "config": {
+    "schema": {}
+  },
+  "config_schema": {},
+  "contributes": {},
+  "dependencies": {
+    "pip": []
+  },
+  "setup": {}
+}

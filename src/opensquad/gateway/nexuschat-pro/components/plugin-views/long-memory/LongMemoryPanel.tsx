@@ -4,6 +4,7 @@ import {
   Trash2, Search, ChevronDown,
   BrainCircuit, BookOpen, Zap, FileText, Info,
   X, ChevronUp, Clock,
+  BarChart3, Flame, History, Percent, List,
 } from 'lucide-react';
 import { pluginAPI } from '../../../services/api';
 import { OpenSquadLoader } from '../../OpenSquadLoader';
@@ -30,6 +31,8 @@ interface MemoryEntry {
   created_at: string;
   keywords: string[];
   access_count: number;
+  recall_count?: number;
+  last_recalled_at?: string;
 }
 
 interface QueryResponse {
@@ -37,6 +40,53 @@ interface QueryResponse {
   memories: MemoryEntry[];
   total: number;
   meta: { error?: string; db_path?: string; query_time_ms: number; limit: number; offset: number };
+}
+
+interface RecallSummary {
+  turns: number;
+  injected_turns: number;
+  hit_rate: number;
+  cache_hits: number;
+  avg_matched: number;
+  injected_chars: number;
+  unique_keywords: number;
+}
+
+interface RecallStats {
+  summary: RecallSummary;
+  timeline: { bucket: string; turns: number; injected: number }[];
+  top_keywords: { keyword: string; count: number }[];
+  top_entries: { id: string; topic: string; entry_type: string; count: number; last_ts: string }[];
+  reasons: { reason: string; count: number }[];
+  recent: {
+    ts: string; session_id: string; turn: number; query: string; keywords: string[];
+    cache_hit: boolean; matched_count: number; injected: boolean; injected_chars: number; reason: string;
+  }[];
+}
+
+interface RecallResponse {
+  agents: AgentItem[];
+  recall: RecallStats;
+  meta: { error?: string; db_path?: string; range: string; query_time_ms: number };
+}
+
+type Tab = 'memories' | 'recall';
+
+const RECALL_RANGES = ['1h', '6h', '24h', '7d', '30d', 'all'] as const;
+
+const REASON_LABELS: Record<string, string> = {
+  injected: 'Injected',
+  no_match: 'No match',
+  dedup_only: 'Already in context',
+  no_keywords: 'No keywords',
+  no_query: 'Empty query',
+};
+
+function formatTs(ts: string): string {
+  if (!ts) return '-';
+  const d = new Date(ts);
+  if (isNaN(d.getTime())) return ts;
+  return d.toLocaleString();
 }
 
 // ─── Helpers ───
@@ -91,6 +141,11 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [initialLoading, setInitialLoading] = useState(true);
+  const [tab, setTab] = useState<Tab>('memories');
+  const [recall, setRecall] = useState<RecallStats | null>(null);
+  const [recallRange, setRecallRange] = useState('all');
+  const [recallLoading, setRecallLoading] = useState(false);
+  const [recallError, setRecallError] = useState<string | null>(null);
 
   // ── Fetch memories ──
   const loadMemories = useCallback(async (agentId: string, searchTerm?: string, sortBy?: string, typeF?: string) => {
@@ -141,9 +196,37 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
     }
   }, [selectedAgent, search, sort, typeFilter, loadMemories]);
 
+  // ── Fetch recall stats ──
+  const loadRecall = useCallback(async (agentId: string, range: string) => {
+    setRecallLoading(true);
+    setRecallError(null);
+    try {
+      const result: RecallResponse = await pluginAPI.getPluginData('long_memory', {
+        agent_id: agentId,
+        dataset: 'recall',
+        range,
+      });
+      setAgents(result.agents || []);
+      setRecall(result.recall || null);
+      if (result.meta?.error) setRecallError(result.meta.error);
+    } catch (e: any) {
+      setRecallError(e.message || 'Failed to load recall stats');
+    } finally {
+      setRecallLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (tab === 'recall' && selectedAgent) loadRecall(selectedAgent, recallRange);
+  }, [tab, selectedAgent, recallRange, loadRecall]);
+
   // Refresh handler
   const handleRefresh = useCallback(() => {
     setSelectedIds(new Set());
+    if (tab === 'recall') {
+      if (selectedAgent) loadRecall(selectedAgent, recallRange);
+      return;
+    }
     if (selectedAgent) {
       loadMemories(selectedAgent, search || undefined, sort, typeFilter || undefined);
     } else {
@@ -154,7 +237,7 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
         } catch (_) {}
       })();
     }
-  }, [selectedAgent, search, sort, typeFilter, loadMemories]);
+  }, [selectedAgent, search, sort, typeFilter, loadMemories, tab, recallRange, loadRecall]);
 
   // ── Delete handler ──
   const handleDelete = useCallback(async (id: string) => {
@@ -213,6 +296,179 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
   // Empty state (no agent selected or initial)
   const showEmpty = !loading && !error && memories.length === 0 && selectedAgent;
 
+  // ── Recall Stats view ──
+  const renderRecall = () => {
+    if (!selectedAgent) {
+      return (
+        <div className="flex flex-col items-center justify-center h-64 gap-3">
+          <Database className="text-textMuted/30" size={48} />
+          <p className="text-textMuted text-sm">Select an agent to view recall statistics</p>
+        </div>
+      );
+    }
+    if (recallLoading && !recall) {
+      return (
+        <div className="flex flex-col items-center justify-center h-64 gap-3">
+          <OpenSquadLoader size={40} />
+          <p className="text-textMuted text-sm">Loading...</p>
+        </div>
+      );
+    }
+    if (!recall || recall.summary.turns === 0) {
+      return (
+        <div className="flex flex-col items-center justify-center h-64 gap-3">
+          <BarChart3 className="text-textMuted/30" size={48} />
+          <p className="text-textMuted text-sm">{recallError || 'No recall events in this range'}</p>
+          <p className="text-textMuted/60 text-xs">
+            Statistics appear once the agent answers with the long_memory tool enabled.
+          </p>
+        </div>
+      );
+    }
+
+    const s = recall.summary;
+    const maxTimeline = Math.max(1, ...recall.timeline.map(t => t.turns));
+    const maxKeyword = Math.max(1, ...recall.top_keywords.map(k => k.count));
+    const maxEntry = Math.max(1, ...recall.top_entries.map(e => e.count));
+    const reasonTotal = Math.max(1, ...recall.reasons.map(r => r.count));
+
+    const cards = [
+      { icon: <History size={16} />, label: 'Turns', value: s.turns.toLocaleString(), sub: `${s.injected_turns} injected` },
+      { icon: <Percent size={16} />, label: 'Recall rate', value: `${Math.round(s.hit_rate * 100)}%`, sub: 'turns with injection' },
+      { icon: <Flame size={16} />, label: 'Avg matched', value: s.avg_matched, sub: `${s.cache_hits} cache hits` },
+      { icon: <BookOpen size={16} />, label: 'Injected chars', value: s.injected_chars.toLocaleString(), sub: `${s.unique_keywords} keywords` },
+    ];
+
+    return (
+      <div className="p-4 space-y-4 max-w-5xl">
+        {/* Summary */}
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {cards.map(c => (
+            <div key={c.label} className="bg-panel border border-border rounded-xl p-3">
+              <div className="flex items-center gap-1.5 text-textMuted text-xs mb-1">
+                {c.icon} {c.label}
+              </div>
+              <div className="text-xl font-bold text-textMain">{c.value}</div>
+              <div className="text-[11px] text-textMuted/70 truncate">{c.sub}</div>
+            </div>
+          ))}
+        </div>
+
+        {/* Timeline */}
+        {recall.timeline.length > 1 && (
+          <div className="bg-panel border border-border rounded-xl p-3">
+            <div className="text-xs font-medium text-textMuted mb-2">Recalls per {recall.timeline[0].bucket.length > 10 ? 'hour' : 'day'}</div>
+            <div className="flex items-end gap-1 h-24">
+              {recall.timeline.map(t => (
+                <div key={t.bucket} className="flex-1 flex flex-col items-center justify-end h-full group" title={`${t.bucket}: ${t.turns} turns, ${t.injected} injected`}>
+                  <div className="w-full bg-primary/20 rounded-t" style={{ height: `${(t.turns / maxTimeline) * 100}%` }}>
+                    <div className="w-full bg-primary rounded-t" style={{ height: `${(t.injected / Math.max(1, t.turns)) * 100}%` }} />
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Outcome breakdown */}
+        <div className="bg-panel border border-border rounded-xl p-3">
+          <div className="text-xs font-medium text-textMuted mb-2">Injection outcome</div>
+          <div className="space-y-2">
+            {recall.reasons.map(r => (
+              <div key={r.reason} className="flex items-center gap-3 text-sm">
+                <span className="w-40 shrink-0 text-textMain">{REASON_LABELS[r.reason] || r.reason}</span>
+                <div className="flex-1 h-2 bg-bgLight rounded-full overflow-hidden">
+                  <div className="h-full bg-violet-500/70 rounded-full" style={{ width: `${(r.count / reasonTotal) * 100}%` }} />
+                </div>
+                <span className="w-10 text-right text-textMuted text-xs">{r.count}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Top recalled memories */}
+        {recall.top_entries.length > 0 && (
+          <div className="bg-panel border border-border rounded-xl p-3">
+            <div className="text-xs font-medium text-textMuted mb-2">Top recalled memories</div>
+            <div className="space-y-2">
+              {recall.top_entries.map(e => (
+                <div key={e.id} className="flex items-center gap-3 text-sm">
+                  <span className={`inline-flex items-center justify-center w-6 h-6 rounded-lg shrink-0 ${TYPE_COLORS[e.entry_type] || 'text-gray-400'}`}>
+                    {TYPE_ICONS[e.entry_type] || <Info size={12} />}
+                  </span>
+                  <span className="w-64 shrink-0 truncate text-textMain" title={e.topic}>{e.topic}</span>
+                  <div className="flex-1 h-2 bg-bgLight rounded-full overflow-hidden">
+                    <div className="h-full bg-amber-500/70 rounded-full" style={{ width: `${(e.count / maxEntry) * 100}%` }} />
+                  </div>
+                  <span className="w-10 text-right text-textMuted text-xs">{e.count}</span>
+                  <span className="w-36 text-right text-textMuted/70 text-[11px] whitespace-nowrap">{formatTs(e.last_ts)}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Top keywords */}
+        {recall.top_keywords.length > 0 && (
+          <div className="bg-panel border border-border rounded-xl p-3">
+            <div className="text-xs font-medium text-textMuted mb-2">Top recall keywords</div>
+            <div className="flex flex-wrap gap-1.5">
+              {recall.top_keywords.map(k => (
+                <span key={k.keyword} className="text-xs px-2 py-0.5 bg-primary/10 text-primary rounded-full" title={`${k.count} times`}>
+                  {k.keyword}
+                  <span className="ml-1 text-primary/60">{k.count}</span>
+                  <span className="sr-only">{` (weight ${(k.count / maxKeyword).toFixed(2)})`}</span>
+                </span>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Recent recalls */}
+        <div className="bg-panel border border-border rounded-xl p-3">
+          <div className="text-xs font-medium text-textMuted mb-2">Recent recalls</div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-textMuted uppercase tracking-wider border-b border-border">
+                  <th className="text-left py-1.5 pr-3 font-medium">Time</th>
+                  <th className="text-left py-1.5 pr-3 font-medium">Keywords</th>
+                  <th className="text-right py-1.5 pr-3 font-medium">Matched</th>
+                  <th className="text-left py-1.5 pr-3 font-medium">Outcome</th>
+                  <th className="text-right py-1.5 font-medium">Chars</th>
+                </tr>
+              </thead>
+              <tbody>
+                {recall.recent.map((e, i) => (
+                  <tr key={`${e.ts}-${i}`} className="border-b border-border/40">
+                    <td className="py-1.5 pr-3 text-textMuted whitespace-nowrap">{formatTs(e.ts)}</td>
+                    <td className="py-1.5 pr-3 text-textMain max-w-[280px]">
+                      <span className="truncate block" title={e.query || e.keywords.join(', ')}>
+                        {e.keywords.length > 0 ? e.keywords.join(', ') : (e.query || '-')}
+                      </span>
+                    </td>
+                    <td className="py-1.5 pr-3 text-right text-textMuted">
+                      {e.matched_count}
+                      {e.cache_hit && <span className="ml-1 text-[10px] text-sky-400">cache</span>}
+                    </td>
+                    <td className="py-1.5 pr-3">
+                      <span className={`px-1.5 py-0.5 rounded-full text-[10px] ${
+                        e.injected ? 'bg-emerald-500/10 text-emerald-400' : 'bg-bgLight text-textMuted'
+                      }`}>
+                        {REASON_LABELS[e.reason] || e.reason || '-'}
+                      </span>
+                    </td>
+                    <td className="py-1.5 text-right text-textMuted">{e.injected_chars || '-'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  };
+
   return (
     <div className="flex-1 h-full bg-bgLight flex flex-col overflow-hidden">
       {/* ── Header ── */}
@@ -229,7 +485,11 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           </div>
           <div>
             <h1 className="text-base font-bold text-textMain">Memory Management</h1>
-            <p className="text-xs text-textMuted">{total > 0 ? `${total} memories` : 'Long-term memory manager'}</p>
+            <p className="text-xs text-textMuted">
+              {tab === 'recall'
+                ? (recall ? `${recall.summary.turns} turns analyzed` : 'Auto-recall statistics')
+                : (total > 0 ? `${total} memories` : 'Long-term memory manager')}
+            </p>
           </div>
         </div>
 
@@ -253,12 +513,44 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
           className="p-2 rounded-lg text-textMuted hover:bg-primary/10 hover:text-primary transition-colors"
           title="Refresh"
         >
-          {loading ? <OpenSquadLoader size={18} /> : <RefreshCw size={18} />}
+          {loading || recallLoading ? <OpenSquadLoader size={18} /> : <RefreshCw size={18} />}
         </button>
       </div>
 
+      {/* ── Tabs ── */}
+      <div className="px-4 py-2 border-b border-border bg-panel/50 flex items-center gap-2 shrink-0">
+        <button
+          onClick={() => setTab('memories')}
+          className={`px-3 py-1.5 text-sm rounded-lg flex items-center gap-1.5 transition-colors ${
+            tab === 'memories' ? 'bg-primary/15 text-primary font-medium' : 'text-textMuted hover:bg-bgLight'
+          }`}
+        >
+          <List size={14} /> Memories
+        </button>
+        <button
+          onClick={() => setTab('recall')}
+          className={`px-3 py-1.5 text-sm rounded-lg flex items-center gap-1.5 transition-colors ${
+            tab === 'recall' ? 'bg-primary/15 text-primary font-medium' : 'text-textMuted hover:bg-bgLight'
+          }`}
+        >
+          <BarChart3 size={14} /> Recall Stats
+        </button>
+        <div className="flex-1" />
+        {tab === 'recall' && (
+          <select
+            value={recallRange}
+            onChange={e => setRecallRange(e.target.value)}
+            className="px-2 py-1.5 text-sm bg-bgLight border border-border rounded-lg text-textMain focus:outline-none focus:border-primary"
+          >
+            {RECALL_RANGES.map(r => (
+              <option key={r} value={r}>{r === 'all' ? 'All time' : `Last ${r}`}</option>
+            ))}
+          </select>
+        )}
+      </div>
+
       {/* ── Toolbar ── */}
-      {selectedAgent && (
+      {tab === 'memories' && selectedAgent && (
         <div className="px-4 py-2 border-b border-border bg-panel/50 flex items-center gap-3 shrink-0 flex-wrap">
           {/* Search */}
           <div className="relative flex-1 min-w-[160px] max-w-xs">
@@ -318,7 +610,7 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
 
       {/* ── Content ── */}
       <div className="flex-1 overflow-y-auto">
-        {initialLoading ? (
+        {tab === 'recall' ? renderRecall() : initialLoading ? (
           <div className="flex flex-col items-center justify-center h-64 gap-3">
             <OpenSquadLoader size={40} />
             <p className="text-textMuted text-sm">Loading...</p>
@@ -357,6 +649,7 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                 <th className="px-2 py-2 text-left hidden sm:table-cell">Summary</th>
                 <th className="w-20 px-2 py-2 text-left hidden md:table-cell">Category</th>
                 <th className="w-16 px-2 py-2 text-center hidden lg:table-cell">Imp</th>
+                <th className="w-16 px-2 py-2 text-center hidden lg:table-cell" title="Times surfaced by auto-recall">Recalls</th>
                 <th className="w-28 px-2 py-2 text-left hidden md:table-cell">Date</th>
                 <th className="w-12 px-2 py-2" />
               </tr>
@@ -414,6 +707,15 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                           {importanceLabel(m.importance).label}
                         </span>
                       </td>
+                      <td className="px-2 py-2.5 text-center hidden lg:table-cell">
+                        {(m.recall_count || 0) > 0 ? (
+                          <span className="inline-flex items-center gap-1 text-[11px] text-amber-400">
+                            <Flame size={11} /> {m.recall_count}
+                          </span>
+                        ) : (
+                          <span className="text-textMuted/40 text-xs">-</span>
+                        )}
+                      </td>
                       <td className="px-2 py-2.5 hidden md:table-cell">
                         <span className="text-textMuted text-xs whitespace-nowrap">{m.created_at}</span>
                       </td>
@@ -433,7 +735,7 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                     {/* Expanded detail row */}
                     {isExpanded && (
                       <tr key={`${m.id}-detail`}>
-                        <td colSpan={8} className="bg-panel/30 px-4 py-4 border-b border-border/50">
+                        <td colSpan={9} className="bg-panel/30 px-4 py-4 border-b border-border/50">
                           <div className="max-w-3xl space-y-3">
                             {/* Keywords */}
                             {m.keywords && m.keywords.length > 0 && (
@@ -470,6 +772,12 @@ const LongMemoryPanel: React.FC<{ onBack: () => void }> = ({ onBack }) => {
                               </span>
                               <span>ID: {m.id}</span>
                               {m.access_count > 0 && <span>Accessed: {m.access_count}x</span>}
+                              {(m.recall_count || 0) > 0 && (
+                                <span className="flex items-center gap-1 text-amber-400">
+                                  <Flame size={12} /> Recalled {m.recall_count}x
+                                </span>
+                              )}
+                              {m.last_recalled_at && <span>Last recall: {formatTs(m.last_recalled_at)}</span>}
                               {m.source && <span>Source: {m.source}</span>}
                             </div>
                           </div>

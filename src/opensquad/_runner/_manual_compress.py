@@ -128,8 +128,6 @@ async def compress_session_context(
         sm.get_current_session_id() or "-",
     )
 
-    chunks: list[str] = []
-
     try:
         # A concurrent turn on the same pane keeps appending to the same live
         # session dict; rewriting ``messages`` underneath it would drop whatever
@@ -205,7 +203,6 @@ async def compress_session_context(
         )
 
         async def _on_summary_chunk(delta: str) -> None:
-            chunks.append(delta)
             await emit(
                 "summary_stream",
                 {"id": stream_id, "delta": delta, "trace_id": trace_id},
@@ -221,8 +218,9 @@ async def compress_session_context(
             model=getattr(api, "model", "") or "",
             on_chunk=_on_summary_chunk,
         )
-        if not summary_text and chunks:
-            summary_text = "".join(chunks).strip()
+        summary_text = summary_text.strip()
+        if not summary_text:
+            raise RuntimeError("Summarization failed or returned empty text; session history was preserved.")
 
         # Terminal frame BEFORE the (sync, potentially slow) disk rewrite so the
         # UI stops spinning even if persistence fails afterwards.
@@ -233,9 +231,6 @@ async def compress_session_context(
             external_summary=summary_text,
             sid=target_sid or None,
         )
-
-        if not summary_text:
-            logger.warning("[ManualCompress] summarizer returned empty text sid=%s", target_sid or "-")
 
         # Keep the in-memory ChatAPI of that pane consistent so the NEXT turn
         # starts from the trimmed history + new summary.
@@ -257,6 +252,28 @@ async def compress_session_context(
             sm.add_event("info", summary_evt, turn_id=0, round_id=round_id_for_event, sid=target_sid)
             sm.add_message("system", summary_text, msg_type="context_summary", sid=target_sid)
             await emit("info", summary_evt, sid=target_sid)
+
+            # The in-memory request must follow the compressed transcript. The
+            # ChatAPI kept its OWN copy of the request — with every base64 image
+            # it had encoded still in it — so the next turn shipped the OLD body
+            # and the upstream answered 413 even though the operator had just
+            # compressed (measured 2026-10-31: the session file shrank
+            # 8.28 MB → 17 KB, the request did not).
+            api = _resolve_target_api(runner, target_sid)
+            rebuild = getattr(api, "rebuild_req_from_session", None)
+            if callable(rebuild):
+                try:
+                    count = rebuild(sm.get_messages_for_chat_api(sid=target_sid or None))
+                    logger.info(
+                        "[ManualCompress] request rebuilt from the compressed transcript (sid=%s, %s messages)",
+                        target_sid,
+                        count,
+                    )
+                except Exception:
+                    logger.warning(
+                        "[ManualCompress] could not rebuild the request from the compressed transcript",
+                        exc_info=True,
+                    )
             try:
                 from plugins.self_learn.archive import archive_compression_summary
 

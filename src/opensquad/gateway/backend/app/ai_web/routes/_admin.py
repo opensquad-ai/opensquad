@@ -177,10 +177,14 @@ async def _proxy_get(
         return result
     except httpx.ConnectError:
         raise HTTPException(502, f"Launcher is not running (cannot connect to {base})")
+    except httpx.TimeoutException as e:
+        # An httpx timeout stringifies to "", so the caller ended up displaying a bare
+        # "Launcher proxy error" with no cause. Name the type, the window and the path.
+        raise HTTPException(504, f"Launcher timed out after {timeout:g}s: {type(e).__name__} ({path})")
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(502, f"Launcher proxy error: {e}")
+        raise HTTPException(502, f"Launcher proxy error: {type(e).__name__}: {e} ({path})")
 
 
 async def _proxy_post(
@@ -207,10 +211,12 @@ async def _proxy_post(
         return resp.json()
     except httpx.ConnectError:
         raise HTTPException(502, f"Launcher is not running (cannot connect to {base})")
+    except httpx.TimeoutException as e:
+        raise HTTPException(504, f"Launcher timed out after {timeout:g}s: {type(e).__name__} ({path})")
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(502, f"Launcher proxy error: {e}")
+        raise HTTPException(502, f"Launcher proxy error: {type(e).__name__}: {e} ({path})")
 
 
 async def _proxy_put(
@@ -237,10 +243,12 @@ async def _proxy_put(
         return resp.json()
     except httpx.ConnectError:
         raise HTTPException(502, f"Launcher is not running (cannot connect to {base})")
+    except httpx.TimeoutException as e:
+        raise HTTPException(504, f"Launcher timed out after 5s: {type(e).__name__} ({path})")
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(502, f"Launcher proxy error: {e}")
+        raise HTTPException(502, f"Launcher proxy error: {type(e).__name__}: {e} ({path})")
 
 
 async def _proxy_delete(path: str, launcher_url: str | None = None) -> dict:
@@ -267,10 +275,12 @@ async def _proxy_delete(path: str, launcher_url: str | None = None) -> dict:
         return resp.json()
     except httpx.ConnectError:
         raise HTTPException(502, f"Launcher is not running (cannot connect to {base})")
+    except httpx.TimeoutException as e:
+        raise HTTPException(504, f"Launcher timed out after 5s: {type(e).__name__} ({path})")
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(502, f"Launcher proxy error: {e}")
+        raise HTTPException(502, f"Launcher proxy error: {type(e).__name__}: {e} ({path})")
 
 
 @admin_router.get("/admin/agents")
@@ -885,11 +895,40 @@ async def admin_browser_frame(
     return await _proxy_post(f"/api/agents/{name}/browser/frame", body or {}, timeout=60.0)
 
 
+@admin_router.post("/admin/agents/{name}/browser/control")
+async def admin_browser_control(
+    name: str, body: dict = Body(default={}), current_user: User = Depends(get_current_user_dep)
+):
+    return await _proxy_post(f"/api/agents/{name}/browser/control", body or {}, timeout=60.0)
+
+
+@admin_router.post("/admin/agents/{name}/browser/input")
+async def admin_browser_input(
+    name: str, body: dict = Body(default={}), current_user: User = Depends(get_current_user_dep)
+):
+    return await _proxy_post(f"/api/agents/{name}/browser/input", body or {}, timeout=60.0)
+
+
 @admin_router.post("/admin/agents/{name}/browser/close")
 async def admin_browser_close(
     name: str, body: dict = Body(default={}), current_user: User = Depends(get_current_user_dep)
 ):
     return await _proxy_post(f"/api/agents/{name}/browser/close", body or {}, timeout=30.0)
+
+
+@admin_router.post("/admin/agents/{name}/browser/cookies/import")
+async def admin_browser_cookies_import(
+    name: str, body: dict = Body(default={}), current_user: User = Depends(get_current_user_dep)
+):
+    """Load a cookie export into this agent's browser.
+
+    The panel sends a path (Electron) or the file's text (web build); the launcher parses
+    either and injects the cookies into the session's persistent profile, so the agent's
+    browser_* tools, the Playwright MCP and the panel's 浏览器 tab share one login. The
+    reply echoes the parsed list so the panel can put the same cookies into its own webview.
+    A slower window than the other browser routes: an import may have to start the browser.
+    """
+    return await _proxy_post(f"/api/agents/{name}/browser/cookies/import", body or {}, timeout=90.0)
 
 
 @admin_router.put("/admin/agents/{name}/config")

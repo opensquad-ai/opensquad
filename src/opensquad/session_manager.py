@@ -43,6 +43,10 @@ class SessionManager:
         self._mutation_gens: dict[str, int] = {}
         # Live in-memory sessions (sid -> data). Focused session is always included.
         self._live_sessions: dict[str, dict] = {}
+        self._pending_releases: dict[str, object] = {}
+        # Never hold this lock during a disk write. A user may reopen the
+        # session while its final snapshot is being written by the worker.
+        self._release_lock = threading.Lock()
         self._primary_session_id: str | None = None
         self.session_data = {
             "id": None,
@@ -268,11 +272,13 @@ class SessionManager:
         """Ensure sid is in the live map (load from disk if needed). Does not change focus."""
         if not sid:
             return None
-        if sid == self.session_data.get("id"):
-            self._register_live(self.session_data)
-            return self.session_data
-        if sid in self._live_sessions:
-            return self._live_sessions[sid]
+        with self._release_lock:
+            self._pending_releases.pop(sid, None)
+            if sid == self.session_data.get("id"):
+                self._register_live(self.session_data)
+                return self.session_data
+            if sid in self._live_sessions:
+                return self._live_sessions[sid]
         data = self.get_session_history(sid)
         if data is None:
             return None
@@ -337,7 +343,54 @@ class SessionManager:
             )
             return self.session_data
 
-    def _save_session_data(self, data: dict, *, as_focused: bool | None = None) -> None:
+    def release_background_session(self, sid: str) -> None:
+        """Drop a completed task from RAM only after all its queued writes are durable.
+
+        Called by the task owner, before its scheduler slot is released. A reader
+        opening the session in the meantime cancels the queued cleanup.
+        """
+        ticket = object()
+        with self._release_lock:
+            target = self._live_sessions.get(sid)
+            if not target or target.get("origin") not in {"task", "scheduled_task"}:
+                return
+            self._pending_releases[sid] = ticket
+
+        def eligible() -> bool:
+            return (
+                self._pending_releases.get(sid) is ticket
+                and sid not in (self.session_data.get("id"), self._primary_session_id)
+                and self._live_sessions.get(sid) is target
+            )
+
+        def release() -> None:
+            try:
+                with self._release_lock:
+                    if not eligible():
+                        return
+                if self._save_session_data(target, as_focused=False):
+                    with self._release_lock:
+                        if eligible():
+                            self._dirty_parallel_sids.discard(sid)
+                            self._live_sessions.pop(sid, None)
+                            self._mutation_gens.pop(sid, None)
+            finally:
+                with self._release_lock:
+                    if self._pending_releases.get(sid) is ticket:
+                        self._pending_releases.pop(sid, None)
+
+        if (
+            self._writer_running
+            and self._write_queue is not None
+            and self._writer_task
+            and not self._writer_task.done()
+        ):
+            self._write_queue.put_nowait(release)
+        else:
+            with self._lock:
+                release()
+
+    def _save_session_data(self, data: dict, *, as_focused: bool | None = None) -> bool:
         """Persist a session dict. Focused → current_session.json; always mirror to history/{sid}.json when id set."""
         sid = data.get("id")
         is_focused = as_focused if as_focused is not None else (sid == self.session_data.get("id"))
@@ -371,8 +424,10 @@ class SessionManager:
                 self._truncate_log(sid)
             self._last_save_time = time.monotonic()
             self._last_snapshot_mono = time.monotonic()
+            return True
         except Exception as e:
             logger.error("[SessionManager] Failed to save session data: %s", e)
+            return False
 
     # ---- Incremental log (append-only) + replay ----
 
@@ -2384,7 +2439,9 @@ class SessionManager:
             return False
         with self._lock:
             self._cache_remove(session_id)
-            self._live_sessions.pop(session_id, None)
+            with self._release_lock:
+                self._live_sessions.pop(session_id, None)
+                self._pending_releases.pop(session_id, None)
 
             if session_id == self.session_data.get("id"):
                 messages = self.session_data.get("messages") or []
@@ -2422,8 +2479,18 @@ class SessionManager:
             return bool(removed)
 
 
-# Global singleton
-session_manager = SessionManager()
+def _initial_session_manager() -> SessionManager:
+    # The launcher exports the agent directory before imports. Avoid races on
+    # the shared current_session.json during concurrent cold starts, before
+    # initialize_agent_runtime selects each agent's own storage.
+    agent_dir = os.environ.get("OPENSQUAD_AGENT_DIR")
+    if agent_dir and os.path.isabs(agent_dir) and os.path.isdir(agent_dir):
+        data = os.path.join(agent_dir, "data")
+        return SessionManager(save_dir=os.path.join(data, "sessions"), history_dir=os.path.join(data, "history"))
+    return SessionManager()
+
+
+session_manager = _initial_session_manager()
 
 
 def reinit_session_manager(save_dir: str, history_dir: str | None = None):

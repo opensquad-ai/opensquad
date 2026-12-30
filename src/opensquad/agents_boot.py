@@ -273,6 +273,8 @@ def ensure_agent_in_workspace(agent_name: str) -> str:
 TOOL_MODULES = {
     # --- Core framework tools (remain built-in for now) ---
     "system": "opensquad.tools.system",
+    "ctx": "opensquad.tools.context_manager",
+    "notes": "opensquad.tools.notes",
     "filesystem": "opensquad.tools.filesystem",
     "im": "opensquad.tools.im",
     "agent_setup": "opensquad.tools.agent_setup",
@@ -317,6 +319,8 @@ CORE_TOOLS = {
 # These are the built-in core tools shown in the UI as "系统内置".
 MANDATORY_TOOLS = {
     "system",
+    "ctx",
+    "notes",
     "filesystem",
     "agent_setup",
     "im",
@@ -497,15 +501,16 @@ def build_system_prompt(config: dict, agent_dir: str) -> str:
             prompt_root = legacy_prompt_root
         elif os.path.isdir(older_legacy_prompt_root):
             prompt_root = older_legacy_prompt_root
-    # If prompt.base is explicitly specified, use it; otherwise auto-select one of four templates
-    # based on is_think + tool_call_mode
+    # Keep explicit templates and older installed bundles compatible.
     base_rel = prompt_cfg.get("base")
+    prefix = "base" if is_think else "thought"
+    compact_path = os.path.join(prompt_root, "compact.md")
     if base_rel:
         base_path = os.path.join(_builtin_root, base_rel)
+    elif prompt_cfg.get("compact", True) and os.path.isfile(compact_path):
+        base_path = compact_path
     else:
-        tool_fmt = _resolve_tool_format(config)  # "fc" or "xml"
-        prefix = "base" if is_think else "thought"  # native thinking model vs. requires explicit <thought>
-        base_path = os.path.join(prompt_root, f"{prefix}_{tool_fmt}.md")
+        base_path = os.path.join(prompt_root, f"{prefix}_{_resolve_tool_format(config)}.md")
 
     logger.info(f"[Boot] is_think={is_think}, base prompt: {base_path}")
     if not os.path.exists(base_path):
@@ -515,6 +520,20 @@ def build_system_prompt(config: dict, agent_dir: str) -> str:
     # Includes resolve relative to the directory containing the entry template
     # (src/prompts/ or the bundled prompts/ root).
     base_prompt = read_prompt_with_includes(base_path, os.path.dirname(base_path))
+
+    if base_path == compact_path:
+
+        def part(name: str) -> str:
+            return read_prompt_with_includes(os.path.join(prompt_root, "parts", name), prompt_root)
+
+        base_prompt = base_prompt.replace("{{INITIATIVE_RULES}}", part(f"mode_{prefix}_2.11_initiative_boundaries.md"))
+        base_prompt = base_prompt.replace(
+            "{{AUTH_RULES}}", part(f"mode_{prefix}_2.18_high-risk_operation_authorization.md")
+        )
+        xml = _resolve_tool_format(config) == "xml"
+        base_prompt = base_prompt.replace("{{CALL_RULES}}", part("tool_xml_2.1_tool_call_format.md") if xml else "")
+        if not prompt_cfg.get("select_tools", True):
+            base_prompt = base_prompt.replace("{{TASK_TOOLS}}", "{{TOOL_DESCRIPTIONS}}" if xml else "")
 
     # role.md path (relative to agent directory)
     role_file = prompt_cfg.get("role", "role.md")
@@ -1099,6 +1118,15 @@ async def main(agent_dir: str, override_port: int | None = None):
 
     # 5. Start response router
     await setup_response_router(agent_logger)
+
+    # 5.5 Boot report
+    # The agent always says something when it comes up: an unfinished task recorded by the
+    # runner is resumed, and with nothing to resume a [BOOT_ONLINE] note asks it to report
+    # in. Both are pushed as normal inputs (same channel as [RECOVERY_MODE]) so the user sees
+    # the restart happened instead of a silently idle agent — see opensquad/task_recovery.py.
+    from opensquad.task_recovery import boot_online
+
+    boot_online(agent_dir, push=input_hub.push, agent_name=agent_name)
 
     # 6. CLI listener
     async def cli_loop():

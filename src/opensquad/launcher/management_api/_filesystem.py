@@ -18,6 +18,9 @@ from opensquad.launcher_main import (
     _log,
 )
 
+#: Cookie exports are small text files; anything near this size is not one.
+MAX_COOKIE_FILE_BYTES = 8 * 1024 * 1024
+
 
 class FilesystemMixin:
     """Workspace filesystem browsing and per-session diff operations."""
@@ -338,15 +341,13 @@ class FilesystemMixin:
     # tab drive ONE page: what the agent clicks is what the user sees. Both sides reach it over
     # these endpoints; nothing keeps a browser of its own.
 
-    def _browser_reply(self, result: dict):
-        return self._send_json(result, 200 if result.get("ok") else 400)
+    def _browser_reply(self, result: dict, *, panel: bool = False):
+        return self._send_json(result, 200 if panel or result.get("ok") else 400)
 
     def _handle_browser_open(self, name: str, body: dict):
         from opensquad import browser_session
 
-        # No `headless` in the body means "prefer a real window on this machine, fall back to
-        # headless" — the browser_use tools and the panel both leave it unset, because a browser
-        # the user can actually use is the point. A remote caller can ask for headless frames.
+        # The shared panel and agent request headless explicitly.
         requested = body.get("headless")
         return self._browser_reply(
             browser_session.open_session(
@@ -358,9 +359,12 @@ class FilesystemMixin:
     def _handle_browser_navigate(self, name: str, body: dict):
         from opensquad import browser_session
 
-        return self._browser_reply(
-            browser_session.navigate(str(body.get("session_id") or ""), str(body.get("url") or ""))
-        )
+        sid = str(body.get("session_id") or "")
+        if sid == f"agent-{name}":
+            opened = browser_session.open_session(session_id=sid, headless=True)
+            if not opened.get("ok"):
+                return self._browser_reply(opened)
+        return self._browser_reply(browser_session.navigate(sid, str(body.get("url") or "")))
 
     def _handle_browser_back(self, name: str, body: dict):
         from opensquad import browser_session
@@ -376,6 +380,7 @@ class FilesystemMixin:
             browser_session.click(
                 str(body.get("session_id") or ""),
                 selector=str(body.get("selector") or ""),
+                ref=str(body.get("ref") or ""),
                 x=None if x is None else float(x),
                 y=None if y is None else float(y),
             )
@@ -390,6 +395,7 @@ class FilesystemMixin:
                 str(body.get("selector") or ""),
                 str(body.get("text") or ""),
                 submit=bool(body.get("submit", False)),
+                ref=str(body.get("ref") or ""),
             )
         )
 
@@ -397,13 +403,17 @@ class FilesystemMixin:
         from opensquad import browser_session
 
         return self._browser_reply(
-            browser_session.press(str(body.get("session_id") or ""), str(body.get("key") or "Enter"))
+            browser_session.press(
+                str(body.get("session_id") or ""), str(body.get("key") or "Enter"), ref=str(body.get("ref") or "")
+            )
         )
 
     def _handle_browser_snapshot(self, name: str, body: dict):
         from opensquad import browser_session
 
-        return self._browser_reply(browser_session.snapshot(str(body.get("session_id") or "")))
+        return self._browser_reply(
+            browser_session.snapshot(str(body.get("session_id") or ""), str(body.get("query") or ""))
+        )
 
     def _handle_browser_screenshot(self, name: str, body: dict):
         from opensquad import browser_session
@@ -417,12 +427,94 @@ class FilesystemMixin:
         cache alone would freeze on a page the Playwright MCP is driving over CDP."""
         from opensquad import browser_session
 
-        return self._browser_reply(browser_session.frame(str(body.get("session_id") or "")))
+        return self._browser_reply(
+            browser_session.frame(
+                str(body.get("session_id") or ""), str(body.get("frame_id") or ""), str(body.get("owner") or "")
+            )
+        )
+
+    def _handle_browser_action(self, name: str, op: str, body: dict):
+        from opensquad import browser_session
+
+        sid = str(body.get("session_id") or "")
+        if op in {"control", "input", "plugin"} and sid != f"agent-{name}":
+            return self._browser_reply({"ok": False, "error": "Invalid shared browser session"})
+        # Panel responses include machine-readable ownership / navigation errors.
+        if op == "control":
+            return self._browser_reply(
+                browser_session.panel_control(sid, str(body.get("op") or ""), str(body.get("owner") or "")), panel=True
+            )
+        if op == "input":
+            return self._browser_reply(browser_session.panel_input(sid, body), panel=True)
+        if op == "plugin":
+            return self._browser_reply(browser_session.plugin(sid, body))
+        ref = str(body.get("ref") or "")
+        if op == "scroll":
+            result = browser_session.scroll(sid, body.get("dy", 600), body.get("dx", 0), ref)
+        elif op == "wait":
+            result = browser_session.wait(
+                sid, str(body.get("text") or ""), str(body.get("selector") or ""), body.get("timeout_ms", 5000)
+            )
+        elif op == "select":
+            result = browser_session.select(sid, ref, str(body.get("label") or ""))
+        elif op == "tabs":
+            result = browser_session.tabs(sid, str(body.get("action") or "list"), str(body.get("tab") or ""))
+        else:
+            result = {"ok": False, "error": "Unknown browser action"}
+        return self._browser_reply(result)
 
     def _handle_browser_close(self, name: str, body: dict):
         from opensquad import browser_session
 
         return self._browser_reply(browser_session.close_session(str(body.get("session_id") or "")))
+
+    def _handle_browser_cookies_import(self, name: str, body: dict):
+        """Import cookies the user exported from their own browser into this agent's browser.
+
+        The panel posts either a ``path`` to read here (Electron, which cannot read files
+        from the renderer) or the file's ``text`` (the web build uploads it). Both are
+        parsed by the same reader, so the two builds cannot drift, and both end up in the
+        persistent Playwright profile — the agent's ``browser_*`` tools, the Playwright MCP
+        and the panel's 浏览器 tab then share one login.
+        """
+        from opensquad import browser_session
+        from opensquad.utils.cookie_import import parse_cookies
+
+        path = str(body.get("path") or "").strip()
+        text = str(body.get("text") or "")
+        if not text.strip() and path:
+            try:
+                with open(path, encoding="utf-8", errors="replace") as handle:
+                    text = handle.read(MAX_COOKIE_FILE_BYTES)
+            except OSError as exc:
+                return self._browser_reply({"ok": False, "error": f"cannot read {path}: {exc}"})
+        if not text.strip():
+            return self._browser_reply({"ok": False, "error": "no cookie data: send `path` or `text`"})
+
+        parsed = parse_cookies(text, filename=path)
+        if parsed.error:
+            return self._browser_reply({"ok": False, "error": parsed.error, "source": parsed.source})
+        if not parsed.cookies:
+            return self._browser_reply(
+                {"ok": False, "error": "no usable cookies found", "source": parsed.source, "skipped": parsed.skipped}
+            )
+
+        # The session id the panel and the tools both use; an empty one must NOT mint a
+        # random session, or the import would land in a profile nobody drives.
+        session_id = str(body.get("session_id") or "").strip() or f"agent-{name}"
+        result = browser_session.add_cookies(session_id, parsed.cookies)
+        return self._browser_reply(
+            {
+                **result,
+                "source": parsed.source,
+                "parsed": len(parsed.cookies),
+                "skipped": parsed.skipped,
+                "skipped_total": parsed.skipped_total,
+                # The panel forwards these to Electron so the panel's own webview (a
+                # different Chromium) shares the login; nothing else needs the values.
+                "cookies": parsed.cookies,
+            }
+        )
 
     def _handle_pick_directory(self, body: dict | None = None):
         """POST /api/system/pick-directory — native OS folder dialog on this host.

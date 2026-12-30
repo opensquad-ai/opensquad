@@ -8,7 +8,7 @@ test.describe('critical path @smoke', () => {
 
   test('login shows group chat list @smoke', async ({ page }) => {
     await loginAsSmokeUser(page);
-    await expect(page.getByTestId('chat-list')).toBeVisible();
+    await expect(page.getByTestId('contacts-rail')).toBeVisible();
   });
 
   test('enter group opens chat window @smoke', async ({ page }) => {

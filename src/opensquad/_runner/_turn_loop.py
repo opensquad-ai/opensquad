@@ -19,6 +19,7 @@ from opensquad.input_hub import input_hub
 from opensquad.log_setup import get_tool_call_debug_logger
 from opensquad.messages import parse_tool_calls
 from opensquad.parser import ResponseParser
+from opensquad.prompt_tools import scoped_tool_help
 from opensquad.thought_clock import thought_event_data
 from opensquad.vision_inject import add_paths_to_turn, apply_vision_injection, clear_path_file
 
@@ -72,7 +73,7 @@ def _unparsed_tool_name(raw: str) -> str:
 # Helpers that still live on runner.py; imported lazily at call time so the
 # module can be imported independently of runner state.
 from opensquad._runner import _repeat_guard
-from opensquad._runner._result_formatter import failure_key, format_result_for_llm, is_failure_result
+from opensquad._runner._result_formatter import failure_key, format_result_for_llm, is_failure_result, result_for_ui
 from opensquad.runner import _get_session_manager, _get_state_manager
 from opensquad.sleep_controller import sleep_controller
 from opensquad.task_logger import task_logger
@@ -287,6 +288,7 @@ class TurnLoop:
             )
             # Write back to TaskManager so the next turn's {{TASK_STATE}} includes the AI's own plan
             self.runner.task_manager.update(plan_text)
+            self.runner._record_task_checkpoint(plan=plan_text)
 
         # Option buttons
         import re
@@ -599,7 +601,17 @@ class TurnLoop:
 
                 tc_log.info("[runner] [tool] #%d: name=%r, args=%r", call_index, t_name, t_args_dict)
                 call_id = f"call_{datetime.now().strftime('%M%S')}_{t_name}_{call_index}"
-                _sanitized = {k: ("..." if v is ... else v) for k, v in t_args_dict.items()} if t_args_dict else {}
+                # A provider can emit well-formed JSON that is not an argument object.
+                # Report it as a failed call, preserving other calls and their results in this batch.
+                if isinstance(t_args_dict, str):
+                    try:
+                        t_args_dict = json.loads(t_args_dict)
+                    except ValueError:
+                        pass
+                invalid_args = not isinstance(t_args_dict, dict)
+                if invalid_args:
+                    t_args_dict = {}
+                _sanitized = {k: ("..." if v is ... else v) for k, v in t_args_dict.items()}
                 t_args_json = json.dumps(_sanitized, ensure_ascii=False, indent=2) if _sanitized else "{}"
 
                 tc_log.info("[runner] [emit] Emitting tool_call event: id=%s, name=%s", call_id, t_name)
@@ -617,7 +629,7 @@ class TurnLoop:
 
                 # --- Plugin Hook: on_before_tool ---
                 _skip_tool = False
-                if self.runner._plugin_manager:
+                if not invalid_args and self.runner._plugin_manager:
                     _hook_ctx = await self.runner._plugin_manager.run_hook(
                         "on_before_tool",
                         {
@@ -640,7 +652,13 @@ class TurnLoop:
                     except (ValueError, TypeError):
                         pass
 
-                if _skip_tool:
+                if invalid_args:
+                    result = {
+                        "status": "error",
+                        "code": "invalid_tool_arguments",
+                        "message": f"{t_name} needs a JSON object. Retry only this call with named arguments.",
+                    }
+                elif _skip_tool:
                     result = _hook_ctx.get("result", "Tool call skipped by plugin hook.")
                     tc_log.info("[runner] [skip] Tool execution skipped by plugin hook")
                 else:
@@ -654,10 +672,13 @@ class TurnLoop:
                         tool_name=t_name,
                     )
                     try:
-                        result = await self.runner.tool_registry.call(t_name, t_args_dict)
+                        self.runner._record_tool_checkpoint(t_name, t_args_dict, "running")
+                        result = scoped_tool_help(self.runner.chat_api, t_name, t_args_dict)
+                        if result is None:
+                            result = await self.runner.tool_registry.call(t_name, t_args_dict)
                     finally:
                         reset_tool_call_context(_ctx_token)
-                    task_supervisor.report_activity()
+                    task_supervisor.session_activity(getattr(self.runner, "_turn_sid", "") or "")
 
                     if _turn_stop_requested():
                         _stopped_by_user = True
@@ -823,6 +844,8 @@ class TurnLoop:
                     # MCP Playwright screenshots etc. — stash base64 for next LLM turn
                     if result.get("__mcp_multimodal__"):
                         _mcp_imgs = result.get("images") or []
+                        if not getattr(self.runner, "_is_img_mode", False):
+                            _mcp_imgs = []
                         if _mcp_imgs:
                             _existing = list(getattr(self.runner, "_tool_result_images", None) or [])
                             _existing.extend(_mcp_imgs)
@@ -843,7 +866,7 @@ class TurnLoop:
                         # (...)" and the discarded partial_data / reason /
                         # return_code were exactly what the model needed to tell
                         # "retry" from "switch strategy" (see _result_formatter).
-                        _tool_result_text = format_result_for_llm(result)
+                        _tool_result_text = format_result_for_llm(result, tool_name=t_name)
                         # vision.read_image returns image_paths — inject even if
                         # event_pipeline push was skipped / drained elsewhere.
                         _vision_paths = result.get("image_paths")
@@ -866,17 +889,23 @@ class TurnLoop:
                     _max_len = _max_len if _max_len > 0 else None
                 _tool_result_text = self.runner._truncate_result_text(_tool_result_text, _max_len)
 
-                # --- system.wait: special control flow (immediate return) ---
-                if t_name in ("system.wait", "wait", "system__wait"):
-                    if isinstance(result, dict) and result.get("status") == "success":
-                        _ckpt_dir = getattr(self.runner, "_agent_dir", "") or ""
-                        if _ckpt_dir:
-                            try:
-                                from opensquad import checkpoint as _ckpt2
+                # Commit each result before starting the next tool, even for immediate control flow.
+                # Both the checkpoint and repeat guard need the raw failure, not truncated UI text.
+                signals = {
+                    "failed": is_failure_result(result),
+                    "failure_key": failure_key(result),
+                }
+                self.runner._record_tool_checkpoint(
+                    t_name, t_args_dict, "failed" if signals["failed"] else "completed", _tool_result_text
+                )
 
-                                _ckpt2.clear_checkpoint(_ckpt_dir)
-                            except Exception:
-                                pass
+                # --- system.wait: special control flow (immediate return) ---
+                if not invalid_args and t_name in ("system.wait", "wait", "system__wait"):
+                    if isinstance(result, dict) and result.get("status") == "success":
+                        # A `system.wait` parks the *same* turn, so the task checkpoint stays
+                        # live: a restart while waiting must still resume. (The one trace of
+                        # the opposite intent here imported `opensquad.checkpoint`, a module
+                        # that does not exist, so it had been a silent no-op anyway.)
                         wake_type = result.get("wake_type", "natural")
                         wake_reason = result.get("wake_reason", "")
                         actual_seconds = result.get("actual_seconds", 0)
@@ -959,6 +988,11 @@ class TurnLoop:
                                 tid = task_logger.start_task(task_req, "working")
                                 logger.info(f"[Runner] Task recording started via set_state: {tid}")
 
+                # Never infer success from a formatted or truncated message.
+                ui_result, outcome = result_for_ui(result, _tool_result_text, _max_len)
+                if outcome:
+                    _ui_extras["outcome"] = outcome
+
                 # --- Collect result for batch commit ---
                 _tool_results.append(
                     {
@@ -968,15 +1002,9 @@ class TurnLoop:
                         "result_text": _tool_result_text,
                         "call_id": call_id,
                         "pipeline_events": _pipeline_events,
+                        "ui_result": ui_result,
                         "ui_extras": _ui_extras,
-                        # Raw-signal flag for the repeated-action guard: "this
-                        # call did not do its job" (aborted / timed out / error).
-                        "failed": is_failure_result(result),
-                        # …and the *stable* identity of that failure. The guard
-                        # must not digest `result_text`: it names the session the
-                        # retry just created, so a fresh session_id every round
-                        # would reset the counter forever (see failure_key).
-                        "failure_key": failure_key(result),
+                        **signals,
                     }
                 )
                 if _stopped_by_user or _turn_stop_requested():
@@ -1005,7 +1033,7 @@ class TurnLoop:
                         "id": entry["call_id"],
                         "name": entry["name"],
                         "args": entry["args_json"],
-                        "result": entry["result_text"],
+                        "result": entry["ui_result"],
                         **(entry.get("ui_extras") or {}),
                     },
                     turn_id=self.runner._current_turn,
@@ -1017,7 +1045,7 @@ class TurnLoop:
                         "id": entry["call_id"],
                         "name": entry["name"],
                         "args": entry["args_json"],
-                        "result": entry["result_text"],
+                        "result": entry["ui_result"],
                         **(entry.get("ui_extras") or {}),
                     },
                 )

@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react';
 
 /** Progressive auto-expand for workflow folds (thought / plan / tool). */
-export type WorkflowExpandLevel = 'collapsed' | 'thoughts' | 'full';
+export type WorkflowExpandLevel = 'collapsed' | 'thoughts' | 'tools' | 'full';
 
 export const WORKFLOW_EXPAND_LEVEL_KEY = 'ai_chat_workflow_expand_level';
 export const WORKFLOW_EXPAND_LEVEL_EVENT = 'opensquad-workflow-expand-level';
 
 const LEGACY_SHOW_WORKFLOW_KEY = 'ai_chat_show_workflow';
 
-const LEVELS: readonly WorkflowExpandLevel[] = ['collapsed', 'thoughts', 'full'];
+const LEVELS: readonly WorkflowExpandLevel[] = ['collapsed', 'thoughts', 'tools', 'full'];
 
 export function isWorkflowExpandLevel(v: unknown): v is WorkflowExpandLevel {
   return typeof v === 'string' && (LEVELS as readonly string[]).includes(v);
@@ -19,21 +19,31 @@ export function isWorkflowExpandLevel(v: unknown): v is WorkflowExpandLevel {
  *
  * 精简 (collapsed): plan + 过程输出 open; thoughts and tools stay folded.
  * 思考 (thoughts): the above plus deep-thinking.
- * 完整 (full): everything, tools included.
+ * 工具调用 (tools): tools unfold — name and INPUT are visible, but the tool
+ *                  RESULT is not. This mirrors the backend depth ladder
+ *                  (depth 2 = names, depth 3 = results).
+ * 完整 (full): everything, tool results included.
+ *
+ * ``toolResults`` is the only switch that hides content rather than a fold,
+ * so a user who wants to see WHAT the agent did without a wall of stdout has
+ * a real middle option.
  */
 export function workflowExpandFlags(level: WorkflowExpandLevel): {
   thoughts: boolean;
   plan: boolean;
   process: boolean;
   tools: boolean;
+  toolResults: boolean;
 } {
   switch (level) {
     case 'full':
-      return { thoughts: true, plan: true, process: true, tools: true };
+      return { thoughts: true, plan: true, process: true, tools: true, toolResults: true };
+    case 'tools':
+      return { thoughts: true, plan: true, process: true, tools: true, toolResults: false };
     case 'thoughts':
-      return { thoughts: true, plan: true, process: true, tools: false };
+      return { thoughts: true, plan: true, process: true, tools: false, toolResults: false };
     default:
-      return { thoughts: false, plan: true, process: true, tools: false };
+      return { thoughts: false, plan: true, process: true, tools: false, toolResults: false };
   }
 }
 

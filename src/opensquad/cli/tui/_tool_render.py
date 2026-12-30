@@ -2,29 +2,36 @@
 
 from __future__ import annotations
 
-import re
 import time
+from dataclasses import replace
 from typing import Any
+
+from rich.text import Text
 
 from opensquad.cli.tui._host import TuiHost
 from opensquad.cli.tui.i18n import t
 from opensquad.cli.tui.selectable_rich_log import SelectableRichLog as RichLog
+from opensquad.cli.tui.tool_feedback import ToolEvent
 
 
 class ToolRenderMixin(TuiHost):
     """Mixin methods moved from cli/tui/app.py (see app.py for the app class)."""
 
-    def _shift_open_tool_starts(self, at: int, delta: int) -> None:
-        """After splicing chat strips, keep later open-tool indices in sync."""
-        if delta == 0 or at < 0:
+    def _shift_chat_starts(self, at: int, delta: int) -> None:
+        """A tool may finish out of order. Move *all* later row handles."""
+        if not delta or at < 0:
             return
-        for meta in (getattr(self, "_open_tools", None) or {}).values():
-            try:
-                start = int(meta.get("start", -1))
-            except Exception:
-                continue
-            if start >= at:
-                meta["start"] = start + delta
+        rows = [
+            *self._open_tools.values(),
+            *self._detail_blocks,
+            getattr(self, "_live_reply", None),
+            getattr(self, "_committed_agent_meta", None),
+        ]
+        seen = set()
+        for row in rows:
+            if row and id(row) not in seen and row.get("start", -1) >= at:
+                row["start"] += delta
+                seen.add(id(row))
 
     def _chat_replace_open(
         self,
@@ -43,7 +50,7 @@ class ToolRenderMixin(TuiHost):
             if strips > 0 and start >= 0 and end == len(log.lines):
                 self._chat_pop_strips(strips)
                 n = self._chat_write_counted(content, follow=follow, shrink=True)
-                self._shift_open_tool_starts(start + 1, n - strips)
+                self._shift_chat_starts(start + 1, n - strips)
                 return {"start": start, "strips": n, "name": open_meta.get("name", "")}
             elif strips > 0 and 0 <= start < len(log.lines) and end <= len(log.lines):
                 # Content was appended after the open row — splice it out
@@ -66,7 +73,7 @@ class ToolRenderMixin(TuiHost):
                         )
                         log.refresh()
                     # Later open rows that lived in `tail` shift by (n - strips)
-                    self._shift_open_tool_starts(end, n - strips)
+                    self._shift_chat_starts(end, n - strips)
                     if follow and getattr(self, "_follow_chat", True) and not self._is_selecting():
                         try:
                             log.scroll_end(animate=False)
@@ -82,149 +89,6 @@ class ToolRenderMixin(TuiHost):
         n = self._chat_write_counted(content, follow=follow, shrink=True)
         return {"start": start, "strips": n, "name": (open_meta or {}).get("name", "")}
 
-    def _parse_tool_line(self, text: str) -> tuple[str, str, str, str]:
-        """Return (kind, name, detail, state).
-
-        kind: call | result | other
-        state: progress | done | error
-
-        Bridge may tag ``name#call_id`` so we can dedupe by id.
-        """
-        raw = str(text or "")
-        stripped = raw.strip()
-        # Drop live-panel hints / running suffix so regex matches cleanly
-        stripped = re.sub(r"\s*\[dim\].*$", "", stripped)
-        stripped = re.sub(r"\s*\(running\)\s*$", "", stripped, flags=re.I)
-        failed = self._tool_line_failed(raw)
-
-        def _split_call_tag(label: str) -> tuple[str, str]:
-            """Split ``name#call_id`` → (display_name, dedupe_key)."""
-            lab = (label or "").strip()
-            if "#" in lab:
-                base, cid = lab.rsplit("#", 1)
-                base = base.strip() or lab
-                cid = cid.strip()
-                if cid:
-                    return base, f"id:{cid}"
-            return lab, f"name:{lab}" if lab else "name:tool"
-
-        if stripped.startswith("✓"):
-            body = re.sub(r"^✓\s*", "", stripped).strip()
-            # "Shell done: …" / "Sub-agent done: …" → keep prior tool name
-            m_done = re.match(r"^(Shell|Sub-agent)\s+done\b[:\s]*(.*)$", body, flags=re.I | re.S)
-            if m_done:
-                label = m_done.group(1)
-                rest = (m_done.group(2) or "").strip()
-                prior = (getattr(self, "_last_tool_name", "") or "").strip()
-                if prior:
-                    name = prior
-                else:
-                    name = label
-                disp, _key = _split_call_tag(name)
-                state = "error" if failed else "done"
-                return "result", disp, rest, state
-            # Prefer ``name#call_id`` (stable); ignore varying result body
-            head = body.split(":", 1)[0].strip() if body else ""
-            tagged = head or body
-            disp, _key = _split_call_tag(tagged)
-            if not disp:
-                disp = (getattr(self, "_last_tool_name", "") or "").strip()
-            state = "error" if failed else "done"
-            return "result", disp, "", state
-
-        # ⚙ name(#call_id)?(args) — optionally "Sub-agent:" / "Shell:" prefix
-        m = re.match(
-            r"^⚙\s*((?:Sub-agent|Shell):\s*)?([^\(]+?)(?:\((.*)\))?\s*$",
-            stripped,
-            flags=re.S,
-        )
-        if m:
-            prefix = (m.group(1) or "").strip()  # "Shell:" / "Sub-agent:" / ""
-            name = (m.group(2) or "").strip()
-            args = (m.group(3) or "").strip()
-            if prefix:
-                kind_l = prefix.rstrip(":").strip()
-                label = f"{kind_l}: {name}" if name else kind_l
-            else:
-                label = name or "tool"
-            label = re.sub(r"\s+", " ", label).strip()
-            disp, _key = _split_call_tag(label)
-            state = "error" if failed else "progress"
-            if disp:
-                self._last_tool_name = disp
-            return "call", disp or "tool", args, state
-
-        if "⚙" in stripped[:6]:
-            name = re.sub(r"^.*?⚙\s*", "", stripped).split("(")[0].strip() or "tool"
-            name = re.sub(r"\s+", " ", name).strip()
-            disp, _key = _split_call_tag(name)
-            self._last_tool_name = disp
-            return "call", disp, "", "error" if failed else "progress"
-
-        state = "error" if failed else "done"
-        return "other", "", stripped, state
-
-    def _tool_markup(self, text: str) -> str | None:
-        """Tool line: white bold name + signal lamp; hide args/result unless ^O.
-
-        Returns None to skip writing the line entirely.
-        """
-        kind, name, detail, state = self._parse_tool_line(text)
-        return self._tool_markup_parts(kind, name, detail, state)
-
-    def _tool_markup_parts(
-        self,
-        kind: str,
-        name: str,
-        detail: str,
-        state: str,
-        *,
-        open_name: str = "",
-    ) -> str | None:
-        lamp = self._signal_lamp(state)
-        expanded = bool(getattr(self, "_detail_expanded", False))
-        white = "#e6edf3"
-        muted = self._theme_hex("text-muted", "#8b949e")
-
-        if kind == "call":
-            # In-progress tool title: soft gray light sweeping across the name
-            name_mk = self._shimmer_markup(name or "tool")
-            if expanded and detail:
-                args_s = self._escape_markup(detail)
-                return f"{lamp}{name_mk}[dim {muted}]({args_s})[/]"
-            return f"{lamp}{name_mk}"
-
-        if kind == "result":
-            # Prefer the open-call label so yellow→green keeps the same text
-            label = open_name or name or getattr(self, "_last_tool_name", "") or ""
-            name_s = self._escape_markup(label) if label else ""
-            if state == "error":
-                body = self._escape_markup((detail or "failed")[:160])
-                if name_s:
-                    return f"{lamp}[bold {white}]{name_s}[/] [bold red]{body}[/]"
-                return f"{lamp}[bold red]{body}[/]"
-            if not expanded:
-                # Compact success: green lamp + same label as the running row
-                if name_s:
-                    return f"{lamp}[bold {white}]{name_s}[/]"
-                return f"{lamp}[bold {white}]done[/]"
-            # Expanded: show args/result (may be multi-line)
-            body = self._fold_detail_text(detail) if detail else ""
-            if name_s and body:
-                safe = self._escape_markup(body)
-                return f"{lamp}[bold {white}]{name_s}[/]\n[dim {muted}]{safe}[/]"
-            if name_s:
-                return f"{lamp}[bold {white}]{name_s}[/]"
-            if body:
-                return f"{lamp}[dim {muted}]{self._escape_markup(body)}[/]"
-            return None
-
-        if state == "error":
-            return f"{lamp}[bold red]{self._escape_markup(detail or name or 'error')}[/]"
-        if not expanded:
-            return None
-        return f"{lamp}[dim {muted}]{self._escape_markup(detail or name)}[/]"
-
     def _agent_footer_markup(self) -> str:
         """OpenCode-style turn footer: · agent · Build · model · 3.2s."""
         muted = self._theme_hex("text-muted", "#8b949e")
@@ -233,7 +97,8 @@ class ToolRenderMixin(TuiHost):
         mode_plain = t("mode_plan") if mode == "plan" else t("mode_build")
         model = self._escape_markup(getattr(self, "_model_label", None) or "—")
         # Prefer live elapsed if turn still open; else frozen last turn
-        started = getattr(self, "_turn_started_at", None)
+        started = self._turn_started_at
+        secs: float | None
         if started is not None:
             secs = time.monotonic() - float(started)
         else:
@@ -300,235 +165,109 @@ class ToolRenderMixin(TuiHost):
                 out.append(f"[dim {base_c}]{esc}[/]")
         return "".join(out)
 
-    def _tool_dedupe_key(self, kind: str, name: str, raw: str) -> str:
-        """Stable key for one green/orange tool row (prefer call_id)."""
-        s = (raw or "").strip()
-        # Explicit #call_id from bridge
-        m = re.search(r"[#]([A-Za-z0-9_.:\-]+)", s)
-        if m and ("⚙" in s[:4] or "✓" in s[:4] or s.startswith(("⚙", "✓"))):
-            return f"id:{m.group(1)}"
-        label = (name or getattr(self, "_last_tool_name", "") or "tool").strip()
-        return f"{kind}:{label}"
+    def _tool_text(self, entry: dict[str, Any]) -> Text:
+        """Keep the result and reason visible even with details folded."""
+        event: ToolEvent = entry["event"]
+        state = event.state
+        muted = self._theme_hex("text-muted", "#8b949e")
+        color = self._theme_hex(
+            {"done": "success", "error": "error"}.get(state, "warning"),
+            {"done": "#3fb950", "error": "#f85149"}.get(state, "#e3b341"),
+        )
+        line = Text(overflow="fold", no_wrap=False)
+        line.append(f"{event.marker} {t('tool_' + state)}", style=f"bold {color}")
+        duration = entry.get("duration")
+        if duration is not None:
+            label = f"{duration * 1000:.0f}ms" if duration < 1 else f"{duration:.1f}s"
+            line.append(f" {label}", style=muted)
+        line.append(f"  {event.name}", style="bold")
+        if event.target:
+            line.append(f"  {event.target}", style=muted)
+        if event.summary:
+            line.append(f" · {event.summary}", style=color if state == "error" else muted)
+        if getattr(self, "_detail_expanded", False):
+            for key, value in (("tool_input", event.arguments), ("tool_output", event.detail)):
+                if value:
+                    line.append(f"\n  {t(key)}  ", style=f"bold {muted}")
+                    line.append(value.replace("\n", "\n    "))
+        return line
 
-    def _claim_tool_line(self, raw: str) -> bool:
-        """Return False if this tool line was already claimed (skip duplicate).
+    def _open_key(self, event: ToolEvent) -> str:
+        if event.call_id:
+            return f"id:{event.call_id}"
+        if event.state == "progress":
+            self._open_tool_seq += 1
+            return f"anonymous:{self._open_tool_seq}"
+        # Old agents do not tag every call. FIFO is safe only between
+        # untagged calls of the same tool, never across two different IDs.
+        return next(
+            (
+                key
+                for key, item in self._open_tools.items()
+                if key.startswith("anonymous:") and item["name"] == event.name
+            ),
+            "",
+        )
 
-        Must run on the WS/caller thread *before* schedule_ui so concurrent
-        redelivered tool_result events cannot all paint.
-        """
-        kind, name, _detail, _state = self._parse_tool_line(raw)
-        if kind == "call":
-            key = self._tool_dedupe_key("call", name, raw)
-            done_key = key.replace("call:", "done:", 1) if key.startswith("call:") else f"done:{key}"
-            # New call of same tool/id → allow a future green lamp
-            self._done_tool_keys.discard(done_key)
-            if key.startswith("id:"):
-                self._done_tool_keys.discard(f"done:{key}")
-            else:
-                # name-based
-                self._done_tool_keys.discard(f"done:name:{name}")
-            self._open_tool_keys.add(key if key.startswith("id:") else f"name:{name}")
-            return True
-        if kind == "result":
-            key = self._tool_dedupe_key("done", name, raw)
-            if not key.startswith("id:"):
-                key = f"done:name:{(name or getattr(self, '_last_tool_name', '') or 'tool').strip()}"
-            else:
-                key = f"done:{key}"
-            if key in self._done_tool_keys:
-                return False
-            self._done_tool_keys.add(key)
-            if len(self._done_tool_keys) > 500:
-                # keep recent-ish by clearing oldest half via rebuild
-                keep = list(self._done_tool_keys)[-250:]
-                self._done_tool_keys = set(keep)
-            return True
-        return True
-
-    def _pop_open_tool(self, result_key: str, label: str) -> dict[str, Any] | None:
-        """Find and remove the yellow open-row matching this result (by call_id, else FIFO name)."""
-        tools = getattr(self, "_open_tools", None)
-        if not isinstance(tools, dict) or not tools:
-            return None
-        if result_key.startswith("id:"):
-            meta = tools.pop(result_key, None)
-            if meta is not None:
-                return meta
-        # FIFO match by tool name (parallel same-name without call_id)
-        for key, meta in list(tools.items()):
-            if str(meta.get("name") or "") == label:
-                return tools.pop(key, None)
-        return None
-
-    def _write_tool_line(self, raw: str) -> None:
-        """Paint tool progress in chat (yellow) + wait-banner; green on result.
-
-        Call rows are written immediately so tools stay visible between Thinking
-        blocks. Result upgrades the matching yellow row in-place when possible.
-        Dedup is by call_id (not bare tool name) so repeated read_file etc. all show.
-        """
-        kind, name, detail, state = self._parse_tool_line(raw)
-        if kind == "call":
-            label = name or "tool"
-            self._last_tool_name = label
-            key = self._tool_dedupe_key("call", label, raw)
-            if detail:
-                self._tool_args_by_key[key] = detail
-                self._tool_args_by_key[f"name:{label}"] = detail
-            # Unique store key so parallel same-name calls each keep a yellow row
-            if key.startswith("id:"):
-                store_key = key
-            else:
-                self._open_tool_seq = int(getattr(self, "_open_tool_seq", 0) or 0) + 1
-                store_key = f"name:{label}:{self._open_tool_seq}"
-            # Paint yellow lamp in chat immediately (between Thinking blocks)
-            mk = self._tool_markup_parts("call", label, detail, "progress")
-            open_meta: dict[str, Any] = {
-                "name": label,
-                "key": store_key,
-                "detail": detail or "",
-            }
-            if mk is not None:
-                try:
-                    start = len(self.query_one("#chat-log", RichLog).lines)
-                except Exception:
-                    start = 0
-                n = self._chat_write_counted(mk, follow=True)
-                open_meta["start"] = start
-                open_meta["strips"] = n
-                self._pin_chat_bottom()
-            if not isinstance(getattr(self, "_open_tools", None), dict):
-                self._open_tools = {}
-            self._open_tools[store_key] = open_meta
-            self.update_wait(f"● {label}")
-            self._ensure_shimmer_timer()
-            return
-        if kind == "result":
-            label = name or (getattr(self, "_last_tool_name", "") or "tool")
-            # Dedup by call_id — never drop a second same-name tool (e.g. read_file ×N)
-            result_key = self._tool_dedupe_key("done", label, raw)
-            if result_key.startswith("id:"):
-                dedup_key = f"done:{result_key}"
-            else:
-                dedup_key = f"done:name:{label}:{int(getattr(self, '_tool_result_seq', 0) or 0)}"
-                self._tool_result_seq = int(getattr(self, "_tool_result_seq", 0) or 0) + 1
-            if dedup_key == getattr(self, "_last_tool_result_key", ""):
-                return
-            self._last_tool_result_key = dedup_key
-            open_meta = self._pop_open_tool(result_key, label)
-            if open_meta and not name:
-                label = str(open_meta.get("name") or label)
-            full_detail = self._take_tool_detail(label, raw)
-            if not full_detail and detail:
-                full_detail = detail
-            args_key = result_key if result_key.startswith("id:") else f"name:{label}"
-            args = self._tool_args_by_key.pop(args_key, None) or self._tool_args_by_key.pop(f"name:{label}", None) or ""
-            if args and full_detail:
-                combined = f"({args})\n{full_detail}"
-            elif args:
-                combined = f"({args})"
-            else:
-                combined = full_detail
-            open_label = str(open_meta.get("name") or "") if open_meta else ""
-            mk = self._tool_markup_parts("result", label, combined, state, open_name=open_label)
-            if mk is not None:
-                can_replace = bool(open_meta and int(open_meta.get("strips", 0) or 0) > 0)
-                updated = self._chat_replace_open(open_meta, mk, follow=True) if can_replace else None
-                if updated:
-                    start = int(updated.get("start", 0))
-                    n = int(updated.get("strips", 0))
-                else:
-                    try:
-                        start = len(self.query_one("#chat-log", RichLog).lines)
-                    except Exception:
-                        start = 0
-                    n = self._chat_write_counted(mk, follow=True)
-                self._detail_blocks.append(
-                    {
-                        "kind": "tool",
-                        "name": label,
-                        "detail": combined,
-                        "state": state,
-                        "start": start,
-                        "strips": n,
-                    }
-                )
-                if len(self._detail_blocks) > 200:
-                    self._detail_blocks = self._detail_blocks[-150:]
-            if getattr(self, "_wait_label", None) and getattr(self, "_turn_started_at", None):
-                self.update_wait(t("wait_thinking"))
-            return
-        mk = self._tool_markup_parts(kind, name, detail, state)
-        if mk is not None:
-            self._chat_write(mk, follow=True)
-
-    def _on_tool_detail(self, name: str, call_id: str, text: str) -> None:
-        """Bridge: stash full tool result body until the compact ✓ line arrives."""
-        body = str(text or "")
-        if call_id:
-            self._tool_detail_pending[f"id:{call_id}"] = body
-        label = (name or "tool").strip() or "tool"
-        self._tool_detail_pending[f"name:{label}"] = body
-
-    def _take_tool_detail(self, name: str, raw: str) -> str:
-        s = (raw or "").strip()
-        label = (name or getattr(self, "_last_tool_name", "") or "tool").strip()
-        m = re.search(r"[#]([A-Za-z0-9_.:\-]+)", s)
-        body = ""
-        if m:
-            body = self._tool_detail_pending.pop(f"id:{m.group(1)}", "") or ""
-        if not body:
-            body = self._tool_detail_pending.pop(f"name:{label}", "") or ""
-        else:
-            # Drop name alias so a later take cannot revive the same body
-            self._tool_detail_pending.pop(f"name:{label}", None)
-        return body
-
-    def _detail_block_markup(self, entry: dict[str, Any]) -> str | None:
-        kind = str(entry.get("kind") or "")
-        if kind == "thinking":
-            return self._thinking_markup(str(entry.get("detail") or ""), live=False)
-        if kind == "tool":
-            return self._tool_markup_parts(
-                "result",
-                str(entry.get("name") or "tool"),
-                str(entry.get("detail") or ""),
-                str(entry.get("state") or "done"),
+    def _on_tool_event(self, event: ToolEvent) -> None:
+        """All row changes, including matching parallel results, run on the UI thread."""
+        if getattr(self, "_think_pending", False):
+            self._flush_thinking_to_log()
+        key = self._open_key(event)
+        previous = self._open_tools.pop(key, None)
+        if previous:
+            call = previous["event"]
+            event = replace(
+                event, name=call.name, target=call.target or event.target, arguments=call.arguments or event.arguments
             )
-        return None
+        entry: dict[str, Any] = {"kind": "tool", "event": event, "name": event.name, "state": event.state}
+        if previous and event.state != "progress":
+            entry["duration"] = max(0.0, event.when - previous["event"].when)
+
+        follow = bool(getattr(self, "_follow_chat", True)) and not self._is_selecting()
+        meta = self._chat_replace_open(previous, self._tool_text(entry), follow=follow)
+        if meta:
+            entry.update(start=meta["start"], strips=meta["strips"])
+        if event.state == "progress":
+            self._open_tools[key] = entry
+        else:
+            self._detail_blocks.append(entry)
+            if len(self._detail_blocks) > 200:
+                del self._detail_blocks[:-150]
+        if self._wait_label:
+            if self._open_tools:
+                self._paint_wait()
+            elif previous:
+                self.update_wait(t("wait_thinking"))
+                self._paint_wait()
+
+    def _tool_wait_label(self) -> str:
+        """A single 1 Hz clock, independent of the number of parallel tools."""
+        latest = next(reversed(self._open_tools.values()))["event"]
+        seconds = int(max(0.0, time.monotonic() - latest.when))
+        count = len(self._open_tools)
+        prefix = t("tools_running", count=count) if count > 1 else t("tool_progress")
+        return f"{prefix} · {latest.name} · {seconds}s · Ctrl+O {t('tool_details')}"
+
+    def _finish_open_tools(self, *, stopped: bool = False) -> None:
+        """No yellow rows left behind on disconnect, cancellation or timeout."""
+        for entry in list(self._open_tools.values()):
+            event = entry["event"]
+            if event.channel:
+                key = f"shell:{event.call_id}" if event.channel == "shell" and event.call_id else event.channel
+                self._side_hub.mark_done(key)
+            self._on_tool_event(replace(event, state="stopped" if stopped else "interrupted", when=time.monotonic()))
 
     def _rewrite_detail_blocks(self) -> None:
-        """Re-render all stored thinking/tool rows after Ctrl+O toggle."""
-        blocks = getattr(self, "_detail_blocks", None) or []
-        if not blocks:
-            return
-        # End→start so strip-index shifts stay correct
-        for entry in reversed(blocks):
-            mk = self._detail_block_markup(entry)
-            if mk is None:
-                continue
-            meta = {
-                "start": int(entry.get("start", -1)),
-                "strips": int(entry.get("strips", 0)),
-                "name": entry.get("name") or entry.get("kind") or "",
-            }
-            updated = self._chat_replace_open(meta, mk, follow=False)
+        """Ctrl+O updates completed and still-running rows in visual order."""
+        blocks = [*self._detail_blocks, *self._open_tools.values()]
+        for entry in sorted(blocks, key=lambda row: row.get("start", -1), reverse=True):
+            if entry.get("kind") == "thinking":
+                content = self._thinking_markup(entry.get("detail", ""), live=False)
+            else:
+                content = self._tool_text(entry)
+            updated = self._chat_replace_open(entry, content, follow=False)
             if updated:
-                old_start = int(entry.get("start", -1))
-                old_strips = int(entry.get("strips", 0))
-                new_start = int(updated.get("start", old_start))
-                new_strips = int(updated.get("strips", old_strips))
-                delta = new_strips - old_strips
-                entry["start"] = new_start
-                entry["strips"] = new_strips
-                if delta:
-                    for other in blocks:
-                        if other is entry:
-                            continue
-                        if int(other.get("start", -1)) > old_start:
-                            other["start"] = int(other["start"]) + delta
-        try:
-            if getattr(self, "_follow_chat", True) and not self._is_selecting():
-                self.query_one("#chat-log", RichLog).scroll_end(animate=False)
-        except Exception:
-            pass
+                entry.update(start=updated["start"], strips=updated["strips"])
+        if getattr(self, "_follow_chat", True) and not self._is_selecting():
+            self.query_one("#chat-log", RichLog).scroll_end(animate=False)

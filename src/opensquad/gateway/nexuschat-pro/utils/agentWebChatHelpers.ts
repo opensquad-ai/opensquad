@@ -1,8 +1,11 @@
 import type { AIWSMessage } from '../services/aiWebSocket';
 import type { ChatMessage, FileAttachment } from '../components/ai-chat/MessageBubble';
 import {
+  flattenArchivedSections,
   genTimelineUID,
+  messageIdentityKey,
   rebaseTimelineUids,
+  reconcileLiveWithSnapshot,
   timelineHasWorkflowEvent,
   type TimelineEntry,
   type WorkflowEvent,
@@ -23,17 +26,7 @@ export interface UploadedFile {
 }
 
 /** Expand any legacy archived_section folds into a flat timeline. */
-export function flattenArchivedSections(entries: TimelineEntry[]): TimelineEntry[] {
-  const out: TimelineEntry[] = [];
-  for (const e of entries) {
-    if (e.kind === 'archived_section') {
-      out.push(...flattenArchivedSections(e.data.entries));
-    } else {
-      out.push(e);
-    }
-  }
-  return out;
-}
+export { flattenArchivedSections } from './aiChatTimeline';
 
 const MEDIA_DEBUG = false;
 
@@ -76,22 +69,7 @@ export function extractWsContent(msg: AIWSMessage): string {
 }
 
 /** Strong identity key. Only message_id is trusted across snapshots/sessions. */
-export function messageIdentityKey(msg: Partial<ChatMessage>): string {
-  if (msg.message_id && String(msg.message_id).trim()) {
-    return `mid:${String(msg.message_id).trim()}`;
-  }
-  const role = msg.role || '';
-  const rawContent = typeof msg.content === 'string' ? msg.content : '';
-  const normalized = rawContent
-    .replace(/\[File:.*?\]\([^)]*\)/g, '')
-    .replace(/<image>.*?<\/image>/gis, '')
-    .trim()
-    .slice(0, 200);
-  if (role && normalized) {
-    return `rc:${role}:${normalized}`;
-  }
-  return '';
-}
+export { messageIdentityKey } from './aiChatTimeline';
 
 /**
  * Soft reconnect / history_sync hydrate: keep React keys stable and skip
@@ -173,6 +151,18 @@ export function mergeChatMessage(base: ChatMessage, incoming: ChatMessage): Chat
 /**
  * Merge existing timeline into a fresh snapshot WITHOUT importing unmatched old messages.
  */
+/**
+ * Merge FIELDS of messages that exist in both lists (same identity).
+ *
+ * NOT a timeline reconciliation: the snapshot stays the whole timeline, and
+ * only the fields of a message that is already in it are enriched. Nothing is
+ * appended, so it cannot duplicate a row.
+ *
+ * For "the live bucket plus the disk snapshot" use
+ * `reconcileLiveWithSnapshot` (aiChatTimeline) — that is the one that decides
+ * what is dropped and what is kept, and the compression hydration and the
+ * pane's disk/live join both delegate to it.
+ */
 export function mergeTimelineByMessageIdentity(prev: TimelineEntry[], snapshot: TimelineEntry[]): TimelineEntry[] {
   const next = [...snapshot];
   const msgIndex = new Map<string, number>();
@@ -208,51 +198,17 @@ export function mergeCompressionHydration(
   prev: TimelineEntry[],
   snapshot: TimelineEntry[],
 ): TimelineEntry[] {
-  const snapFlat = flattenArchivedSections(snapshot);
-  const prevFlat = flattenArchivedSections(prev);
-
-  const collectMessageKeys = (entries: TimelineEntry[], into: Set<string>) => {
-    for (const e of entries) {
-      if (e.kind !== 'message') continue;
-      const k = messageIdentityKey(e.data as ChatMessage);
-      if (k) into.add(k);
-    }
-  };
-
-  const snapLiveKeys = new Set<string>();
-  collectMessageKeys(snapFlat, snapLiveKeys);
-
-  let next = [...snapFlat];
-
-  for (const e of prevFlat) {
-    if (e.kind === 'message') {
-      const k = messageIdentityKey(e.data as ChatMessage);
-      if (!k) continue;
-      if (snapLiveKeys.has(k)) continue;
-      next.push(e);
-      snapLiveKeys.add(k);
-      continue;
-    }
-    if (e.kind === 'workflow') {
-      const wf = e.data;
-      if (wf.completed) continue;
-      // Keep only events the snapshot does not already carry — for EVERY type.
-      // A tool-only check here re-pushed the block's `process_output` /
-      // `thought` rows (they have no tool id) even though the disk snapshot
-      // already held them inside the finished turn's fold, so the previous
-      // turn's 过程输出 rows reappeared under the current turn.
-      const isNew = (evt: WorkflowEvent) => !timelineHasWorkflowEvent(next, evt);
-      const filteredEvents = wf.events.filter(isNew);
-      if (filteredEvents.length === 0) continue;
-      next.push({
-        kind: 'workflow',
-        data: { ...wf, events: filteredEvents },
-        _uid: e._uid || genTimelineUID(),
-      });
-    }
-  }
-
-  return next;
+  // One implementation, shared with the pane's disk/live join: "the snapshot
+  // wins, the live bucket only adds what it does not know".
+  //
+  // A compression is a TRUNCATION — the snapshot is the folded transcript and
+  // is authoritative. The live bucket still holds the pre-compression turns
+  // unfolded; rendering both showed the whole conversation twice, and every
+  // session switch replayed it once more (reported 2026-10-31: 「切换下别的再
+  // 切回来，疯狂重复上下文」 — a page refresh looked fine, because it starts
+  // from disk). Only the turn still in flight survives, and it contributes just
+  // the events the snapshot lacks.
+  return reconcileLiveWithSnapshot(prev, snapshot);
 }
 
 /**

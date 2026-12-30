@@ -507,7 +507,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
               }}
               onMouseDown={(e) => e.preventDefault()} // 阻止失去焦点
               className="p-1 md:p-1.5 hover:bg-border rounded text-textMuted hover:text-primary"
-              title={t('chat.sendImage')}
+              title={t('chat.sendMedia')}
             >
               <ImageIcon size={14} className="md:w-4 md:h-4" />
             </button>

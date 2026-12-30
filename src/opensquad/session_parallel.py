@@ -103,7 +103,13 @@ class ParallelTurnScheduler:
     def __init__(self, max_parallel: int = MAX_PARALLEL_TURNS):
         self.max_parallel = max_parallel
         self._tasks: dict[str, asyncio.Task] = {}
-        self._sem = asyncio.Semaphore(max_parallel)
+        if max_parallel < 1:
+            raise ValueError("max_parallel must be positive")
+        self._sem = asyncio.BoundedSemaphore(max_parallel)
+        self._reserved: set[str] = set()
+        self._started = self._completed = self._failed = self._cancelled = 0
+        self._peak_busy = self._timeouts = self._conflicts = 0
+        self._wait_seconds = self._run_seconds = 0.0
         self._busy_sessions: set[str] = set()
         # Per-session "turn finished" signals. The dispatcher used to busy-poll
         # (pop → busy → re-push → sleep 50ms), spamming 2 WS frames per cycle
@@ -135,10 +141,10 @@ class ParallelTurnScheduler:
     def has_capacity(self) -> bool:
         """True when another turn could start right now (non-blocking)."""
         self.reap()
-        return len(self._busy_sessions) < self.max_parallel
+        return len(self._busy_sessions) + len(self._reserved) < self.max_parallel
 
     def _signal_idle(self, sid: str) -> None:
-        evt = self._idle_events.get(sid)
+        evt = self._idle_events.pop(sid, None)
         if evt is not None:
             evt.set()
 
@@ -155,24 +161,30 @@ class ParallelTurnScheduler:
 
     def is_session_busy(self, sid: str) -> bool:
         t = self._tasks.get(sid)
-        return t is not None and not t.done()
+        return sid in self._reserved or (t is not None and not t.done())
 
     def reap(self) -> list[str]:
         """Remove finished tasks; return finished session ids."""
-        done: list[str] = []
-        for sid, task in list(self._tasks.items()):
-            if task.done():
-                done.append(sid)
-                self._tasks.pop(sid, None)
-                self._busy_sessions.discard(sid)
-                self._sem.release()
-                self._signal_idle(sid)
-                exc = task.exception() if not task.cancelled() else None
-                if exc:
-                    logger.error("[ParallelTurnScheduler] turn failed sid=%s: %s", sid, exc, exc_info=exc)
-        if done:
-            self._notify_free()
+        done = [sid for sid, task in self._tasks.items() if task.done()]
+        for sid in done:
+            self.finish(sid)
         return done
+
+    def metrics(self) -> dict[str, int | float]:
+        """Aggregate counters only. A completed session leaves no per-ID history."""
+        return {
+            "busy": self.busy_count,
+            "reserved": len(self._reserved),
+            "peak_busy": self._peak_busy,
+            "started": self._started,
+            "completed": self._completed,
+            "failed": self._failed,
+            "cancelled": self._cancelled,
+            "timeouts": self._timeouts,
+            "conflicts": self._conflicts,
+            "wait_ms": round(1000 * self._wait_seconds, 2),
+            "run_ms": round(1000 * self._run_seconds, 2),
+        }
 
     async def wait_session_free(self, sid: str, timeout: float = 5.0) -> bool:
         """Wait until *sid* is no longer running a turn.
@@ -185,8 +197,6 @@ class ParallelTurnScheduler:
         while True:
             self.reap()
             if not self.is_session_busy(sid):
-                evt = self._idle_event(sid)
-                evt.clear()
                 return True
             evt = self._idle_event(sid)
             evt.clear()
@@ -204,39 +214,61 @@ class ParallelTurnScheduler:
         Returns False if *sid* is already busy, or if *timeout* elapses while
         waiting for a free slot (so the dispatcher is never permanently stalled).
         """
-        while True:
-            self.reap()
-            if self.is_session_busy(sid):
-                return False
-            try:
-                if timeout is None:
-                    await self._sem.acquire()
-                else:
-                    await asyncio.wait_for(self._sem.acquire(), timeout=timeout)
-            except asyncio.TimeoutError:
-                return False
-            self.reap()
-            if self.is_session_busy(sid):
-                self._sem.release()
-                return False
-            return True
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        self.reap()
+        if self.is_session_busy(sid):
+            self._conflicts += 1
+            return False
+        try:
+            async with asyncio.timeout(timeout):
+                await self._sem.acquire()
+        except TimeoutError:
+            self._timeouts += 1
+            return False
+        finally:
+            self._wait_seconds += loop.time() - started
+        self.reap()
+        if self.is_session_busy(sid):
+            self._sem.release()
+            self._conflicts += 1
+            return False
+        self._reserved.add(sid)
+        return True
 
     def start(self, sid: str, coro) -> asyncio.Task:
+        if sid not in self._reserved:
+            if asyncio.iscoroutine(coro):
+                coro.close()
+            raise RuntimeError("acquire_slot must succeed before starting a turn")
+        loop = asyncio.get_running_loop()
+        started = loop.time()
+        try:
+            task = loop.create_task(coro, name=f"session-turn:{sid}")
+        except BaseException:
+            self.finish(sid)
+            raise
+        self._reserved.remove(sid)
         self._busy_sessions.add(sid)
-
-        async def _wrapped():
-            try:
-                return await coro
-            finally:
-                self._busy_sessions.discard(sid)
-                # Natural completion path — finish()/reap() are not guaranteed
-                # to run for a turn that just returns, and wait_session_free
-                # must not linger until its timeout in that case.
-                self._signal_idle(sid)
-                self._notify_free()
-
-        task = asyncio.create_task(_wrapped(), name=f"session-turn:{sid}")
         self._tasks[sid] = task
+        self._started += 1
+        self._peak_busy = max(self._peak_busy, self.busy_count)
+
+        def on_done(finished: asyncio.Task) -> None:
+            # Called even when cancelled before the coroutine gets its first tick.
+            # A previous owner must never release the next turn's slot.
+            self.finish(sid, owner=finished)
+            self._run_seconds += loop.time() - started
+            self._completed += 1
+            if finished.cancelled():
+                self._cancelled += 1
+            elif exc := finished.exception():
+                self._failed += 1
+                logger.error("[ParallelTurnScheduler] turn failed sid=%s: %s", sid, exc, exc_info=exc)
+            if self._completed % 100 == 0:
+                logger.info("[ParallelTurnScheduler] metrics %s", self.metrics())
+
+        task.add_done_callback(on_done)
         return task
 
     def request_stop_session(self, sid: str) -> None:
@@ -244,29 +276,15 @@ class ParallelTurnScheduler:
         if task and not task.done():
             task.cancel()
 
-    def finish(self, sid: str) -> None:
-        """Drop one session's turn marker immediately.
-
-        The dispatcher also reaps finished tasks on its ~5s idle loop, but the
-        runner's turn-completion path emits ``busy_sessions`` *before* the task
-        wrapper has a chance to ``discard`` — so the UI would otherwise keep
-        showing the composer as busy until the next reap tick (seconds of
-        perceived lag after the reply already rendered). Called by the runner
-        before broadcasting the final busy_sessions set.
-
-        Idempotent: ``_release_busy_state`` and the turn ``finally`` may both
-        call this; only the first call releases the parallel slot.
-        """
-        had_slot = sid in self._tasks or sid in self._busy_sessions
-        self._busy_sessions.discard(sid)
-        self._tasks.pop(sid, None)
-        if not had_slot:
+    def finish(self, sid: str, *, owner: asyncio.Task | None = None) -> None:
+        """Release a slot once, including an abandoned pre-start reservation."""
+        if owner is not None and self._tasks.get(sid) is not owner:
             return
-        try:
-            self._sem.release()
-        except ValueError:
-            pass
-        # Wake anything waiting in wait_session_free (dispatcher re-push path)
-        # and the dispatcher's own idle wait, which is now the only waiter.
+        if sid not in self._tasks and sid not in self._reserved:
+            return
+        self._tasks.pop(sid, None)
+        self._busy_sessions.discard(sid)
+        self._reserved.discard(sid)
+        self._sem.release()
         self._signal_idle(sid)
         self._notify_free()

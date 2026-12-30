@@ -11,12 +11,11 @@ import pytest
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
-pytestmark = pytest.mark.asyncio
-
 from opensquad.parser import ResponseParser
 from opensquad.registry import ToolRegistry
 
 
+@pytest.mark.asyncio
 async def test_full_xml_workflow():
     """测试完整的 XML 工具调用工作流"""
 
@@ -59,6 +58,7 @@ async def test_full_xml_workflow():
     print("=" * 50)
 
 
+@pytest.mark.asyncio
 async def test_legacy_json_workflow():
     """测试向后兼容：旧 JSON 格式仍然能正常工作"""
 

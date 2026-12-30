@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 PlanStatus = Literal["pending", "running", "done", "failed"]
 
@@ -72,7 +72,7 @@ def parse_plan_content(content: Any) -> list[PlanStep]:
             if isinstance(item, dict):
                 text = _clean_step(str(item.get("content") or item.get("text") or item.get("step") or item))
                 st = str(item.get("status") or "pending").lower()
-                status: PlanStatus = st if st in ("pending", "running", "done", "failed") else "pending"
+                status = cast(PlanStatus, st) if st in ("pending", "running", "done", "failed") else "pending"
                 if text:
                     out.append(PlanStep(content=text, status=status))
         return out
@@ -134,6 +134,7 @@ def markup_from_plan_payload(payload: Any) -> list[str] | None:
     """Build Todos markup from a WS plan event payload ({id, text} or raw string)."""
     if payload is None:
         return None
+    content: Any
     if isinstance(payload, str):
         content = payload
     elif isinstance(payload, dict):

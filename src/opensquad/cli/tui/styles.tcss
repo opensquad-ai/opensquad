@@ -79,7 +79,7 @@ Screen > .screen--selection {
     height: auto;
     min-height: 7;
     background: $background;
-    padding: 0 2 0 2;
+    padding: 0 2;
 }
 
 /* OpenCode-style command palette above the input */
@@ -130,6 +130,12 @@ Screen > .screen--selection {
 
 #chat-input {
     width: 1fr;
+    height: auto;
+    min-height: 1;
+    max-height: 6;
+    scrollbar-size: 1 0;
+    overflow-x: hidden;
+    overflow-y: auto;
     background: $surface;
     border: none;
     padding: 0 1;
@@ -180,9 +186,39 @@ Screen > .screen--selection {
     padding: 0 1;
 }
 
-Footer {
+#shortcut-bar {
+    height: 1;
+    width: 100%;
+    padding: 0 1;
     background: $panel;
-    color: $text-muted;
+    color: $foreground;
+    text-overflow: ellipsis;
+    overflow: hidden;
+}
+
+Screen.compact-chat #prompt-dock {
+    min-height: 6;
+    padding: 0 1;
+}
+
+Screen.compact-chat #chat-input {
+    max-height: 3;
+}
+
+Screen.compact-chat #footer-path {
+    display: none;
+}
+
+Screen.compact-chat #live-think.streaming {
+    height: 2;
+    min-height: 2;
+    max-height: 2;
+    padding: 0 1;
+}
+
+Screen.compact-chat #slash-menu {
+    max-height: 40vh;
+    margin: 0;
 }
 
 .msg-user {

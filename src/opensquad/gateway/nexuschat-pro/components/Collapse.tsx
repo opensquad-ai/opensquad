@@ -32,13 +32,13 @@ export const cx = (...parts: Array<string | false | null | undefined>): string =
   parts.filter(Boolean).join(' ');
 
 /**
- * Timestamp of the most recent fold open/close (0 = none since load). Follow
+ * Timestamp of the most recent fold open/close (no animation before the first toggle). Follow
  * effects (ChatTimeline / WorkflowContainer stick-to-bottom) consult
  * {@link isFoldAnimating} so a USER-initiated expand does not get yanked to
  * the container bottom just because the column grew — that auto-follow is for
  * appended stream content, not for layout the user just changed themselves.
  */
-let lastFoldToggleAt = 0;
+let lastFoldToggleAt = Number.NEGATIVE_INFINITY;
 
 export function isFoldAnimating(): boolean {
   return performance.now() - lastFoldToggleAt < 350;

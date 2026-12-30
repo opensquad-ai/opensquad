@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   ALWAYS_RENDER_TAIL,
+  LONG_SESSION_WINDOW,
+  nextTimelineRange,
   DEFAULT_ESTIMATE,
   WINDOW_AFTER,
   expandTimelineRange,
@@ -65,5 +67,30 @@ describe('isTimelineIndexVirtualizedAway', () => {
     expect(isTimelineIndexVirtualizedAway(5, count, range)).toBe(true);
     expect(isTimelineIndexVirtualizedAway(15, count, range)).toBe(false);
     expect(isTimelineIndexVirtualizedAway(99, count, range)).toBe(false);
+  });
+});
+
+describe('long session window', () => {
+  it('tracks fast jumps and bounds the number of mounted rows throughout a long scroll', () => {
+    const count = 10_000;
+    let prev = tailTimelineRange(count);
+    for (const step of [19, 1600, 360, 5000, 7500, ...Array.from({ length: 500 }, (_, i) => 19 * i)]) {
+      const visStart = step;
+      const visEnd = step + 34;
+      prev = nextTimelineRange({ count, prev, scrolling: true, unpin: true, visStart, visEnd });
+      const layout = layoutTimelineWindow(count, prev);
+      expect(prev.start).toBeLessThanOrEqual(visStart);
+      expect(prev.end).toBeGreaterThanOrEqual(visEnd);
+      const mounted = layout.midEnd - layout.midStart + 1 + count - layout.tailStart;
+      expect(mounted).toBeLessThanOrEqual(LONG_SESSION_WINDOW + ALWAYS_RENDER_TAIL);
+    }
+  });
+
+  it('reuses an overlapping range and releases it on return to the live tail', () => {
+    const prev = { start: 100, end: 220 };
+    const opts = { count: 400, prev, scrolling: false, unpin: true, visStart: 120, visEnd: 170 };
+    expect(nextTimelineRange(opts)).toBe(prev);
+    expect(nextTimelineRange({ ...opts, unpin: false })).toEqual(tailTimelineRange(400));
+    expect(nextTimelineRange({ ...opts, count: 120, scrolling: true })).toEqual({ start: 0, end: 119 });
   });
 });

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "opensquad"
-version = "0.9.0"
+version = "0.9.1.dev0"
 description = "OpenSquad - Local-first Multi-Agent Collaboration Framework"
 readme = "README.md"
 license = "MIT"
@@ -150,6 +150,7 @@ exclude = [
 [tool.setuptools.package-data]
 opensquad = [
     "py.typed",
+    "cli/tui/styles.tcss",
     "gateway/config.json",
     "gateway/nexuschat-pro/dist/**/*",
     "gateway/plugin_registry/*.json",
@@ -375,6 +376,7 @@ line-ending = "auto"
 # ── Mypy type checking (progressive strictness) ──────────
 [tool.mypy]
 python_version = "3.11"
+exclude = ['(^|/)src/opensquad/gateway/nexuschat-pro/resources(/|$)']
 warn_unused_ignores = true
 ignore_missing_imports = true
 strict = false

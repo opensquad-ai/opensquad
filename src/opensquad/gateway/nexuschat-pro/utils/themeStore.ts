@@ -330,7 +330,7 @@ export function applyThemePrefs(prefs?: ThemePrefs): ThemePrefs {
     '--font-chat',
     next.serif
       ? '"Source Serif 4", "Noto Serif SC", Georgia, "Times New Roman", serif'
-      : '"DM Sans", "Noto Sans SC", system-ui, sans-serif',
+      : 'var(--font-ui)',
   );
 
   // Keep document chrome in sync (Tailwind bg-bgLight + body fallback)

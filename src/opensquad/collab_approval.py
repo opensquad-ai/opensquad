@@ -165,7 +165,10 @@ def normalize_step(step: str) -> str:
     s = (step or "").strip()
     if not s:
         return "下一步"
-    return STEP_ALIASES.get(s, STEP_ALIASES.get(s.lower(), s))
+    # A model may put the card title in the step field, e.g. “确定需求：核对订单”.
+    # A free-form step must not accidentally unlock a gate by substring matching.
+    prefix = re.split(r"[：:]", s, maxsplit=1)[0].strip().lower()
+    return STEP_ALIASES.get(prefix, s)
 
 
 def normalize_kind(kind: str) -> str:

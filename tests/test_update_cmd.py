@@ -87,6 +87,7 @@ def test_source_install_is_told_the_truth(monkeypatch, capsys):
     assert "OpenSquad-0.8.46-win-x64-Setup.exe" in out
     assert "https://dl.example/" in out
     assert "pip install --upgrade opensquad" in out
+    assert "uv tool upgrade opensquad" in out
     assert "0.1.1 placeholder" not in out, "the stale 'PyPI is a placeholder' warning is back"
     assert "Try upgrading manually" not in out
 

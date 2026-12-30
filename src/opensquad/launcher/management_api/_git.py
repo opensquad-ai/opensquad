@@ -49,12 +49,9 @@ class GitMixin:
     def _git_root(self, name: str, root_override: str = ""):
         """Resolve the workspace root, or a stop signal.
 
-        ``_agent_fs_root`` **writes its own 4xx** and returns ``(None, None)``
-        when it cannot resolve a root; ``_require_auth_and_call`` then throws
-        away whatever the handler returns. So the failure here is indistinguishable
-        from success by ``err``, and the only safe move is to stop without
-        sending: a second ``_send_json`` would append a body to a response that
-        was already written.
+        The agent helper writes its own 4xx. Propagate its error marker and
+        keep the root check for legacy handlers that return (None, None).
+        Never append a second body to an already written response.
         """
         root, err = self._agent_fs_root(name, root_override)
         if err is not None:

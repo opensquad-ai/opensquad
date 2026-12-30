@@ -42,43 +42,20 @@ export const UiModeSwitch: React.FC<UiModeSwitchProps> = ({
 }) => {
   const { t } = useTranslation();
   return (
-    <div className="flex min-w-0 flex-1 items-center gap-1.5">
-      <div
-        className="flex min-w-0 flex-1 items-center rounded-xl bg-black/[0.055] p-[3px] dark:bg-white/[0.08]"
-        role="tablist"
-        aria-label={t('aiChat.uiModeLabel')}
-      >
-        {MODES.map((m) => (
-          <button
-            key={m.id}
-            type="button"
-            role="tab"
+    <div className="os-mode-strip">
+      <div role="tablist" className="flex min-w-0 flex-1 gap-0.5" aria-label={t('aiChat.uiModeLabel')}>
+        {MODES.map(m => (
+          <button key={m.id} type="button" role="tab"
             aria-selected={!chatUi && uiMode === m.id}
-            onClick={() => onUiModeChange?.(m.id)}
-            title={t(m.hintKey)}
-            className={`flex min-w-0 flex-1 items-center justify-center gap-1 rounded-[9px] px-1.5 py-[5px] text-[11px] font-medium transition-all duration-150 ${
-              !chatUi && uiMode === m.id
-                ? 'bg-white text-textMain shadow-[0_1px_2px_rgba(0,0,0,0.08)] dark:bg-panel dark:shadow-[0_1px_2px_rgba(0,0,0,0.35)]'
-                : 'text-textMuted hover:text-textMain'
-            }`}
-          >
-            {!chatUi && uiMode === m.id ? m.icon : null}
+            onClick={() => onUiModeChange?.(m.id)} title={t(m.hintKey)}>
+            {m.icon}
             <span className="truncate">{t(m.labelKey)}</span>
           </button>
         ))}
       </div>
-      <button
-        type="button"
-        aria-pressed={chatUi}
-        onClick={() => onChatUiChange?.(!chatUi)}
-        title={t('aiChat.uiModeChatHint')}
-        className={`flex shrink-0 items-center justify-center gap-1 rounded-xl px-2 py-[6px] text-[11px] font-medium transition-colors ${
-          chatUi
-            ? 'bg-primary/15 text-primary'
-            : 'bg-black/[0.055] text-textMuted hover:text-textMain dark:bg-white/[0.08]'
-        }`}
-      >
-        {chatUi ? <MessageCircle size={13} strokeWidth={1.75} className="shrink-0" /> : null}
+      <button type="button" aria-pressed={chatUi} onClick={() => onChatUiChange?.(!chatUi)}
+        title={t('aiChat.uiModeChatHint')}>
+        <MessageCircle size={14} strokeWidth={1.75} className="shrink-0" />
         <span>{t('aiChat.uiModeChat')}</span>
       </button>
     </div>

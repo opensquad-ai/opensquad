@@ -1,3 +1,4 @@
+import { useGroupHistoryWindow } from '../hooks/useGroupHistoryWindow';
 import React, { useEffect, useRef, useState, useLayoutEffect, useCallback, useMemo, useImperativeHandle } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
@@ -40,6 +41,9 @@ import { claimRestore, recallScroll, releaseRestore, rememberScroll } from '../u
 // 全局消息位置记忆缓存：groupId -> { messageId, scrollTop }
 // 使用模块级变量，确保组件重新挂载后缓存仍然有效
 const globalScrollPositionCache: Record<string, { messageId: string; scrollTop: number }> = {};
+
+/** Attachment kinds that render as their own bubble-less surface (no voice). */
+const ATTACHMENT_ONLY_KINDS = new Set(['image', 'video', 'file', 'folder']);
 
 // 辅助函数：递归遍历文件夹
 const traverseFileTree = (item: any, path = ""): Promise<{file: File, path: string}[]> => {
@@ -90,7 +94,7 @@ interface ChatWindowProps {
   onPermanentDelete: (msgId: string) => void;
   onEditMessage: (msgId: string, newContent: string) => void;
   onPinMessage: (msgId: string) => void;
-  onPrependMessages: (groupId: string, beforeTimestamp: number) => Promise<number>;
+  onPrependMessages: (groupId: string, anchorId: string) => Promise<number>;
   onConsumeMention: (groupId: string) => void;
   toggleRightPanel: () => void;
   /** Mobile: open group settings (RightPanel). Used by left-swipe gesture. */
@@ -99,8 +103,7 @@ interface ChatWindowProps {
   onBack: () => void;
   shouldJumpToMention?: boolean;
   // Bidirectional lazy loading props
-  onReplaceMessages: (groupId: string, messages: Message[]) => void;
-  onLoadMessagesAround: (groupId: string, messageId: string, timestamp: string) => Promise<void>;
+  onReplaceMessages: (groupId: string, messages: Message[], afterId?: string) => void;
   // True when the active group's messages are being loaded for the first time
   // (i.e. cache miss — never visited or never prefetched on hover). Drives the
   // skeleton placeholder in the messages area so the user sees "loading"
@@ -343,6 +346,16 @@ const MessageRowImpl: React.FC<MessageRowProps> = ({
     interactiveCollabTask ||
     interactiveWindowCard
   );
+  // 纯附件消息（图片 / 视频 / 文件 / 文件夹）：附件本身就是气泡 —— 不再套底色、
+  // 边框、内边距、阴影（微信/QQ 的样子）。语音除外：它有自己的一套形状。
+  // 只要还有文字、引用，就仍然要气泡来承载。按附件类型判定而不是 msg.type：
+  // 视频曾经以 FILE 类型发出，历史消息也要同样处理。
+  const attachmentOnlyBubble =
+    !msg.isDeleted &&
+    !msg.replyToId &&
+    !!msg.attachments?.length &&
+    !(msg.content || '').trim() &&
+    msg.attachments.every((a) => ATTACHMENT_ONLY_KINDS.has(a.type));
 
   return (
     <div
@@ -428,6 +441,8 @@ const MessageRowImpl: React.FC<MessageRowProps> = ({
             className={
               isInteractiveCard
                 ? 'relative text-sm leading-relaxed text-textMain break-all overflow-visible max-w-full'
+                : attachmentOnlyBubble
+                ? 'relative max-w-full'
                 : `relative px-3 md:px-4 py-2 md:py-2.5 shadow-sm text-sm leading-relaxed text-textMain break-all overflow-hidden max-w-full ${
                     isSelf
                       ? 'bg-chatBubbleSelf rounded-2xl rounded-tr-sm border border-border'
@@ -664,7 +679,7 @@ const MessageRowImpl: React.FC<MessageRowProps> = ({
                 };
 
                 return (
-                  <div key={att.id} className="mt-1">
+                  <div key={att.id} className={attachmentOnlyBubble ? '' : 'mt-1'}>
                     {att.type === 'image' ? (
                       // No hover chrome of its own: the row's `group` is an
                       // ancestor, so a `group-hover:` overlay here would light
@@ -704,15 +719,24 @@ const MessageRowImpl: React.FC<MessageRowProps> = ({
                           // that is pure downside. `async` decodes off-thread and
                           // costs at most one frame of paint delay.
                           decoding="async"
-                          className="max-w-full rounded-lg max-h-80 object-cover"
+                          className={`block max-w-full max-h-80 object-cover ${
+                            attachmentOnlyBubble ? 'rounded-xl' : 'rounded-lg'
+                          }`}
                         />
                       </div>
                     ) : att.type === 'voice' ? (
                       <VoicePlayer url={fullUrl} duration={att.duration || 0} />
                     ) : att.type === 'video' ? (
-                      <div className="rounded-lg overflow-hidden max-w-xs">
-                        <video src={fullUrl} controls className="max-w-full max-h-72 rounded-lg" preload="metadata" />
-                        <div className="flex items-center justify-between px-1 pt-1">
+                      <div className={attachmentOnlyBubble ? 'max-w-full' : 'rounded-lg overflow-hidden max-w-xs'}>
+                        <video
+                          src={fullUrl}
+                          controls
+                          className={`max-w-full max-h-72 ${
+                            attachmentOnlyBubble ? 'rounded-xl' : 'rounded-lg'
+                          }`}
+                          preload="metadata"
+                        />
+                        <div className={`flex items-center justify-between pt-1 ${attachmentOnlyBubble ? 'px-0.5' : 'px-1'}`}>
                           <span className="text-xs text-textMuted truncate max-w-[150px]">{att.name}</span>
                           <button
                             onClick={handleDownload}
@@ -724,7 +748,7 @@ const MessageRowImpl: React.FC<MessageRowProps> = ({
                         </div>
                       </div>
                     ) : (
-                      <div className="flex items-center gap-3 p-3 bg-bgLight border border-border rounded-lg">
+                      <div className="flex items-center gap-3 p-3 bg-bgLight rounded-xl">
                         {att.type === 'folder' ? (
                           <Folder className="text-primary" />
                         ) : (
@@ -748,7 +772,7 @@ const MessageRowImpl: React.FC<MessageRowProps> = ({
               })}
 
             {/* Status/Pin Indicators */}
-            <div className="flex justify-end gap-1 mt-1">
+            <div className={`flex justify-end gap-1 mt-1 ${attachmentOnlyBubble ? 'pr-0.5' : ''}`}>
               {msg.isPinned && <Pin size={10} className="text-yellow-500" />}
 
               {/* 消息发送状态指示 */}
@@ -1017,7 +1041,7 @@ const ChatComposerHost = React.memo(React.forwardRef<ChatComposerApi, ChatCompos
 ChatComposerHost.displayName = 'ChatComposerHost';
 
 export const ChatWindow: React.FC<ChatWindowProps> = ({
-  group, groups, messages, users, currentUser, onSendMessage, onDeleteMessage, onUndoRecall, onPermanentDelete, onEditMessage, onPinMessage, onPrependMessages, onConsumeMention, toggleRightPanel, onOpenGroupSettings, filter, onBack, shouldJumpToMention, onReplaceMessages, onLoadMessagesAround, isMessagesLoading
+  group, groups, messages, users, currentUser, onSendMessage, onDeleteMessage, onUndoRecall, onPermanentDelete, onEditMessage, onPinMessage, onPrependMessages, onConsumeMention, toggleRightPanel, onOpenGroupSettings, filter, onBack, shouldJumpToMention, onReplaceMessages, isMessagesLoading
 }) => {
   const { t } = useTranslation();
   // Composer draft lives inside ChatComposerHost (see above) so keystrokes do
@@ -1049,9 +1073,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   // Bidirectional lazy loading state
   const [pinnedMessages, setPinnedMessages] = useState<Message[]>([]);
-  const [hasMoreFuture, setHasMoreFuture] = useState(true);
-  const [isLoadingFuture, setIsLoadingFuture] = useState(false);
-  const [jumpTargetMessage, setJumpTargetMessage] = useState<string | null>(null);
 
   // Auto-loading state for jump to message
   const [isAutoLoadingForJump, setIsAutoLoadingForJump] = useState(false);
@@ -1291,6 +1312,17 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  // The scroll container as state, so the "stay at the bottom" observer can
+  // re-bind when the real list replaces the skeleton (both use the same ref).
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+  const setScrollContainer = useCallback((el: HTMLDivElement | null) => {
+    scrollContainerRef.current = el;
+    setScrollEl(el);
+  }, []);
+  /** True while the operator wants the newest message in view. */
+  const stickToBottomRef = useRef(false);
+  /** Last observed scrollTop, to tell a manual upward flick from our own scroll. */
+  const prevScrollTopRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
   const imageInputRef = useRef<HTMLInputElement>(null);
@@ -1384,7 +1416,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     setTouchDist(null);
     setShowLoadedToast(false);
     setLoadedCount(0);
-    setIsLoadingFuture(false);
     setIsAutoLoadingForJump(false);
     setIsLoadingHistory(false);
     // Release the object URLs of anything staged for the group we just left.
@@ -1500,134 +1531,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     }
   };
 
-  // Load messages centered around a target timestamp (bidirectional loading)
-  const loadMessagesAround = async (targetId: string, targetTimestamp: number) => {
-    isRestoringPositionRef.current = true;
-    setJumpTargetMessage(targetId);
-
-    try {
-      const timestamp = new Date(targetTimestamp).toISOString();
-      const messagesAround = await messageAPI.getMessagesAround(
-        group.id,
-        timestamp,
-        20, // before limit
-        20  // after limit
-      );
-
-      // Convert API response to Message format
-      const formattedMessages: Message[] = messagesAround.map(m => ({
-        id: m.id,
-        senderId: m.sender_id,
-        content: m.content,
-        timestamp: parseTimestampMs(m.timestamp),
-        type: m.type as MessageType,
-        attachments: m.attachments?.map(a => ({
-          id: a.id,
-          name: a.name,
-          size: a.size,
-          url: a.url,
-          type: a.type as 'image' | 'video' | 'file' | 'folder'
-        })),
-        replyToId: m.reply_to_id,
-        isPinned: m.is_pinned,
-        isEdited: m.is_edited,
-        mentions: m.mentions
-      }));
-
-      // Replace the entire message list via parent callback
-      onReplaceMessages(group.id, formattedMessages);
-
-      // Update hasMoreFuture based on whether we got future messages
-      const targetIndex = formattedMessages.findIndex(m => m.id === targetId);
-      setHasMoreFuture(targetIndex === -1 || formattedMessages.length - targetIndex - 1 >= 20);
-
-    } catch (error) {
-      console.error('Failed to load messages around target:', error);
-    } finally {
-      setTimeout(() => {
-        isRestoringPositionRef.current = false;
-      }, 300);
-    }
-  };
-
-  // Load more recent messages (downward scrolling)
-  const loadMoreFutureMessages = async () => {
-    if (isLoadingFuture || !hasMoreFuture || messages.length === 0) return;
-
-    setIsLoadingFuture(true);
-
-    try {
-      // Get the latest message timestamp
-      const latestMsg = messages[messages.length - 1];
-      const after = new Date(latestMsg.timestamp + 1).toISOString();
-
-      // Load messages after the latest one
-      const futureMessages = await messageAPI.getMessages(group.id, undefined, 20);
-
-      if (futureMessages.length === 0) {
-        setHasMoreFuture(false);
-        return;
-      }
-
-      // Filter out messages we already have
-      const existingIds = new Set(messages.map(m => m.id));
-      const newMessages = futureMessages.filter(m => !existingIds.has(m.id));
-
-      if (newMessages.length === 0) {
-        setHasMoreFuture(false);
-        return;
-      }
-
-      // Format and append new messages
-      const formattedMessages: Message[] = newMessages.map(m => ({
-        id: m.id,
-        senderId: m.sender_id,
-        content: m.content,
-        timestamp: parseTimestampMs(m.timestamp),
-        type: m.type as MessageType,
-        attachments: m.attachments?.map(a => ({
-          id: a.id,
-          name: a.name,
-          size: a.size,
-          url: a.url,
-          type: a.type as 'image' | 'video' | 'file' | 'folder'
-        })),
-        replyToId: m.reply_to_id,
-        isPinned: m.is_pinned,
-        isEdited: m.is_edited,
-        mentions: m.mentions
-      }));
-
-      // Merge and sort
-      const mergedMessages = [...messages, ...formattedMessages];
-      mergedMessages.sort((a, b) => a.timestamp - b.timestamp);
-
-      onReplaceMessages(group.id, mergedMessages);
-
-      // If we got fewer than 20 messages, there are no more future messages
-      if (newMessages.length < 20) {
-        setHasMoreFuture(false);
-      }
-    } catch (error) {
-      console.error('Failed to load future messages:', error);
-    } finally {
-      setIsLoadingFuture(false);
-    }
-  };
-
-  // Handle scrolling down to load more recent messages
-  const handleScrollDown = async () => {
-    if (isLoadingFuture || !hasMoreFuture) return;
-
-    const container = scrollContainerRef.current;
-    if (!container) return;
-
-    // If within 100px of bottom
-    const distanceFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
-    if (distanceFromBottom < 100) {
-      await loadMoreFutureMessages();
-    }
-  };
+  const { loadMessagesAround, loadMoreFutureMessages, hasMoreFuture, isLoadingFuture } =
+    useGroupHistoryWindow(group.id, messages, onReplaceMessages, isRestoringPositionRef);
 
   // 恢复滚动位置
   const restoreScrollPosition = async () => {
@@ -1713,9 +1618,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     hasRestoredPositionRef.current = false;
     previousFirstMessageIdRef.current = null;
     previousScrollHeightRef.current = 0;
-    // Reset bidirectional loading state
-    setHasMoreFuture(true);
-    setJumpTargetMessage(null);
+    isLoadingHistoryRef.current = false;
 
     // Cancel any leftover restore-complete timer from a prior group.
     if (restoringPositionTimeoutRef.current) {
@@ -2010,10 +1913,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       setIsLoadingHistory(true);
       try {
         // 获取当前最早的消息时间
-        const earliestMsg = messages[0];
-        if (earliestMsg && earliestMsg.timestamp > targetTimestamp) {
+        const earliestMsg = messagesRef.current[0];
+        if (earliestMsg && earliestMsg.timestamp >= targetTimestamp) {
           // 目标消息比当前最早消息还早，需要加载更多
-          await onPrependMessages(group.id, earliestMsg.timestamp);
+          const added = await onPrependMessages(group.id, earliestMsg.id);
+          if (currentGroupIdRef.current !== group.id) return;
+          if (!added) break;
+          await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
           attempts++;
         } else {
           // 已经加载到目标时间范围，但未找到消息
@@ -2207,8 +2113,52 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   }, []);
 
   const scrollToBottom = useCallback(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    // Scroll the container to its full height. `messagesEndRef.scrollIntoView()`
+    // defaults to `block: 'start'`, which aligns the end marker with the TOP of
+    // the viewport — the last screenful then ends up above the fold and the
+    // button lands one screen short of the bottom (reported 2026-10-31).
+    // The agent-side ChatScrollHud already scrolls the container this way.
+    const container = scrollContainerRef.current;
+    if (container) {
+      stickToBottomRef.current = true;
+      container.scrollTo({ top: container.scrollHeight, behavior: 'smooth' });
+      return;
+    }
+    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
   }, []);
+
+  /**
+   * Keep the newest message in view while the operator wants it there.
+   *
+   * The list grows WHILE it scrolls: a lazy image lands and pushes everything
+   * below it down, a history page is prepended. A single scroll to the bottom
+   * therefore lands on the bottom as it was a moment ago, and the button stops
+   * one screen short (reported 2026-10-31: 「一键向下只能向下一部分，不能到底」
+   * — measured 1102px of content appearing between the click and the end of
+   * the smooth scroll). Watching the content height and re-pinning keeps the
+   * promise the button makes.
+   */
+  useEffect(() => {
+    const container = scrollEl;
+    if (!container) return;
+    const content = container.firstElementChild as HTMLElement | null;
+    const target = content ?? container;
+    let raf = 0;
+    const observer = new ResizeObserver(() => {
+      if (!stickToBottomRef.current) return;
+      cancelAnimationFrame(raf);
+      raf = requestAnimationFrame(() => {
+        const el = scrollContainerRef.current;
+        if (!el || !stickToBottomRef.current) return;
+        el.scrollTo({ top: el.scrollHeight, behavior: 'auto' });
+      });
+    });
+    observer.observe(target);
+    return () => {
+      cancelAnimationFrame(raf);
+      observer.disconnect();
+    };
+  }, [scrollEl]);
 
   const handleScroll = async () => {
     if (!scrollContainerRef.current || messages.length === 0) {
@@ -2219,6 +2169,20 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
     const scrollTop = container.scrollTop;
     const scrollHeight = container.scrollHeight;
     const clientHeight = container.clientHeight;
+
+    // Stick-to-bottom is an intent, not a position: the list keeps growing
+    // while it scrolls (lazy images, a history page landing), so a single
+    // scroll to the bottom lands on the OLD bottom. Keep following until the
+    // operator scrolls up on their own — that upward move is the only signal
+    // that they want to read something else.
+    const moved = scrollTop - prevScrollTopRef.current;
+    prevScrollTopRef.current = scrollTop;
+    const distanceToBottom = scrollHeight - scrollTop - clientHeight;
+    if (moved < -8) {
+      stickToBottomRef.current = false;
+    } else if (distanceToBottom <= 4) {
+      stickToBottomRef.current = true;
+    }
 
     // 更新顶/底按钮可见性 — 用 rAF 批量更新，避免每次滚动都 re-render
     const newTop = scrollTop > 200;
@@ -2252,21 +2216,19 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
       try {
         // 调用父组件传入的函数加载更多历史消息
-        await onPrependMessages(group.id, messages[0].timestamp);
-
-        // 加载完成后恢复滚动位置（保持在原位置，不要跳到底部）
-        requestAnimationFrame(() => {
-          if (container) {
-            const newScrollHeight = container.scrollHeight;
-            const heightDiff = newScrollHeight - oldScrollHeight;
-            container.scrollTop = heightDiff; // 保持视图位置不变
+        const added = await onPrependMessages(group.id, messages[0].id);
+        if (added) requestAnimationFrame(() => {
+          if (currentGroupIdRef.current === group.id && scrollContainerRef.current === container) {
+            container.scrollTop = scrollTop + container.scrollHeight - oldScrollHeight;
           }
         });
       } catch (error) {
         console.error('Failed to load more messages:', error);
       } finally {
-        isLoadingHistoryRef.current = false;
-        setIsLoadingHistory(false);
+        if (currentGroupIdRef.current === group.id) {
+          isLoadingHistoryRef.current = false;
+          setIsLoadingHistory(false);
+        }
       }
     }
 
@@ -2341,13 +2303,21 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       .map(i => i.attachment)
       .filter((a): a is Attachment => !!a);
 
+    // Everything staged failed to upload: sending now would post an empty
+    // message with no attachments.
+    if (hasStaged && attachments.length === 0) {
+      alert(t('chat.uploadFailed'));
+      return;
+    }
+
     // Determine message type
     let msgType: MessageType;
     if (hasText) {
       msgType = MessageType.TEXT;
     } else {
       const allImages = attachments.every(a => a.type === 'image');
-      msgType = allImages ? MessageType.IMAGE : MessageType.FILE;
+      const allVideos = attachments.length > 0 && attachments.every(a => a.type === 'video');
+      msgType = allVideos ? MessageType.VIDEO : allImages ? MessageType.IMAGE : MessageType.FILE;
     }
 
     onSendMessage(text, msgType, attachments.length > 0 ? attachments : undefined, replyTo?.id);
@@ -2456,18 +2426,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
 
       try {
         const firstMessage = messages[0];
-        console.log('Loading messages before timestamp:', firstMessage.timestamp);
-
-        // Load messages and get count
-        const loadedMessages = await onPrependMessages(group.id, firstMessage.timestamp);
-        console.log('Loaded messages count:', loadedMessages);
-
-        // Restore scroll position
-        requestAnimationFrame(() => {
-          if (container) {
-            const newScrollHeight = container.scrollHeight;
-            const heightDiff = newScrollHeight - oldScrollHeight;
-            container.scrollTop = heightDiff;
+        const loadedMessages = await onPrependMessages(group.id, firstMessage.id);
+        if (currentGroupIdRef.current !== group.id) return;
+        if (loadedMessages) requestAnimationFrame(() => {
+          if (container && scrollContainerRef.current === container && currentGroupIdRef.current === group.id) {
+            container.scrollTop = container.scrollHeight - oldScrollHeight;
           }
         });
 
@@ -2482,8 +2445,10 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       } catch (error) {
         console.error('Failed to load history:', error);
       } finally {
-        isLoadingHistoryRef.current = false;
-        setIsLoadingHistory(false);
+        if (currentGroupIdRef.current === group.id) {
+          isLoadingHistoryRef.current = false;
+          setIsLoadingHistory(false);
+        }
       }
     } else {
       console.log('Not triggering load: pullTriggered=', pullTriggered, 'hasMessages=', messages.length > 0);
@@ -2534,10 +2499,16 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         setStagedItems(prev => prev.map(item =>
           item.id === id ? { ...item, uploading: false, uploadProgress: 100, attachment } : item
         ));
-      } catch {
+      } catch (err) {
+        // 415 (type not allowed) / 413 (too large) used to vanish into a silent
+        // error chip — the user just saw "can't send this video". Say why.
+        const detail = err instanceof Error ? err.message : String(err);
         setStagedItems(prev => prev.map(item =>
           item.id === id ? { ...item, uploading: false, error: true } : item
         ));
+        alert(t('chat.uploadFailedReason', {
+          reason: detail.replace(/^Upload failed:\s*/, '').slice(0, 200),
+        }));
       }
     });
   }, [t]);
@@ -2640,9 +2611,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   // 处理图片选择 - 专门用于快速发送图片
   const handleImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files.length > 0) {
-        const imageFiles = Array.from(e.target.files).filter(f => f.type.startsWith('image/'));
-        if (imageFiles.length > 0) {
-            handleStageFiles(imageFiles);
+        // Phones keep videos in the same gallery: the media picker must pass
+        // them through (this filter used to drop every non-image silently).
+        const mediaFiles = Array.from(e.target.files).filter(
+          f => f.type.startsWith('image/') || f.type.startsWith('video/'),
+        );
+        if (mediaFiles.length > 0) {
+            handleStageFiles(mediaFiles);
         }
         e.target.value = '';
     }
@@ -2776,7 +2751,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
           element.classList.add('animate-flash-highlight');
 
           setTimeout(() => element.classList.remove('animate-flash-highlight'), 2000);
-          setJumpTargetMessage(null);
           return true;
       }
 
@@ -2793,7 +2767,6 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
                   void retryElement.offsetWidth;
                   retryElement.classList.add('animate-flash-highlight');
                   setTimeout(() => retryElement.classList.remove('animate-flash-highlight'), 2000);
-                  setJumpTargetMessage(null);
                   return true;
               }
           }
@@ -3030,7 +3003,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   return (
     <div
         data-testid="chat-window"
-        className="flex-1 flex flex-col h-full relative bg-bgLight w-full min-w-0 md:touch-auto"
+        className="flex-1 flex flex-col h-full relative bg-panel w-full min-w-0 md:rounded-xl md:border md:border-border/70 md:touch-auto"
         style={{
           touchAction: 'pan-y',
           transform: swipeOffset ? `translateX(${swipeOffset}px)` : undefined,
@@ -3143,16 +3116,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         </div>
       )}
 
-
-
-        {/* Header - Mobile Optimized (Floating Style) */}
-        <div className="absolute top-0 left-0 right-0 z-30 pointer-events-none">
-
-        {/* Left: Back Button (Mobile Only) */}
+      <header className="relative flex h-14 shrink-0 items-center gap-2 border-b border-border/70 px-2 md:pl-5 z-30">
         <button
             onClick={onBack}
             data-testid="chat-back"
-            className="md:hidden absolute top-2 left-2 w-10 h-10 flex items-center justify-center text-textMain bg-panel/90 backdrop-blur-sm rounded-full shadow-sm active:scale-95 transition-transform pointer-events-auto relative"
+            aria-label={t('common.back')}
+            className="md:hidden relative shrink-0 w-10 h-10 flex items-center justify-center text-textMain rounded-lg hover:bg-primary/10 active:scale-95 transition-transform"
         >
             <ArrowLeft size={20} />
             {/* Red notification badge for mentions in other groups */}
@@ -3163,25 +3132,31 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             )}
         </button>
 
+        <h2 className="min-w-0 flex-1 truncate text-base font-semibold text-textMain" title={group.name}>
+          {group.name}
+          <span className="ml-2 text-sm font-normal text-textMuted">({group.members.length})</span>
+        </h2>
 
-        {/* Right: Actions */}
-        <div className="absolute top-2 right-2 flex items-center gap-1 pointer-events-auto">
+        <div className="flex shrink-0 items-center gap-1">
             {/* Pinned Messages */}
             {pinnedMessages.length > 0 && (
                 <div className="relative">
                     <button
                         onClick={() => setShowPinnedMessages(!showPinnedMessages)}
-                        className="w-9 h-9 md:w-10 md:h-10 flex items-center justify-center rounded-full bg-panel/90 backdrop-blur-sm shadow-sm hover:bg-yellow-50 text-yellow-600 transition-colors"
+                        aria-label={t('chat.pinnedMessages')}
+                        title={t('chat.pinnedMessages')}
+                        aria-expanded={showPinnedMessages}
+                        className="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-primary/10 text-primary transition-colors"
                     >
                         <Pin size={18} />
-                        <span className="absolute -top-0.5 -right-0.5 w-4 h-4 bg-yellow-500 text-white text-[10px] rounded-full flex items-center justify-center">
+                        <span className="absolute right-0 top-0 min-w-4 h-4 px-1 flex items-center justify-center rounded-full bg-primary text-[10px] text-white">
                             {pinnedMessages.length}
                         </span>
                     </button>
 
                     {/* Pinned Messages Dropdown */}
                     {showPinnedMessages && (
-                        <div className="absolute top-full right-0 mt-2 w-72 md:w-80 bg-panel rounded-xl shadow-xl border border-border overflow-hidden z-50">
+                        <div className="absolute top-full -right-10 mt-2 w-72 max-w-[calc(100vw-2rem)] md:w-80 bg-panel rounded-xl shadow-xl border border-border overflow-hidden z-50">
                             <div className="bg-primary/10 px-4 py-2 border-b border-border flex justify-between items-center">
                                 <span className="text-xs font-bold text-primary">{t('chat.pinnedMessages')}</span>
                                 <button onClick={() => setShowPinnedMessages(false)} className="text-primary hover:bg-primary/10 rounded p-1">
@@ -3271,12 +3246,14 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             {/* Group Info Button */}
             <button
                 onClick={toggleRightPanel}
-                className="w-9 h-9 md:w-10 md:h-10 flex items-center justify-center rounded-full bg-panel/90 backdrop-blur-sm shadow-sm hover:bg-bgLight text-textMain transition-colors"
+                title={t('rightPanel.groupInfo')}
+                aria-label={t('rightPanel.groupInfo')}
+                className="w-10 h-10 flex items-center justify-center rounded-lg hover:bg-primary/10 text-textMuted hover:text-primary transition-colors"
             >
                 <MoreHorizontal size={20} />
             </button>
         </div>
-      </div>
+      </header>
 
       {/* Loading Indicator - Fixed at top */}
       {isLoadingHistory && (
@@ -3353,9 +3330,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         // visited) render the real message list immediately and never see
         // this skeleton, eliminating the "blank panel" flash.
         <div
-          className="flex-1 overflow-y-auto px-2 md:px-4 pt-14 md:pt-16 pb-16 md:pb-24 custom-scrollbar w-full overscroll-contain"
+          className="flex-1 overflow-y-auto px-2 md:px-4 pt-4 md:pt-5 pb-5 md:pb-6 custom-scrollbar w-full overscroll-contain"
           style={{ contain: 'layout style', willChange: 'scroll-position' }}
-          ref={scrollContainerRef}
+          ref={setScrollContainer}
         >
           <div className="min-h-full flex flex-col">
             {/* Spacer to push skeleton to bottom when few rows */}
@@ -3387,9 +3364,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         </div>
       ) : (
       <div
-        className="flex-1 overflow-y-auto px-2 md:px-4 pt-14 md:pt-16 pb-16 md:pb-24 custom-scrollbar w-full overscroll-contain"
+        className="flex-1 overflow-y-auto px-2 md:px-4 pt-4 md:pt-5 pb-5 md:pb-6 custom-scrollbar w-full overscroll-contain"
         style={{ contain: 'layout style', willChange: 'scroll-position' }}
-        ref={scrollContainerRef}
+        ref={setScrollContainer}
         onScroll={handleScroll}
       >
         <div className="min-h-full flex flex-col">
@@ -3471,7 +3448,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
       )}
 
       {/* Input Area - Stick to bottom */}
-      <div className="bg-bgLight z-10 w-full relative shrink-0">
+      <div className="bg-panel border-t border-border/70 md:rounded-b-xl z-10 w-full relative shrink-0 md:px-2 md:pb-1">
         {/* Floating Mention Button */}
         {group.hasUnreadMention && (
           <button
@@ -3614,12 +3591,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             webkitdirectory=""
             directory=""
         />
-        {/* 图片专用输入 - 移动端默认打开图片库 */}
+        {/* 相册输入 - 移动端打开照片与视频；图片走压缩，视频原样上传 */}
         <input
             type="file"
             ref={imageInputRef}
             className="hidden"
-            accept="image/*"
+            accept="image/*,video/*"
             multiple
             onChange={handleImageSelect}
         />

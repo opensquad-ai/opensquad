@@ -314,3 +314,247 @@ def test_the_env_var_keeps_a_suite_headless(monkeypatch):
 
     assert opened["ok"] is True
     assert opened["headed"] is False
+
+
+def test_imported_cookies_reach_the_profile_the_agent_uses(tmp_path, monkeypatch):
+    """The point of the import: the cookies live in the one session both sides drive.
+
+    Written through the context, so this is also the proof that a locked profile is not a
+    blocker — the panel never has to close the browser to hand it cookies.
+    """
+    monkeypatch.setenv("OPENSQUAD_WORKSPACE", str(tmp_path))
+    assert bs.open_session(session_id="cookies", headless=True)["ok"] is True
+    try:
+        result = bs.add_cookies("cookies", [{"name": "sid", "value": "abc", "domain": "example.com", "path": "/"}])
+
+        assert result["ok"] is True, result
+        assert result["added"] == 1, result
+        session = bs._get("cookies")
+        stored = session._call(lambda: session._context.cookies())
+        match = [c for c in stored if c.get("name") == "sid"]
+        assert match and match[0].get("value") == "abc", stored
+
+        # One unusable entry is reported, not fatal: the rest of an export must still land.
+        bad = bs.add_cookies("cookies", [{"value": "no name", "domain": "example.com"}])
+        assert bad["ok"] is True, bad
+        assert bad["added"] == 0
+        assert bad["failed"], "a cookie Chromium refused has to be named"
+    finally:
+        bs.close_session("cookies")
+
+
+def test_user_can_take_over_and_give_the_same_page_back(tmp_path, monkeypatch):
+    """Exercise the real page and action queue, including replay after a lost HTTP reply."""
+    monkeypatch.setenv("OPENSQUAD_WORKSPACE", str(tmp_path))
+    sid = "agent-control"
+    owner = "a" * 32
+    other = "b" * 32
+    assert bs.open_session(session_id=sid, headless=True)["ok"]
+    nav = bs.navigate(sid, _page(tmp_path).as_uri())
+    old_ref = next(e["ref"] for e in nav["elements"] if e["role"] == "textbox")
+    assert bs.panel_control(sid, "take", owner)["control"]["mine"]
+    assert bs.panel_control(sid, "take", other)["code"] == "occupied"
+    hidden = bs.frame(sid)
+    assert hidden["control"]["paused"] and not ({"png", "jpeg", "url", "title"} & hidden.keys())
+    assert bs.snapshot(sid)["code"] == "user_in_control"
+    assert bs.screenshot(sid)["code"] == "user_in_control"
+    assert bs.navigate(sid, "https://example.invalid")["code"] == "user_in_control"
+    assert bs.close_session(sid)["code"] == "user_in_control"
+    assert bs.plugin(sid, {"op": "begin", "reading": True})["code"] == "user_in_control"
+    frame = bs.frame(sid, owner=owner)
+    assert base64.b64decode(frame["jpeg"]).startswith(b"\xff\xd8")
+    assert frame["active_tab"] == nav["active_tab"]
+    session = bs._get(sid)
+
+    def center(selector):
+        return session._call(
+            lambda: session._page.locator(selector).evaluate(
+                "el => {const r=el.getBoundingClientRect(); return {x:r.x+r.width/2, y:r.y+r.height/2}}"
+            )
+        )
+
+    body = {
+        "owner": owner,
+        "sequence": 1,
+        "document_id": frame["document_id"],
+        "frame_id": frame["frame_id"],
+        "events": [
+            {"kind": "click", **center("#box")},
+            {"kind": "text", "text": "用户输入"},
+            {"kind": "key", "key": "End"},
+            {"kind": "click", **center("#go")},
+        ],
+    }
+    assert bs.panel_input(sid, {**body, "owner": other})["code"] == "lost_control"
+    sent = bs.panel_input(sid, body)
+    assert sent["ok"] and sent["frame_id"] != frame["frame_id"]
+    assert bs.panel_input(sid, body)["code"] == "duplicate"
+    resized = bs.panel_input(sid, {**body, "sequence": 2, "events": [{"kind": "resize", "width": 390, "height": 665}]})
+    assert resized["viewport"] == {"width": 390, "height": 665}
+    assert resized["document_id"] != sent["document_id"]
+    assert bs.panel_input(sid, {**body, "sequence": 3})["code"] == "stale_document"
+    assert bs.panel_control(sid, "release", other)["code"] == "lost_control"
+    assert bs.panel_control(sid, "release", owner)["ok"]
+    assert bs.panel_input(sid, {**body, "sequence": 2})["code"] == "lost_control"
+    assert bs.click(sid, selector="#go")["code"] == "refresh_required"
+    fresh = bs.snapshot(sid)
+    assert fresh["text"].count("用户输入") == 1
+    assert fresh["viewport"] == resized["viewport"]
+    assert "Stale" in bs.type_text(sid, "", "oops", ref=old_ref)["error"]
+    assert bs.type_text(sid, "#box", "agent")["ok"]
+    assert "agent" in bs.click(sid, selector="#go")["text"]
+
+
+def test_shared_tabs_follow_popups_and_reject_input_to_the_previous_document(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENSQUAD_WORKSPACE", str(tmp_path))
+    sid = "agent-tabs"
+    owner = "c" * 32
+    assert bs.open_session(session_id=sid, headless=True)["ok"]
+    detail = _page(tmp_path, "details")
+    start = tmp_path / "start.html"
+    start.write_text(f'<title>start</title><a href="{detail.name}" target="_blank">Open</a>', encoding="utf-8")
+    first = bs.navigate(sid, start.as_uri())
+    second = bs.click(sid, ref=first["elements"][0]["ref"])
+    assert second["title"] == "details" and second["tab_count"] == 2
+    assert bs.frame(sid)["active_tab"] == second["active_tab"] != first["active_tab"]
+    lease = bs.plugin(sid, {"op": "begin", "target": True})
+    assert lease["index"] == 1 and lease["target_id"]
+    assert bs.panel_control(sid, "take", owner)["code"] == "busy"
+    assert bs.plugin(sid, {"op": "end", "reservation": lease["reservation"]})["ok"]
+    assert bs.panel_control(sid, "take", owner)["ok"]
+    old = bs.frame(sid, owner=owner)
+    base = {"owner": owner, "document_id": old["document_id"]}
+    current = bs.panel_input(sid, {**base, "sequence": 1, "events": [{"kind": "tab", "tab": first["active_tab"]}]})
+    assert current["title"] == "start" and current["document_id"] != old["document_id"]
+    stale = bs.panel_input(sid, {**base, "sequence": 2, "events": [{"kind": "click", "x": 10, "y": 10}]})
+    assert stale["code"] == "stale_document"
+    assert bs.panel_control(sid, "release", owner)["ok"]
+    assert bs.snapshot(sid)["title"] == "start"
+    closed = bs.tabs(sid, "close", first["active_tab"])
+    assert closed["title"] == "details" and closed["tab_count"] == 1
+
+
+def test_structured_controls_survive_unrelated_updates_and_fail_closed_on_replacement(tmp_path, monkeypatch):
+    monkeypatch.setenv("OPENSQUAD_WORKSPACE", str(tmp_path))
+    sid = "agent-controls"
+    assert bs.open_session(session_id=sid, headless=True)["ok"]
+    path = tmp_path / "controls.html"
+    path.write_text(
+        """
+    <input aria-label="query"><input type="password" value="do-not-echo">
+    <button aria-label="filters" onclick="this.setAttribute('aria-expanded','true')"></button>
+    <button onclick="out.value='first'">Open</button><button onclick="out.value='second'">Open</button>
+    <select aria-label="choice"><option>A</option><option>B</option></select>
+    <output id="out"></output><button onclick="setTimeout(()=>out.value='ready',100)">Later</button>
+    <div id="shadow"></div><script>
+    shadow.attachShadow({mode:'open'}).innerHTML='<button onclick="out.value=42">Shadow button</button>';
+    </script>
+    <iframe srcdoc="<input aria-label='inner'>"></iframe><div style="height:2000px"></div>
+    """,
+        encoding="utf-8",
+    )
+    assert bs.navigate(sid, path.as_uri())["ok"]
+    snap = bs.snapshot(sid)
+    assert "do-not-echo" not in str(snap)
+    elements = snap["elements"]
+    refs = {e["name"]: e["ref"] for e in elements}
+    assert set(refs) >= {"query", "Open", "choice", "filters", "inner", "Shadow button"}
+    assert "Ambiguous" in bs.click(sid, selector="button:has-text('Open')")["error"]
+    assert bs.type_text(sid, "", "input", ref=refs["query"])["ok"]
+    assert bs.type_text(sid, "", "inside", ref=refs["inner"])["ok"]
+    assert "second" in bs.click(sid, ref=refs["Open"])["text"]
+    assert bs.select(sid, refs["choice"], "B")["ok"]
+    assert bs.snapshot(sid, "choice")["elements"][0]["selected"] == "B"
+    assert bs.click(sid, ref=refs["filters"])["ok"]
+    assert bs.snapshot(sid, "filter")["elements"][0]["expanded"] == "true"
+    assert "42" in bs.click(sid, ref=refs["Shadow button"])["text"]
+    assert bs.click(sid, ref=refs["Later"])["ok"]
+    assert "ready" in bs.wait(sid, text="ready")["text"]
+    session = bs._get(sid)
+    session._call(
+        lambda: session._page.evaluate(
+            "() => document.querySelectorAll('button').forEach(el => el.replaceWith(el.cloneNode(true)))"
+        )
+    )
+    assert "Stale" in bs.click(sid, ref=refs["Open"])["error"]
+    assert "ready" in bs.snapshot(sid)["text"]
+    assert bs.scroll(sid, 450)["scroll"]["y"] > 0
+    assert not bs.click(sid, x=-1, y=100)["ok"]
+
+
+def test_full_page_screenshot_cannot_change_panel_size_or_force_repeated_downloads(tmp_path, monkeypatch):
+    import struct
+
+    monkeypatch.setenv("OPENSQUAD_WORKSPACE", str(tmp_path))
+    sid = "agent-size"
+    assert bs.open_session(session_id=sid, headless=True)["ok"]
+    path = tmp_path / "long.html"
+    path.write_text('<div style="height:2500px">long</div>', encoding="utf-8")
+    bs.navigate(sid, path.as_uri())
+    full = bs.screenshot(sid, full_page=True)
+    frame = bs.frame(sid)
+    assert struct.unpack(">II", base64.b64decode(full["png"])[16:24])[1] >= 2500
+    assert struct.unpack(">II", base64.b64decode(frame["png"])[16:24]) == (1280, 800)
+    monkeypatch.setattr(bs, "FRAME_TTL_S", 0)
+    again = bs.frame(sid, known=frame["frame_id"])
+    assert again["unchanged"] and "png" not in again and "jpeg" not in again
+    assert again["title"] == "" and again["document_id"] == frame["document_id"]
+
+
+def test_take_interrupts_wait_and_guard_tracks_only_the_clicked_target(tmp_path, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    monkeypatch.setenv("OPENSQUAD_WORKSPACE", str(tmp_path))
+    sid, owner = "agent-live-target", "c" * 32
+    assert bs.open_session(session_id=sid, headless=True)["ok"]
+    try:
+        bs.navigate(sid, _page(tmp_path).as_uri())
+        session = bs._get(sid)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            waiting = pool.submit(bs.wait, sid, "absent-message", "", 5000)
+            time.sleep(0.2)
+            start = time.monotonic()
+            assert bs.panel_control(sid, "take", owner)["ok"]
+            assert time.monotonic() - start < 2.5
+            assert waiting.result()["code"] == "user_in_control"
+
+        def evaluate(script):
+            return session._call(lambda: session._page.evaluate(script))
+
+        evaluate("""document.body.innerHTML = '<button style="width:200px;height:100px">First</button><p>ok</p>'""")
+        frame = bs.frame(sid, owner=owner)
+        body = {
+            "owner": owner,
+            "sequence": 1,
+            "document_id": frame["document_id"],
+            "frame_id": frame["frame_id"],
+            "events": [{"kind": "click", "x": 60, "y": 40}],
+        }
+        evaluate(
+            """document.querySelector("button").outerHTML = '<button style="width:200px;height:100px" onclick="document.title=1">Second</button>'"""
+        )
+        assert bs.panel_input(sid, body)["code"] == "stale_target"
+        assert evaluate("document.title") != "1"
+        current = bs.frame(sid, owner=owner)
+        evaluate("""document.querySelector('p').textContent = 'changed'""")
+        assert bs.panel_input(sid, {**body, "sequence": 2, "frame_id": current["frame_id"]})["ok"]
+        assert evaluate("document.title") == "1"
+
+        original = session._page.screenshot
+
+        def swap_during_capture(**kwargs):
+            pixels = original(**kwargs)
+            session._page.evaluate("""document.querySelector('button').outerHTML =
+                '<button style="width:200px;height:100px" onclick="document.title=2">Third</button>'""")
+            return pixels
+
+        session._call(lambda: setattr(session, "frame_at", 0))
+        monkeypatch.setattr(session._page, "screenshot", swap_during_capture)
+        evaluate("document.querySelector('button').textContent='Changed before capture'")
+        latest = bs.frame(sid, owner=owner)
+        assert bs.panel_input(sid, {**body, "sequence": 3, "frame_id": latest["frame_id"]})["code"] == "stale_target"
+        assert evaluate("document.title") == "1"
+    finally:
+        bs.panel_control(sid, "release", owner)
+        bs.close_session(sid)

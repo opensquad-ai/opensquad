@@ -22,9 +22,15 @@ import asyncio
 import logging
 from typing import Any
 
-from opensquad.task_supervisor import task_supervisor
+from opensquad.task_supervisor import TaskSupervisor, local_timestamp, task_supervisor
 
 logger = logging.getLogger(__name__)
+
+
+def _supervisor() -> TaskSupervisor:
+    from opensquad.tools.system import get_tool_call_context
+
+    return task_supervisor.for_session(get_tool_call_context().get("sid", ""))
 
 
 def start(
@@ -52,7 +58,11 @@ def start(
         Task ID and confirmation message.
     """
     desc = (description or "").strip() or (task_description or "").strip() or "Untitled task"
-    task_id = task_supervisor.start(
+    supervisor = _supervisor()
+    check_interval = max(1, int(check_interval))
+    max_stalls = max(1, int(max_stalls))
+    reminder_interval = max(1, int(reminder_interval))
+    task_id = supervisor.start(
         description=desc,
         check_interval=check_interval,
         max_stalls=max_stalls,
@@ -60,7 +70,7 @@ def start(
 
     # Start smart reminder if enabled
     if enable_reminder:
-        _start_smart_reminder(task_id, desc, reminder_interval)
+        enable_reminder = _start_smart_reminder(supervisor, task_id, desc, reminder_interval)
 
     return {
         "status": "success",
@@ -68,7 +78,7 @@ def start(
         "reminder_enabled": enable_reminder,
         "reminder_interval": reminder_interval,
         "message": (
-            f"Task supervision started (task_id={task_id}).\n"
+            f"Task supervision started (task_id={task_id}) at {local_timestamp()}.\n"
             f"- Check interval: {check_interval}s\n"
             f"- Max stalls: {max_stalls}\n"
             f"- Smart reminder: {'enabled' if enable_reminder else 'disabled'}"
@@ -80,21 +90,22 @@ def start(
     }
 
 
-def _start_smart_reminder(task_id: str, description: str, interval: int):
+def _start_smart_reminder(supervisor: TaskSupervisor, task_id: str, description: str, interval: int) -> bool:
     """Start a background smart reminder that checks agent state."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
-        loop = None
+        loop = supervisor._loop  # Tools normally run in a worker thread.
 
     if loop and loop.is_running():
-        asyncio.run_coroutine_threadsafe(_smart_reminder_loop(task_id, description, interval), loop)
+        asyncio.run_coroutine_threadsafe(_smart_reminder_loop(supervisor, task_id, description, interval), loop)
         logger.info(f"[TaskWatch] Smart reminder started for {task_id} (interval={interval}s)")
-    else:
-        logger.warning("[TaskWatch] No running event loop, smart reminder not started")
+        return True
+    logger.warning("[TaskWatch] No running event loop, smart reminder not started")
+    return False
 
 
-async def _smart_reminder_loop(task_id: str, description: str, interval: int):
+async def _smart_reminder_loop(supervisor: TaskSupervisor, task_id: str, description: str, interval: int):
     """
     Background loop that sends reminders when agent is idle.
 
@@ -111,17 +122,19 @@ async def _smart_reminder_loop(task_id: str, description: str, interval: int):
         await asyncio.sleep(interval)
 
         # Check if task still active
-        if not task_supervisor.is_active:
+        if not supervisor.is_active:
             logger.info("[TaskWatch] Smart reminder ending: task no longer active")
             break
 
-        current_task = task_supervisor.current_task
+        current_task = supervisor.current_task
         if not current_task or current_task.task_id != task_id:
             logger.info("[TaskWatch] Smart reminder ending: task changed")
             break
+        if current_task.planned_check:
+            continue
 
         # Check agent state
-        agent_state = task_supervisor._get_agent_state()
+        agent_state = supervisor._get_agent_state()
 
         # Only remind if agent is idle
         if agent_state != "idle":
@@ -151,7 +164,7 @@ async def _smart_reminder_loop(task_id: str, description: str, interval: int):
         message = (
             f'[TASK_WATCH:REMINDER] Task: "{description[:100]}"\n'
             f"Status: Agent has been idle for {elapsed_since_activity:.0f}s\n"
-            f"Task elapsed: {elapsed_total:.0f}s\n"
+            f"Local time: {local_timestamp()} | Watch elapsed: {elapsed_total:.0f}s\n"
             f"Progress updates: {current_progress_count}\n\n"
             f"Please:\n"
             f"1. Report your current progress with task_watch.update(progress)\n"
@@ -159,36 +172,60 @@ async def _smart_reminder_loop(task_id: str, description: str, interval: int):
             f"If you're waiting for external input, you can ignore this reminder."
         )
 
-        _inject_reminder(message)
+        _inject_reminder(message, supervisor.session_id)
         logger.info(f"[TaskWatch] Smart reminder sent for {task_id}")
 
 
-def _inject_reminder(message: str):
+def _inject_reminder(message: str, sid: str):
     """Push a reminder message into the agent's input_hub."""
     try:
         from opensquad.input_hub import input_hub
 
-        input_hub.push(message, source="task_watch")
+        input_hub.push(message, source="task_watch", session_id=sid)
         logger.info(f"[TaskWatch] Injected reminder ({len(message)} chars)")
     except Exception as e:
         logger.error(f"[TaskWatch] Failed to inject reminder: {e}", exc_info=True)
 
 
-def update(progress: str) -> dict[str, Any]:
+def update(progress: str, wait_seconds: int | None = None) -> dict[str, Any]:
     """
-    Report progress on the current supervised task.
+    Record progress. For a real wait, set wait_seconds once and end this turn instead of polling.
     Resets the inactivity timer and logs the progress update.
     Call this after completing significant sub-steps.
 
     Args:
         progress: Brief description of what was just accomplished or current status.
+        wait_seconds: Wake this session once after N seconds. Use 0 to cancel, omit to keep the existing timer.
     """
-    ok = task_supervisor.update_progress(progress)
+    supervisor = _supervisor()
+    if wait_seconds is not None:
+        try:
+            seconds = int(wait_seconds)
+            if seconds < 0 or seconds != float(wait_seconds):
+                raise ValueError
+            if not supervisor.plan_check(seconds, progress):
+                return {
+                    "status": "error",
+                    "message": "No active monitor. Start task_watch with a live event loop first.",
+                }
+        except (TypeError, ValueError, OverflowError):
+            return {"status": "error", "message": "wait_seconds must be a non-negative integer."}
+    ok = supervisor.update_progress(progress)
     if ok:
-        status_info = task_supervisor.get_status()
+        status_info = supervisor.get_status()
+        remaining = status_info.get("next_check_seconds")
         return {
             "status": "success",
-            "message": "Progress recorded, timer reset.",
+            "message": (
+                f"Progress recorded at {status_info.get('local_time') or local_timestamp()}. "
+                f"Watch elapsed: {status_info.get('elapsed_seconds', 0):.0f}s. "
+                + (
+                    f"Wake in {remaining}s. End this turn. No polling or status posts."
+                    if remaining is not None
+                    else "Inactivity timer reset."
+                )
+            ),
+            "next_check_seconds": remaining,
             "elapsed_seconds": status_info.get("elapsed_seconds", 0),
             "progress_updates_count": status_info.get("progress_updates", 0),
         }
@@ -206,7 +243,7 @@ def complete(summary: str = "") -> dict[str, Any]:
     Args:
         summary: Brief summary of the final result or outcome.
     """
-    result = task_supervisor.complete(summary)
+    result = _supervisor().complete(summary)
     if result.get("status") == "error":
         return result
     return {
@@ -226,4 +263,4 @@ def status() -> dict[str, Any]:
     Get the current task supervision status.
     Returns information about the active supervised task, if any.
     """
-    return task_supervisor.get_status()
+    return _supervisor().get_status()

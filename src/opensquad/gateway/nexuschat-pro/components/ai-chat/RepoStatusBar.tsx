@@ -87,7 +87,7 @@ export const RepoStatusBar: React.FC<RepoStatusBarProps> = ({
   const notRepo = !status.is_repo;
   const branch = branchDisplay(status);
   const modeChipClass =
-    'flex items-center gap-1 min-w-0 border-0 bg-transparent p-0 text-textMuted/70 hover:text-textMuted transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-default';
+    'flex items-center gap-1 min-w-0 border-0 bg-transparent p-0 text-textMuted hover:text-primary transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-default';
 
   return (
     <div data-testid="repo-status-bar" className="relative flex items-center gap-2.5 min-w-0 shrink-0">
@@ -98,7 +98,7 @@ export const RepoStatusBar: React.FC<RepoStatusBarProps> = ({
               data-testid="repo-mode"
               data-mode={mode}
               title={t('git.notRepo')}
-              className="flex items-center gap-1 min-w-0 text-textMuted/40"
+              className="flex items-center gap-1 min-w-0 text-textMuted"
             >
               {mode === 'worktree' ? <GitBranch size={12} className="shrink-0" /> : <Monitor size={12} className="shrink-0" />}
               <span className="text-[11px]">{t(mode === 'worktree' ? 'git.mode.worktree' : 'git.mode.local')}</span>
@@ -118,7 +118,7 @@ export const RepoStatusBar: React.FC<RepoStatusBarProps> = ({
               <ChevronDown size={11} className={`shrink-0 opacity-45 transition-transform ${modeOpen ? 'rotate-180' : ''}`} />
             </button>
           ) : (
-            <span data-testid="repo-mode" data-mode={mode} title={t('git.mode.locked')} className="flex items-center gap-1 min-w-0 text-textMuted/45">
+            <span data-testid="repo-mode" data-mode={mode} title={t('git.mode.locked')} className="flex items-center gap-1 min-w-0 text-textMuted">
               {mode === 'worktree' ? <GitBranch size={12} className="shrink-0" /> : <Monitor size={12} className="shrink-0" />}
               <span className="text-[11px]">{t(mode === 'worktree' ? 'git.mode.worktree' : 'git.mode.local')}</span>
             </span>
@@ -157,7 +157,7 @@ export const RepoStatusBar: React.FC<RepoStatusBarProps> = ({
 
       <div className="relative min-w-0 shrink-0">
         {notRepo ? (
-          <span data-testid="repo-branch" title={t('git.notRepo')} className="flex items-center gap-1 min-w-0 text-textMuted/40">
+          <span data-testid="repo-branch" title={t('git.notRepo')} className="flex items-center gap-1 min-w-0 text-textMuted">
             <GitBranch size={12} className="shrink-0" />
             <span className="max-w-[120px] truncate text-[11px]">{t('git.notRepo')}</span>
           </span>

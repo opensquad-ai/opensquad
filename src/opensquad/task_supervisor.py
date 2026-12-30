@@ -25,7 +25,9 @@ agent goes idle without completing the task).
 import asyncio
 import contextlib
 import logging
+import threading
 import time
+import uuid
 from datetime import datetime
 from typing import Any
 
@@ -46,6 +48,11 @@ def _emit(event: str, **kwargs):
         _event_bus.emit("task_supervisor", {"event": event, **kwargs})
 
 
+def local_timestamp() -> str:
+    """Wall-clock reference for transient reminders and receipts, including the UTC offset."""
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
 class _SupervisedTask:
     """State for a single supervised task."""
 
@@ -61,17 +68,20 @@ class _SupervisedTask:
         self.check_interval = check_interval  # seconds between check-ins
         self.max_stalls = max_stalls  # max consecutive stalls before escalation
         self.stall_count = 0  # consecutive stalls without agent progress
+        self.stalls_recovered = 0
         self.created_at = time.time()
         self.last_activity_time = time.time()
         self.progress_log: list[dict[str, Any]] = []
         self.status = "active"  # active | completed | abandoned
         self.monitor_task: asyncio.Task | None = None
         self._monitor_future = None  # concurrent.futures.Future from run_coroutine_threadsafe
+        self.planned_check: tuple[float, str] | None = None
+        self._check_future = None
 
 
 class TaskSupervisor:
     """
-    Singleton active task supervision engine.
+    Supervise a single session. The process-level instance routes calls by session id.
 
     The agent activates supervision by calling tools; the supervisor
     runs a background asyncio loop that injects wake-up messages when
@@ -82,10 +92,38 @@ class TaskSupervisor:
     asyncio.run_coroutine_threadsafe() for cross-thread scheduling.
     """
 
-    def __init__(self):
+    def __init__(self, session_id: str = ""):
+        self.session_id = session_id
+        self._sessions: dict[str, TaskSupervisor] = {}
+        self._sessions_lock = threading.Lock()
         self._current: _SupervisedTask | None = None
         self._history: list[dict[str, Any]] = []  # completed/abandoned tasks
         self._loop: asyncio.AbstractEventLoop | None = None  # main event loop ref
+
+    def for_session(self, sid: str) -> "TaskSupervisor":
+        if not sid or sid == self.session_id:
+            return self
+        with self._sessions_lock:
+            supervisor = self._sessions.get(sid)
+            if supervisor is None:
+                if len(self._sessions) >= 128:
+                    self._sessions = {k: v for k, v in self._sessions.items() if v.is_active}
+                supervisor = self._sessions[sid] = TaskSupervisor(sid)
+            if self._loop:
+                supervisor._loop = self._loop
+            return supervisor
+
+    def session_activity(self, sid: str, *, stopped: bool = False) -> None:
+        with self._sessions_lock:
+            supervisor = self._sessions.get(sid) if sid else self
+        if not supervisor or not supervisor.is_active:
+            return
+        if stopped:
+            supervisor._current.status = "abandoned"
+            supervisor._cancel_monitor()
+            supervisor._archive_current()
+        else:
+            supervisor.report_activity()
 
     def set_event_loop(self, loop: asyncio.AbstractEventLoop):
         """
@@ -163,12 +201,12 @@ class TaskSupervisor:
             self._cancel_monitor()  # Cancel monitor BEFORE archiving (archive sets _current = None)
             self._archive_current()
 
-        task_id = f"tw_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        task_id = f"tw_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}"
         self._current = _SupervisedTask(
             task_id=task_id,
             description=description,
-            check_interval=check_interval,
-            max_stalls=max_stalls,
+            check_interval=max(1, int(check_interval)),
+            max_stalls=max(1, int(max_stalls)),
         )
 
         # Start background monitor
@@ -213,7 +251,40 @@ class TaskSupervisor:
                 logger.info(
                     f"[TaskSupervisor] Activity detected, resetting stall count ({self._current.stall_count} -> 0)"
                 )
+                self._current.stalls_recovered += 1
                 self._current.stall_count = 0
+
+    def plan_check(self, seconds: int, reason: str) -> bool:
+        """Replace the single planned check. Ordinary activity does not postpone a real deadline."""
+        task = self._current
+        loop = self._loop
+        if not task or task.status != "active" or not loop or not loop.is_running():
+            return False
+        if seconds < 0:
+            raise ValueError("wait_seconds must be non-negative")
+        planned = (time.monotonic() + seconds, reason[:400]) if seconds else None
+        previous = task._check_future
+        task.planned_check = planned
+        if previous:
+            previous.cancel()
+        if planned:
+            task._check_future = asyncio.run_coroutine_threadsafe(self._wake_at_check(task, planned), loop)
+        else:
+            task._check_future = None
+        return True
+
+    async def _wake_at_check(self, task: _SupervisedTask, planned: tuple[float, str]) -> None:
+        await asyncio.sleep(max(0, planned[0] - time.monotonic()))
+        if self._current is not task or task.status != "active" or task.planned_check is not planned:
+            return
+        task.last_activity_time = time.time()
+        task.planned_check = None
+        task._check_future = None
+        self._inject_message(
+            f"[TASK_SUPERVISOR:CHECK] {local_timestamp()} | {task.description[:120]}\n"
+            f"Scheduled follow-up: {planned[1]}\n"
+            "Verify the result now. If still waiting, set the next wait_seconds. Avoid duplicate reports."
+        )
 
     def update_progress(self, progress_text: str) -> bool:
         """
@@ -223,8 +294,7 @@ class TaskSupervisor:
         if not self._current or self._current.status != "active":
             return False
 
-        self._current.last_activity_time = time.time()
-        self._current.stall_count = 0
+        self.report_activity()
         self._current.progress_log.append(
             {
                 "time": datetime.now().isoformat(),
@@ -259,7 +329,7 @@ class TaskSupervisor:
             "status": "completed",
             "elapsed_seconds": round(elapsed, 1),
             "progress_updates": len(self._current.progress_log),
-            "stalls_recovered": sum(1 for _ in self._current.progress_log),  # approximate
+            "stalls_recovered": self._current.stalls_recovered,
             "summary": summary[:500],
         }
 
@@ -286,16 +356,19 @@ class TaskSupervisor:
             return {"active": False, "history_count": len(self._history), "agent_state": "unknown"}
 
         t = self._current
+        planned = t.planned_check
         return {
             "active": t.status == "active",
             "task_id": t.task_id,
             "description": t.description[:200],
             "status": t.status,
+            "local_time": local_timestamp(),
             "elapsed_seconds": round(time.time() - t.created_at, 1),
             "since_last_activity": round(time.time() - t.last_activity_time, 1),
             "stall_count": t.stall_count,
             "progress_updates": len(t.progress_log),
             "check_interval": t.check_interval,
+            "next_check_seconds": max(0, round(planned[0] - time.monotonic(), 1)) if planned else None,
             "history_count": len(self._history),
             "agent_state": self._get_agent_state(),
         }
@@ -321,6 +394,7 @@ class TaskSupervisor:
         Runs until the task is completed/abandoned or max_stalls exceeded.
         """
         logger.info(f"[TaskSupervisor] Monitor loop started for {task_id}")
+        remaining = None
 
         while True:
             # Check if task still active
@@ -328,13 +402,18 @@ class TaskSupervisor:
                 logger.info(f"[TaskSupervisor] Monitor loop ending for {task_id} (task no longer active)")
                 break
 
-            # Wait for the check interval
-            await asyncio.sleep(self._current.check_interval)
+            # Activity just after a timer tick must not postpone a reminder by
+            # almost another full interval. After a reminder, rate-limit as usual.
+            await asyncio.sleep(self._current.check_interval if remaining is None else remaining)
+            remaining = None
 
             # Re-check after sleep
             if not self._current or self._current.task_id != task_id or self._current.status != "active":
                 break
 
+            # Planned waiting is not inactivity. Its own timer wakes this session once.
+            if self._current.planned_check:
+                continue
             # Check inactivity
             elapsed_since_activity = time.time() - self._current.last_activity_time
             if elapsed_since_activity >= self._current.check_interval:
@@ -374,6 +453,8 @@ class TaskSupervisor:
                     elapsed_sec=round(time.time() - self._current.created_at, 1),
                 )
                 self._inject_checkin_message(stall, max_s)
+            else:
+                remaining = self._current.check_interval - elapsed_since_activity
 
         logger.info(f"[TaskSupervisor] Monitor loop ended for {task_id}")
 
@@ -389,7 +470,9 @@ class TaskSupervisor:
         # Build progressively more urgent messages
         if stall_count <= 2:
             urgency = "REMINDER"
-            tone = f"No tool activity detected for {interval}s. Please report your current status and continue working."
+            tone = (
+                f"No tool activity for {interval}s. Check the remaining work. Only notify others if action is needed."
+            )
         elif stall_count <= 4:
             urgency = "WARNING"
             tone = (
@@ -409,9 +492,9 @@ class TaskSupervisor:
         message = (
             f"[TASK_SUPERVISOR:{urgency}] "
             f'Active task: "{desc}"\n'
-            f"Task elapsed: {elapsed:.0f}s | Stall #{stall_count}/{max_stalls}\n"
+            f"Local time: {local_timestamp()} | Watch elapsed: {elapsed:.0f}s | Stall #{stall_count}/{max_stalls}\n"
             f"{tone}\n\n"
-            f"Actions: call task_watch.update(progress) to report progress, "
+            f"Actions: call task_watch.update(progress, wait_seconds=N) for a timed wait, "
             f"or task_watch.complete(summary) if finished."
         )
 
@@ -427,7 +510,7 @@ class TaskSupervisor:
         try:
             from opensquad.input_hub import input_hub
 
-            input_hub.push(message, source="task_supervisor")
+            input_hub.push(message, source="task_supervisor", session_id=self.session_id)
             logger.info(f"[TaskSupervisor] Injected message ({len(message)} chars)")
         except Exception as e:
             logger.error(f"[TaskSupervisor] Failed to inject message: {e}", exc_info=True)
@@ -447,6 +530,10 @@ class TaskSupervisor:
         # monitor loop checks at lines 290 and 302.
         if self._current.status == "active":
             self._current.status = "completed"
+        self._current.planned_check = None
+        if self._current._check_future:
+            self._current._check_future.cancel()
+            self._current._check_future = None
         # Cancel asyncio.Task (if created directly)
         if self._current.monitor_task:
             with contextlib.suppress(Exception):

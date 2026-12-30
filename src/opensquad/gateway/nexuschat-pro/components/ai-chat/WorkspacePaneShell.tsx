@@ -1,14 +1,17 @@
 /**
  * WorkspacePaneShell — one split leaf: L2 tab bar + content (chat / file / preview) + composer.
  */
+import { sessionDisplayName } from '../../utils/sessionDisplay';
 import React, { useMemo, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { WorkspaceLandscape } from '../WorkspaceLandscape';
 import { Plus } from 'lucide-react';
 import { OpenSquadLoader } from '../OpenSquadLoader';
 import { ContentTabBar, type ContentTabLabel } from './ContentTabBar';
 import { WorkspaceFileEditor } from './WorkspaceFileEditor';
 import { ComposerLandingDock } from './ComposerLandingDock';
-import { ScheduledTasksPage } from './ScheduledTasksPage';
+import { ScheduledTasksPage } from './ScheduledTasksPage';import { NotesPage } from './NotesPage';
+
 import { TaskPanelPage } from './TaskPanelPage';
 import { ErrorBoundary } from '../ErrorBoundary';
 import type { ComposerSendPayload } from './AgentWebComposer';
@@ -20,6 +23,7 @@ import { PANE_VIEWS, type PaneViewId } from '../../utils/paneViews';
 import { BrowserPanel } from './BrowserPanel';
 import { ModPaneView } from './ModPaneView';
 import { TerminalPanel } from './TerminalPanel';
+import { useIsCompactAgentWeb } from '../../hooks/useMatchMedia';
 
 /** Optional Agent Web session bridge for scheduled-task exec UI (stay on scheduled-tasks tab). */
 export type PaneSessionBridge = {
@@ -108,6 +112,7 @@ export const WorkspacePaneShell: React.FC<WorkspacePaneShellProps> = ({
   hideTabBar = false,
 }) => {
   const { t } = useTranslation();
+  const compactChrome = useIsCompactAgentWeb();
   const labels: ContentTabLabel[] = useMemo(() => {
     return tabs.open.map((tab) => {
       if (tab.kind === 'file') {
@@ -120,6 +125,14 @@ export const WorkspacePaneShell: React.FC<WorkspacePaneShellProps> = ({
       if (tab.kind === 'tasks') {
         return { tab, title: tabTitles[tab.id]?.trim() || t('taskPanel.title') };
       }
+      if (tab.kind === 'notes') {
+        // Scope lives in the id, so two pads (global + one agent) stay distinct.
+        const scope = tab.id.replace(/^notes:/, '');
+        const pad = t('notes.padTitle', { defaultValue: '便签' });
+        const suffix =
+          scope === 'user' || !scope ? '' : ` · ${scope.replace(/^(agent|group):/, '')}`;
+        return { tab, title: tabTitles[tab.id]?.trim() || `${pad}${suffix}` };
+      }
       // A terminal and a browser view are singletons per pane, so their tab title is just
       // what they are (the reference shows `cmd` / `Browser`).
       if (tab.kind === 'terminal') {
@@ -128,7 +141,7 @@ export const WorkspacePaneShell: React.FC<WorkspacePaneShellProps> = ({
       if (tab.kind === 'browser') {
         return { tab, title: tabTitles[tab.id]?.trim() || t('aiChat.panelTabs.browser') };
       }
-      const title = tabTitles[tab.id]?.trim() || tab.id;
+      const title = sessionDisplayName(tab.id, tabTitles[tab.id], t('aiChat.draftTitle'), t('aiChat.systemThread'));
       return { tab, title };
     });
   }, [tabs.open, tabTitles, fileDirtyMap, t]);
@@ -178,6 +191,7 @@ export const WorkspacePaneShell: React.FC<WorkspacePaneShellProps> = ({
   const showFiles = !!active && active.kind === 'file';
   const showScheduled = !!active && active.kind === 'scheduled-tasks';
   const showTasks = !!active && active.kind === 'tasks';
+  const showNotes = !!active && active.kind === 'notes';
   const showTerminal = !!active && active.kind === 'terminal';
   const showBrowser = !!active && active.kind === 'browser';
   const showMod = !!active && active.kind === 'mod';
@@ -237,6 +251,7 @@ export const WorkspacePaneShell: React.FC<WorkspacePaneShellProps> = ({
         }}
       >
         <ContentTabBar
+          compact={compactChrome}
           tabs={labels}
           activeKey={tabs.activeKey}
           onSelect={(tab) => {
@@ -275,64 +290,67 @@ export const WorkspacePaneShell: React.FC<WorkspacePaneShellProps> = ({
              The rows are the entry point the reference shows, so nothing is reachable
              only by knowing a key. */
           <div
-            className="flex-1 min-h-0 overflow-auto px-4 py-5"
+            className="os-workspace-welcome flex-1 min-h-0 overflow-auto"
             data-testid="pane-welcome"
             onClick={handlers.onFocus}
           >
-            <div className="text-[13px] font-medium text-textMain">{t('aiChat.welcome.title')}</div>
-            <div className="mt-0.5 text-[11px] text-textMuted">{t('aiChat.welcome.subtitle')}</div>
-            <div className="mt-3 space-y-0.5" data-testid="pane-welcome-rows">
-              {/* Starting a session is not a view, so it is a row of its own here rather than an
-                  entry in PANE_VIEWS — the tab bar and the files panel render that table too, and a
-                  session has no business appearing among the views they list. */}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handlers.onFocus();
-                  handlers.onNewSession();
-                }}
-                data-testid="pane-welcome-new-session"
-                className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-primary/10"
-              >
-                <Plus size={13} className="shrink-0 text-textMuted" />
-                <span className="min-w-0 flex-1 truncate text-[12px] text-textMain">
-                  {t('aiChat.views.newSession')}
-                </span>
-                <span className="min-w-0 flex-[2] truncate text-[11px] text-textMuted">
-                  {t('aiChat.views.newSessionHint')}
-                </span>
-              </button>
-              {PANE_VIEWS.map((view) => {
-                const Icon = view.Icon;
-                const onClick = viewHandlers[view.id];
-                return (
-                  <button
-                    key={view.id}
-                    type="button"
-                    disabled={!onClick}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onClick?.();
-                    }}
-                    data-testid={`pane-view-${view.id}`}
-                    className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-primary/10 disabled:opacity-40"
-                  >
-                    <Icon size={13} className="shrink-0 text-textMuted" />
-                    <span className="min-w-0 flex-1 truncate text-[12px] text-textMain">
-                      {t(view.labelKey)}
-                    </span>
-                    <span className="min-w-0 flex-[2] truncate text-[11px] text-textMuted">
-                      {t(view.hintKey)}
-                    </span>
-                    {view.shortcut ? (
-                      <kbd className="shrink-0 rounded border border-border px-1 py-0.5 font-mono text-[10px] text-textMuted">
-                        {view.shortcut}
-                      </kbd>
-                    ) : null}
-                  </button>
-                );
-              })}
+            <div className="os-workspace-start">
+              <WorkspaceLandscape className="os-panorama text-primary" />
+              <h2 className="text-center text-[23px] font-semibold tracking-tight">{t('aiChat.welcome.title')}</h2>
+              <p className="mt-1.5 mb-6 text-center text-[13px] text-textMuted">{t('aiChat.welcome.subtitle')}</p>
+              <div className="os-view-list" data-testid="pane-welcome-rows">
+                {/* Starting a session is not a view, so it is a row of its own here rather than an
+                    entry in PANE_VIEWS — the tab bar and the files panel render that table too, and a
+                    session has no business appearing among the views they list. */}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    handlers.onFocus();
+                    handlers.onNewSession();
+                  }}
+                  data-testid="pane-welcome-new-session"
+                  className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-primary/10"
+                >
+                  <Plus size={13} className="shrink-0 text-textMuted" />
+                  <span className="min-w-0 flex-1 truncate text-[12px] text-textMain">
+                    {t('aiChat.views.newSession')}
+                  </span>
+                  <span className="min-w-0 flex-[2] truncate text-[11px] text-textMuted">
+                    {t('aiChat.views.newSessionHint')}
+                  </span>
+                </button>
+                {PANE_VIEWS.map((view) => {
+                  const Icon = view.Icon;
+                  const onClick = viewHandlers[view.id];
+                  return (
+                    <button
+                      key={view.id}
+                      type="button"
+                      disabled={!onClick}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onClick?.();
+                      }}
+                      data-testid={`pane-view-${view.id}`}
+                      className="flex w-full items-center gap-2.5 rounded-lg px-2 py-1.5 text-left hover:bg-primary/10 disabled:opacity-40"
+                    >
+                      <Icon size={13} className="shrink-0 text-textMuted" />
+                      <span className="min-w-0 flex-1 truncate text-[12px] text-textMain">
+                        {t(view.labelKey)}
+                      </span>
+                      <span className="min-w-0 flex-[2] truncate text-[11px] text-textMuted">
+                        {t(view.hintKey)}
+                      </span>
+                      {view.shortcut ? (
+                        <kbd className="shrink-0 rounded border border-border px-1 py-0.5 font-mono text-[10px] text-textMuted">
+                          {view.shortcut}
+                        </kbd>
+                      ) : null}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           </div>
         ) : null}
@@ -412,6 +430,15 @@ export const WorkspacePaneShell: React.FC<WorkspacePaneShellProps> = ({
         {showTasks ? (
           <ErrorBoundary label="tasks" resetKey={`${agentId}:tasks`}>
             <TaskPanelPage agentName={agentId} rootPath={rootPath} />
+          </ErrorBoundary>
+        ) : null}
+
+        {showNotes ? (
+          <ErrorBoundary label="notes" resetKey={`${agentId}:${active?.id}`}>
+            <NotesPage
+              scope={String(active?.id || '').replace(/^notes:/, '')}
+              agentId={agentId}
+            />
           </ErrorBoundary>
         ) : null}
 

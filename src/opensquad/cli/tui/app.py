@@ -17,7 +17,7 @@ import sys
 import time
 from collections import deque
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 from opensquad import __version__
 from opensquad.cli.api_client import GatewayClient, pick_default_agent, remember_agent
@@ -36,6 +36,9 @@ from opensquad.cli.tui.decision_picker import (
     PendingDecision,
 )
 from opensquad.cli.tui.side_stream import SideStreamHub
+
+if TYPE_CHECKING:
+    from textual.app import App
 
 # Backward-compat names (tests import these from app.py).
 _same_reply = same_reply
@@ -64,8 +67,10 @@ def _quiet_tui_loggers() -> None:
         logging.getLogger(name).setLevel(logging.WARNING)
 
 
-def run_tui(*, gateway: str | None = None, agent: str | None = None, no_start: bool = False) -> None:
-    """Entry: launch Textual TUI (agent should already be ready from ``run_code``)."""
+def run_tui(
+    *, gateway: str | None = None, agent: str | None = None, no_start: bool = False, client: GatewayClient | None = None
+) -> None:
+    """Launch the terminal before waiting for the selected agent to start."""
     try:
         import importlib.util
 
@@ -80,10 +85,8 @@ def run_tui(*, gateway: str | None = None, agent: str | None = None, no_start: b
 
     apply_win_ime_patch()
 
-    from opensquad.cli.api_client import GatewayClient
-
-    client = GatewayClient(gateway_url=gateway)
-    # Without --agent, leave unset until preflight resolves auto_start_on_boot.
+    if client is None:
+        client = GatewayClient(gateway_url=gateway)
     app = OpenSquadApp(client=client, agent=agent, no_start=no_start)
     app.run()
 
@@ -95,11 +98,15 @@ def _pick_default_agent(client: GatewayClient) -> str | None:
 # ── App ───────────────────────────────────────────────────────────────────
 
 
-class OpenSquadApp:
-    """Factory that subclasses Textual App lazily (keeps import optional)."""
+class PendingTurn(NamedTuple):
+    line: str
+    media: list[PendingMedia]
+    skill: dict[str, str] | None
 
-    def __new__(cls, client: GatewayClient, agent: str | None, no_start: bool = False):
-        return _build_app_class()(client=client, agent=agent, no_start=no_start)
+
+def OpenSquadApp(client: GatewayClient, agent: str | None, no_start: bool = False) -> App:
+    """Build the Textual application lazily so importing the CLI stays cheap."""
+    return _build_app_class()(client=client, agent=agent, no_start=no_start)
 
 
 def _build_app_class():
@@ -107,9 +114,10 @@ def _build_app_class():
     from textual.app import App, ComposeResult
     from textual.binding import Binding
     from textual.containers import Vertical
-    from textual.widgets import Footer, Input, Static
+    from textual.widgets import Static
 
     from opensquad.cli.group_bridge import GroupBridge
+    from opensquad.cli.tui import input_history
 
     # TUI mixins (moved out of app.py to keep this class readable). These
     # import textual transitively, so they load lazily like the rest here.
@@ -118,6 +126,7 @@ def _build_app_class():
     from opensquad.cli.tui._sessions import SessionsMixin
     from opensquad.cli.tui._tool_render import ToolRenderMixin
     from opensquad.cli.tui._wait_timers import WaitTimersMixin
+    from opensquad.cli.tui.chat_input import ChatInput
     from opensquad.cli.tui.i18n import (
         get_locale,
         load_saved_locale,
@@ -125,7 +134,7 @@ def _build_app_class():
         t,
     )
     from opensquad.cli.tui.selectable_rich_log import SelectableRichLog as RichLog
-    from opensquad.cli.tui.slash_suggest import SlashSuggester, slash_completions
+    from opensquad.cli.tui.slash_suggest import slash_completions
     from opensquad.cli.tui.themes import (
         DEFAULT_THEME,
         load_saved_theme,
@@ -144,6 +153,7 @@ def _build_app_class():
         CSS_PATH = Path(__file__).with_name("styles.tcss")
         TITLE = f"OpenSquad CLI v{__version__}"
         AUTO_FOCUS = "#chat-input"
+        VERTICAL_BREAKPOINTS = [(0, "compact-chat"), (21, "tall-chat")]
         ALLOW_SELECT = True
         # Drag-select must not edge-auto-scroll — that fights the highlight and feels like "画面抖动"
         ENABLE_SELECT_AUTO_SCROLL = False
@@ -155,6 +165,7 @@ def _build_app_class():
             Binding("ctrl+e", "cycle_effort", "Effort", show=False, priority=True),
             Binding("ctrl+x", "toggle_live", "Live", show=False, priority=True),
             Binding("ctrl+o", "toggle_detail", "Detail", show=False, priority=True),
+            Binding("ctrl+r", "resume_queue", "Resume", show=False, priority=True),
             # priority so Tab does NOT move focus away from the input (that made typing die)
             # Idle Tab = Plan/Build; with slash/nav menu open = confirm selection
             Binding("tab", "accept_slash", "Plan/Build", show=False, priority=True),
@@ -252,7 +263,10 @@ def _build_app_class():
             # Debounce duplicate compress-clear (summary + history_sync)
             self._compress_clear_at: float = 0.0
             # Message FIFO (solo)
-            self._send_queue: deque[tuple[str, list, dict[str, str] | None]] = deque()
+            self._send_queue: deque[PendingTurn] = deque()
+            self._booting = False
+            self._queue_paused = False
+            self._stop_requested = False
             # After Ctrl+C stop: keep queue, do not auto-drain; next user Enter
             # merges held queue + new input into one agent turn.
             self._hold_queue_after_stop: bool = False
@@ -262,7 +276,7 @@ def _build_app_class():
             self._side_hub = SideStreamHub()
             self._live_side_open: bool = False
             self._live_side_key: str | None = None
-            self._side_paint_at: float = 0.0
+            self._side_paint_timer = None
             # API key capture for Connect provider
             self._await_api_key: dict[str, Any] | None = None
             # Model field edit capture (temperature / token_max / …)
@@ -279,6 +293,7 @@ def _build_app_class():
             self._decision: PendingDecision | None = None
             self._await_custom_answer: bool = False
             self._decision_queue: list[PendingDecision] = []
+            self._decision_draft = ""
             # Group @mention autocomplete
             self._mention_items: list[dict[str, str]] = []
             self._mention_index: int = 0
@@ -299,22 +314,15 @@ def _build_app_class():
             self._detail_expanded: bool = False
             self._welcome_posted: bool = False
             self._DETAIL_TOKEN_LIMIT: int = 100
-            self._last_tool_name: str = ""
             self._paint_cache: dict[str, str] = {}
-            # Open yellow tool rows keyed by call_id (or name:seq) until result turns green
+            # Open tool rows, matched by call id on the UI thread.
             self._open_tools: dict[str, dict[str, Any]] = {}
             self._open_tool_seq: int = 0
-            self._open_tool_keys: set[str] = set()
-            # Sync claim before schedule_ui — blocks duplicate ✓ for same tool
-            self._done_tool_keys: set[str] = set()
-            self._last_tool_result_key: str = ""
-            # Ctrl+O: full tool/thinking bodies + RichLog strip handles for rewrite
-            self._tool_detail_pending: dict[str, str] = {}
-            self._tool_args_by_key: dict[str, str] = {}
+            # Ctrl+O re-renders these rows in place.
             self._detail_blocks: list[dict[str, Any]] = []
             self._last_flushed_think: str = ""
             self._think_gen: int = 0
-            self._placeholder_cache: str = ""
+            self._placeholder_cache: str | None = None
             self._stream_scroll_at: float = 0.0
 
         def compose(self) -> ComposeResult:
@@ -323,6 +331,7 @@ def _build_app_class():
                 id="chat-log",
                 highlight=False,
                 markup=True,
+                min_width=1,
                 wrap=True,
                 auto_scroll=False,
             )
@@ -330,6 +339,7 @@ def _build_app_class():
                 id="live-side",
                 highlight=True,
                 markup=True,
+                min_width=1,
                 wrap=True,
                 auto_scroll=False,
             )
@@ -338,18 +348,15 @@ def _build_app_class():
             with Vertical(id="prompt-dock"):
                 yield Static(id="slash-menu")
                 yield Static(id="wait-banner")
-                # Blue box wraps Input only; status (Build · tokens) sits below
+                # Keep the status row outside the expanding composer.
                 with Vertical(id="prompt-frame"):
-                    yield Input(
-                        placeholder=t("placeholder_ask"),
-                        id="chat-input",
-                        type="text",
-                        suggester=SlashSuggester(),
+                    yield ChatInput(
+                        placeholder=t("placeholder_ask"), id="chat-input", submit_context=self._submit_context
                     )
                 yield Static(id="prompt-meta")
                 yield Static(id="footer-path")
                 yield Static(id="status-bar")
-            yield Footer()
+                yield Static(id="shortcut-bar")
 
         def on_mount(self) -> None:
             # Prevent non-input widgets from stealing keyboard / breaking IME
@@ -365,22 +372,19 @@ def _build_app_class():
                 "#status-bar",
                 "#prompt-meta",
                 "#footer-path",
+                "#shortcut-bar",
                 "#live-think",
             ):
                 try:
                     self.query_one(wid).can_focus = False
                 except Exception:
                     pass
-            try:
-                self.query_one(Footer).can_focus = False
-            except Exception:
-                pass
-            self._sync_status_from_agent(self.agent)
+            # HTTP metadata is loaded by the connection worker. First paint
+            # and the composer must stay responsive while the agent boots.
             self._refresh_chrome()
             self._hide_slash_menu()
             self._focus_input()
-            # Agent is usually already ready (run_code waited). Open WS + new_session.
-            # Welcome card is posted after connect so it shows ready (not a stale offline).
+            # Start and connect off-thread so the first prompt can be composed immediately.
             self._preflight_done = True
             if self.client.token and self.agent:
                 self.begin_wait(t("wait_boot_ws", name=self.agent))
@@ -404,12 +408,12 @@ def _build_app_class():
             if os.environ.get("WT_SESSION") or os.environ.get("TERM_PROGRAM") == "vscode":
                 return
             self.log_line(
-                "Tip: Windows Terminal gives a stabler prompt border than classic CMD.",
+                t("windows_tip"),
                 style="system",
             )
 
         def _ensure_new_session(self) -> bool:
-            """Send new_session once before first message (deferred from boot)."""
+            """Confirm the independent terminal session before sending its first message."""
             if not getattr(self, "_needs_new_session", False):
                 return True
             if not self.bridge:
@@ -418,18 +422,20 @@ def _build_app_class():
                 self._last_agent_reply = ""
                 self._committed_agent_meta = None
                 self._session_current_id = None
-                self._send_queue.clear()
-                self._hold_queue_after_stop = False
+                # This is deferred initialization of the first turn. Input can
+                # already be queued while the socket connects.
                 self._stream_buf = ""
                 self._reply_flushed = False
                 self._session_out_tokens = 0
-                self._turn_started_at = None
                 self._turn_out_target = 0
                 self._turn_out_display = 0
                 self._last_turn_out = 0
                 self._last_turn_elapsed = None
-                self.bridge.send_command("new_session")
+                self._session_current_id = self.bridge.open_cli_session()
+                if not self._sync_agent_cwd_from_launch(self.agent):
+                    return False
                 self._needs_new_session = False
+                self.bridge.send_command("request_token_stats")
                 self._log_verbose("New session started")
                 return True
             except Exception as e:
@@ -440,7 +446,7 @@ def _build_app_class():
             try:
                 if self._is_selecting():
                     return
-                inp = self.query_one("#chat-input", Input)
+                inp = self.query_one("#chat-input", ChatInput)
                 if self.focused is not inp:
                     self.set_focus(inp)
             except Exception:
@@ -476,7 +482,11 @@ def _build_app_class():
                 # Pause sticky scroll when user has scrolled up; resume at bottom
                 self._follow_chat = at_end
                 scroll_end = at_end
-            log.write(content, scroll_end=scroll_end, animate=False, shrink=shrink)
+            # A hidden log is zero-width until the first layout *after* the
+            # live panel closes. History may already be arriving in that frame.
+            hidden = log.has_class("hidden") or log.scrollable_content_region.width < 4
+            width = max(4, self.size.width - 5) if hidden else None
+            log.write(content, width=width, scroll_end=scroll_end, animate=False, shrink=shrink)
             if scroll_end:
                 try:
                     log.scroll_end(animate=False)
@@ -568,20 +578,20 @@ def _build_app_class():
             edge = self._theme_hex("primary-muted", primary)
 
             if self.mode == "group" and self.group:
-                gname = self._escape_markup(self.group.group_name or self.group.group_id)
+                gname = self._escape_markup(self.group.group_name or self.group.group_id or "")
                 meta = f"Group  {gname}  ·  /leave"
             else:
                 ready = bool(self.bridge and getattr(self.bridge, "is_open", False))
-                state = "ready" if ready else "offline"
+                state = t("agent_ready" if ready else "agent_offline")
                 mode = getattr(self, "_agent_mode", "build") or "build"
                 mode_plain = t("mode_plan") if mode == "plan" else t("mode_build")
                 model = self._escape_markup(getattr(self, "_model_label", None) or "—")
                 agent = self._escape_markup(self.agent or "—")
-                meta = f"Model  {model}  ·  {agent}  ·  {state}  ·  {mode_plain}"
+                meta = f"{t('model_label')}  {model}  ·  {agent}  ·  {state}  ·  {mode_plain}"
 
             raw_cwd = (
-                getattr(self, "_launch_cwd", None)
-                or getattr(self, "_project_path", None)
+                getattr(self, "_project_path", None)
+                or getattr(self, "_launch_cwd", None)
                 or self._resolve_project_path()
             )
             # Fit path to card width; never collapse to a lone "~"
@@ -603,7 +613,7 @@ def _build_app_class():
 
             class _WelcomeCard:
                 def __rich_console__(self, console: Console, options: ConsoleOptions) -> RenderResult:
-                    width = max(24, options.max_width)
+                    width = max(4, options.max_width)
                     edge_st = Style.parse(f"{edge} on {surface}")
                     pad_st = Style.parse(f"on {surface}")
                     logo_bg = Style.parse(f"on {accent}")
@@ -627,8 +637,9 @@ def _build_app_class():
                         row.append(" " * gap, style=pad_st)
                         if right_markup:
                             row.append_text(Text.from_markup(right_markup))
-                        pad = max(0, inner_w - len(row.plain))
-                        yield from row
+                        row.truncate(inner_w, overflow="ellipsis")
+                        pad = max(0, inner_w - row.cell_len)
+                        yield from row.render(console, end="")
                         if pad:
                             yield Segment(" " * pad, pad_st)
                         yield Segment("│", edge_st)
@@ -678,24 +689,25 @@ def _build_app_class():
                     accent_st = Style.parse(f"on {accent}")
                     edge_st = Style.parse(f"{edge} on {surface}")
                     body_st = Style.parse(f"bold {fg} on {surface}")
-                    pad_st = Style.parse(f"on {surface}")
                     inner_w = max(1, width - 2)  # accent + right │
 
-                    def _row(inner: str, *, pad_row: bool = False) -> RenderResult:
-                        text_st = pad_st if pad_row else body_st
-                        content = inner if len(inner) <= inner_w else inner[:inner_w]
-                        if len(content) < inner_w:
-                            content = content + (" " * (inner_w - len(content)))
-                        yield Segment(" ", accent_st)
-                        yield Segment(content, text_st)
-                        yield Segment("│", edge_st)
-                        yield Segment.line()
+                    from rich.cells import set_cell_size
+                    from rich.text import Text
+
+                    def _row(line: str) -> RenderResult:
+                        # Rich wraps in terminal cells. len() would both crop
+                        # long lines and push the border off screen for CJK.
+                        for part in Text(line).wrap(console, inner_w - 1, overflow="fold", tab_size=4):
+                            yield Segment(" ", accent_st)
+                            yield Segment(set_cell_size(" " + part.plain, inner_w), body_st)
+                            yield Segment("│", edge_st)
+                            yield Segment.line()
 
                     yield Segment(" ", accent_st)
                     yield Segment(("─" * inner_w) + "┐", edge_st)
                     yield Segment.line()
                     for line in body.splitlines() or [""]:
-                        yield from _row(f" {line}")
+                        yield from _row(line)
                     yield Segment(" ", accent_st)
                     yield Segment(("─" * inner_w) + "┘", edge_st)
                     yield Segment.line()
@@ -749,10 +761,8 @@ def _build_app_class():
                 ch = getattr(event, "character", None)
                 if not ch or not ch.isprintable():
                     return
-                inp = self.query_one("#chat-input", Input)
-                pos = inp.cursor_position
-                inp.value = inp.value[:pos] + ch + inp.value[pos:]
-                inp.cursor_position = pos + len(ch)
+                inp = self.query_one("#chat-input", ChatInput)
+                inp.insert_at_cursor(ch)
                 event.prevent_default()
                 event.stop()
             except Exception:
@@ -795,31 +805,24 @@ def _build_app_class():
             Writes ``.session_cwd`` via Gateway admin API so tools/session paths
             follow the cmd launch address (not a leftover Web UI folder).
             """
-            if not self.client.token:
+            from opensquad.cli.api_client import bind_launch_directory
+
+            if not self.client.token or not self._session_current_id:
                 return False
+            sid = self._session_current_id
             dir_name = self._agent_dir_name(name)
-            if not dir_name:
-                return False
-            cwd = (getattr(self, "_launch_cwd", None) or self._resolve_project_path()).strip()
-            if not cwd or not os.path.isdir(cwd):
-                return False
-            # Skip repeat PUT for same agent+path in this TUI process
-            mark = f"{dir_name}\0{cwd}"
-            if getattr(self, "_cwd_synced_agent", None) == mark:
-                self._project_path = cwd
+            cwd = getattr(self, "_launch_cwd", None) or self._resolve_project_path()
+            mark = f"{dir_name}\\0{sid}\\0{cwd}"
+            if self._cwd_synced_agent == mark:
                 return True
             try:
-                self.client.admin_put(
-                    f"agents/{dir_name}/working-directory",
-                    {"path": cwd},
-                )
-            except Exception as e:
-                self.log_line(f"working directory sync failed: {e}", style="system")
+                actual = bind_launch_directory(self.client, dir_name, sid, cwd)
+            except Exception as exc:
+                self.log_line(f"Working directory sync failed: {exc}", style="error")
                 return False
             self._cwd_synced_agent = mark
-            self._project_path = cwd
-            short = self._short_path(cwd)
-            self._log_verbose(f"Working directory → {short}")
+            self._project_path = actual or "Remote workspace"
+            self._log_verbose(f"Working directory → {self._project_path}")
             return True
 
         @staticmethod
@@ -885,23 +888,25 @@ def _build_app_class():
             effort = self._escape_markup((getattr(self, "_reasoning_effort", None) or "high").lower())
             qn = len(getattr(self, "_send_queue", ()) or ())
             held = bool(getattr(self, "_hold_queue_after_stop", False))
-            if held and qn:
+            if self._queue_paused:
+                qbit = " · " + t("queue_resume", n=qn)
+            elif held and qn:
                 qbit = f" · held:{qn}"
             elif held:
-                qbit = " · held"
+                qbit = " · " + t("queue_held", n=qn)
             elif qn:
-                qbit = f" · Q:{qn}"
+                qbit = " · " + t("queue_count", n=qn)
             else:
                 qbit = ""
             live = ""
             hub = getattr(self, "_side_hub", None)
             if hub and any(s.active for s in hub.streams.values()):
-                live = " · [dim]^X live[/]"
+                live = f" · [dim]^X {t('side_live')}[/]"
             media = ""
             if self.pending_media:
                 media = f" · {self._escape_markup(format_pending_chips(self.pending_media))}"
             skill = ""
-            if getattr(self, "pending_skill", None):
+            if self.pending_skill:
                 d = self._escape_markup(str(self.pending_skill.get("dir") or ""))
                 if d:
                     skill = f" · [{muted}]/{d}[/]"
@@ -922,9 +927,11 @@ def _build_app_class():
             if width > 8:
                 import re
 
+                from rich.cells import cell_len
+
                 plain_left = re.sub(r"\[/?[^\]]*\]", "", left)
                 plain_right = re.sub(r"\[/?[^\]]*\]", "", right)
-                gap = max(1, width - len(plain_left) - len(plain_right))
+                gap = max(1, width - cell_len(plain_left) - cell_len(plain_right))
                 return left + (" " * gap) + right
             return f"{left}  {right}"
 
@@ -933,8 +940,20 @@ def _build_app_class():
             path = self._escape_markup(
                 self._short_path(getattr(self, "_project_path", None) or self._resolve_project_path())
             )
-            theme_name = self._escape_markup(str(getattr(self, "theme", "") or ""))
-            return f" {path}  [dim]· theme {theme_name} · Tab mode · ^E effort · /help[/]"
+            theme = self._escape_markup(self.theme)
+            return f" {path}  [dim]· {theme}[/]"
+
+        def on_resize(self) -> None:
+            self.call_after_refresh(self._refresh_chrome)
+
+        def _shortcut_markup(self) -> str:
+            if self._queue_paused:
+                return t("queue_paused", n=len(self._send_queue))
+            if self._capturing_value():
+                return t("capture_keys")
+            width = self.size.width
+            key = "footer_keys" if width >= 80 else "footer_short" if width >= 48 else "footer_tiny"
+            return t(key)
 
         def _paint_bottom_status(self) -> None:
             """No-op (#bottom-status removed in 2d78e00 layout). Cache for tests."""
@@ -1021,19 +1040,25 @@ def _build_app_class():
             muted = self._theme_hex("text-muted", "#8b949e")
             fg = self._theme_hex("foreground", "#e6edf3")
             if self.mode == "group" and self.group:
-                gname = self._escape_markup(self.group.group_name or self.group.group_id)
+                gname = self._escape_markup(self.group.group_name or self.group.group_id or "")
                 return f"  [{fg}]OpenSquad[/]  ·  [b]{gname}[/b]  ·  [{muted}]group[/]"
             ready = bool(self.bridge and getattr(self.bridge, "is_open", False))
-            state = "ready" if ready else "offline"
+            state = t("agent_ready" if ready else "agent_offline")
             agent = self._escape_markup(self.agent or "—")
             gw = self._escape_markup(getattr(self.client, "gateway_url", "") or "")
-            return f"  [{fg}]OpenSquad[/]  ·  [b]{agent}[/b]  ·  [{muted}]{state}[/]  ·  [{muted}]{gw}[/]"
+            sid = self._escape_markup(str(self._session_current_id or ""))
+            session = f"  ·  {sid}" if sid else ""
+            return f"  [{fg}]OpenSquad[/]  ·  [b]{agent}[/b]  ·  [{muted}]{state}{session}  ·  {gw}[/]"
 
         def _dock_busy(self) -> bool:
             """True while a turn/send is in flight (freeze Win Input chrome)."""
             return bool(getattr(self, "_sending", False) or getattr(self, "_turn_started_at", None) is not None)
 
         def _refresh_chrome(self) -> None:
+            if self._decision_queue and not self._decision and not self._capturing_value():
+                self._open_decision(self._decision_queue.pop(0))
+                return
+            self._static_set("#shortcut-bar", self._shortcut_markup())
             # Win CMD: during a turn, never touch Input.placeholder / footer — both
             # sit next to the bordered prompt and re-assigning them ghosts the dock.
             freeze_input = sys.platform == "win32" and self._dock_busy()
@@ -1046,7 +1071,7 @@ def _build_app_class():
                     self._static_set("#footer-path", self._footer_path_markup())
                 return
             try:
-                inp = self.query_one("#chat-input", Input)
+                inp = self.query_one("#chat-input", ChatInput)
             except Exception:
                 return
 
@@ -1145,10 +1170,10 @@ def _build_app_class():
                 elif style == "system":
                     w(f"[dim]{safe}[/]")
                 elif style == "tool":
-                    self._write_tool_line(raw)
+                    w(safe, follow=True)
                 else:
                     if safe.startswith(("  ⚙", "  ✓", "  ·", "[")) or raw.lstrip().startswith(("⚙", "✓")):
-                        self._write_tool_line(raw)
+                        w(safe, follow=True)
                     else:
                         # Plain agent-like reply may still contain markdown tables
                         if self._looks_like_agent_prose(raw):
@@ -1437,7 +1462,7 @@ def _build_app_class():
                 if strips > 0 and start >= 0 and end == len(log.lines):
                     self._chat_pop_strips(strips)
                     meta = self._chat_write_markups(items, follow=follow)
-                    self._shift_open_tool_starts(start + 1, int(meta["strips"]) - strips)
+                    self._shift_chat_starts(start + 1, int(meta["strips"]) - strips)
                     return {"start": start, "strips": int(meta["strips"])}
                 if strips > 0 and 0 <= start < len(log.lines) and end <= len(log.lines):
                     try:
@@ -1458,7 +1483,7 @@ def _build_app_class():
                                 len(log.lines),
                             )
                             log.refresh()
-                        self._shift_open_tool_starts(end, int(meta["strips"]) - strips)
+                        self._shift_chat_starts(end, int(meta["strips"]) - strips)
                         if follow and getattr(self, "_follow_chat", True) and not self._is_selecting():
                             try:
                                 log.scroll_end(animate=False)
@@ -1765,11 +1790,6 @@ def _build_app_class():
             last = (getattr(self, "_last_agent_reply", None) or "").strip()
             streamed = (self._stream_buf or "").strip()
 
-            if t.startswith(("  ⚙", "  ✓")):
-                if not self._claim_tool_line(t):
-                    return
-                self.log_line(t, style="tool")
-                return
             if t.startswith("[error]") or t.startswith("[ws]"):
                 self.log_line(t, style="error")
                 return
@@ -1812,49 +1832,54 @@ def _build_app_class():
             # (exact-match dedup no longer drops it; log_line allows prefix upgrade).
             self.log_line(final_text, style="agent")
 
-        @on(Input.Submitted, "#chat-input")
-        def on_submit(self, event: Input.Submitted) -> None:
-            """Submit chat line — IME-safe on Windows.
+        def _capturing_value(self) -> bool:
+            return bool(self._await_api_key or self._await_login or self._await_model_field)
 
-            On Windows cmd/Windows Terminal, pressing Enter to confirm an IME
-            candidate often delivers ``Submitted`` with an *empty* value first;
-            the CJK characters arrive a few ms later. Clearing the input
-            immediately (old behavior) made 「你好」vanish with nothing sent.
+        def _submit_context(self) -> tuple:
+            # A prompt can arrive from the socket between a keypress and its
+            # delivery. Enter in an editor must never confirm a new approval.
+            return (
+                id(self._decision),
+                self._await_custom_answer,
+                self._nav_active,
+                self._session_pick_active,
+                id(self._await_api_key),
+                id(self._await_login),
+                id(self._await_model_field),
+                self.mode,
+                self.agent,
+            )
 
-            OpenCode-style fix: never clear on empty Enter; defer briefly so the
-            committed text can land, then read ``Input.value`` again.
-            """
-            # Do NOT clear here — empty Submit must leave room for IME commit
+        @on(ChatInput.Submitted, "#chat-input")
+        def on_submit(self, event: ChatInput.Submitted) -> None:
+            """An Enter belongs to exactly the draft visible at the keypress."""
+            if event.context != self._submit_context():
+                return
             self._submit_gen += 1
             gen = self._submit_gen
-            # Menus: Enter must confirm highlight immediately (no IME defer / empty submit)
-            if (
-                getattr(self, "_decision", None)
-                or getattr(self, "_nav_active", False)
-                or getattr(self, "_session_pick_active", False)
-                or getattr(self, "_slash_items", None)
-                or getattr(self, "_mention_active", False)
-            ):
-                self._complete_submit(gen)
+            menu = (
+                (self._decision and not self._await_custom_answer)
+                or self._nav_active
+                or self._session_pick_active
+                or self._slash_items
+                or self._mention_active
+            )
+            if not (menu or event.value.strip() or self.pending_media or self.pending_skill):
                 return
-            hinted = (event.value or "").strip()
-            if sys.platform == "win32":
-                # Non-empty: short defer (trailing composing char).
-                # Empty: longer defer (Enter was likely IME confirm).
-                delay = 0.05 if (hinted or self.pending_media or self.pending_skill) else 0.15
-                self.set_timer(delay, lambda g=gen: self._complete_submit(g))
+            if sys.platform == "win32" and not menu and not event.explicit:
+                # A Windows IME may deliver the candidate *after* Enter. A changed
+                # draft belongs to the editor and needs a fresh, explicit Enter.
+                self.set_timer(0.08, lambda: self._complete_submit(gen, event))
             else:
-                self._complete_submit(gen)
+                self._complete_submit(gen, event)
 
-        def _complete_submit(self, gen: int) -> None:
-            """Finish a deferred submit; ignore superseded / duplicate timers."""
-            if gen != self._submit_gen:
+        def _complete_submit(self, gen: int, event: ChatInput.Submitted) -> None:
+            if gen != self._submit_gen or event.context != self._submit_context():
                 return
-            # Invalidate further timers for this Enter
             self._submit_gen += 1
-            try:
-                inp = self.query_one("#chat-input", Input)
-            except Exception:
+            submitted = event.value
+            inp = self.query_one("#chat-input", ChatInput)
+            if inp.value != submitted:
                 return
 
             # Decision picker: Enter confirms (or custom-answer capture / number shortcut)
@@ -1866,16 +1891,15 @@ def _build_app_class():
                 else:
                     self._focus_input()
                 return
-            if getattr(self, "_decision", None):
-                line = (inp.value or "").rstrip("\n").strip()
-                inp.value = ""
-                if line.isdigit():
-                    n = int(line)
+            if self._decision:
+                line = inp.value.strip()
+                if line:
                     rows = self._decision.rows
-                    if 1 <= n <= len(rows):
-                        self._decision.index = n - 1
-                        self._decision_confirm()
+                    if not (len(line) <= 6 and line.isdecimal() and 1 <= int(line) <= len(rows)):
+                        self.notify(t("decision_invalid"), timeout=3)
                         return
+                    self._decision.index = int(line) - 1
+                inp.value = ""
                 self._decision_confirm()
                 return
 
@@ -1921,16 +1945,20 @@ def _build_app_class():
                         self._focus_input()
                     return
 
-            line = (inp.value or "").rstrip("\n").strip()
-            if not line and not self.pending_media and not self.pending_skill:
+            # Preserve indentation and blank lines inside pasted code. A multiline
+            # draft starting with a path, /command or +diff is a message.
+            multiline = "\n" in submitted.rstrip("\n")
+            line = submitted.rstrip("\n") if multiline else submitted.strip()
+            if not line.strip() and not self.pending_media and not self.pending_skill:
                 # Truly empty (or IME still open with nothing committed) — keep input
                 self._focus_input()
                 return
 
             # Connect-provider: capture API key (do not echo full key)
-            if getattr(self, "_await_api_key", None):
+            if self._await_api_key:
                 pending = self._await_api_key
                 self._await_api_key = None
+                inp.password = False
                 inp.value = ""
                 self._hide_slash_menu()
                 self._hide_nav()
@@ -1938,7 +1966,7 @@ def _build_app_class():
                 return
 
             # Model parameter edit capture
-            if getattr(self, "_await_model_field", None):
+            if self._await_model_field:
                 pending = self._await_model_field
                 self._await_model_field = None
                 inp.value = ""
@@ -1954,6 +1982,17 @@ def _build_app_class():
                 self._on_login_input(line)
                 return
 
+            is_command = not multiline and line.startswith(("/", "+"))
+            if not is_command:
+                if not self.client.token:
+                    self.log_line(t("not_logged_in"), style="error")
+                    return
+                if self.mode == "solo" and not self.agent:
+                    self.log_line(t("send_select_agent"), style="error")
+                    return
+                if self._queue_paused:
+                    self.log_line(t("queue_paused", n=len(self._send_queue)), style="system")
+                    return
             if line:
                 self._push_input_history(line)
 
@@ -1962,42 +2001,28 @@ def _build_app_class():
             self._hide_session_picker()
             self._hide_nav()
 
-            if line.startswith(("/", "+")):
+            if is_command:
                 self._handle_slash(line)
                 return
 
             skill_snap = dict(self.pending_skill) if self.pending_skill else None
             self.pending_skill = None
-            display = self._compose_skill_display(line, skill_snap)
-            if not display:
-                display = format_pending_chips(self.pending_media) if self.pending_media else ""
-            # Group: don't echo solo-style user bubble — WS new_message already shows [sender] …
             if self.mode == "group":
-                ws = self._compose_skill_ws(line, skill_snap)
-                self._send_plain(ws)
+                self._send_plain(self._compose_skill_ws(line, skill_snap))
                 return
-            if display:
-                self.log_line(display, style="user")
-                self._turn_user_text = line.strip()
-
-            # After Ctrl+C: merge held queue + this input into one turn.
-            if getattr(self, "_hold_queue_after_stop", False):
+            if self._hold_queue_after_stop:
                 self._resume_after_stop(line, skill_snap)
                 return
 
-            # Solo FIFO: queue while a turn is in flight
-            if self._sending:
-                snap = list(self.pending_media)
-                self.pending_media.clear()
-                self._send_queue.append((line, snap, skill_snap))
-                self.log_line(f"Queued (#{len(self._send_queue)}) — will send after current reply", style="system")
+            turn = PendingTurn(line, self.pending_media, skill_snap)
+            self.pending_media = []
+            if self._sending or self._booting:
+                self._send_queue.append(turn)
+                self.log_line(t("queue_added", n=len(self._send_queue)), style="system")
                 self._refresh_chrome()
                 self._focus_input()
                 return
-
-            self._follow_chat = True
-            self._sending = True
-            self._send_solo(line, skill=skill_snap)
+            self._start_turn(turn)
 
         def _resume_after_stop(self, line: str, skill_snap: dict[str, str] | None) -> None:
             """Merge held queue + new input and send as a single agent turn."""
@@ -2005,20 +2030,15 @@ def _build_app_class():
             media_all: list = []
             skill = skill_snap
             while self._send_queue:
-                item = self._send_queue.popleft()
-                if len(item) == 3:
-                    qline, qsnap, qskill = item
-                else:
-                    qline, qsnap = item[0], item[1]
-                    qskill = None
+                qline, qsnap, qskill = self._send_queue.popleft()
                 if (qline or "").strip():
-                    parts.append(qline.strip())
+                    parts.append(qline)
                 if qsnap:
                     media_all.extend(list(qsnap))
                 if qskill:
                     skill = qskill
             if (line or "").strip():
-                parts.append(line.strip())
+                parts.append(line)
             if self.pending_media:
                 media_all.extend(list(self.pending_media))
                 self.pending_media.clear()
@@ -2034,24 +2054,16 @@ def _build_app_class():
             merged = "\n\n".join(parts) if parts else "(attachment)"
             n = len(parts)
             self.log_line(
-                f"Resuming — sending {n} message(s) as one turn" + (f" (+{len(media_all)} media)" if media_all else ""),
+                t("queue_merged", n=n),
                 style="system",
             )
-            self.pending_media = list(media_all)
-
-            # Stop turn may still be winding down — park merged payload for drain.
+            turn = PendingTurn(merged, list(media_all), skill)
             if self._sending:
-                self._send_queue.clear()
-                self._send_queue.append((merged, list(media_all), skill))
-                self.pending_media.clear()
+                self._send_queue.append(turn)
                 self._refresh_chrome()
                 self._focus_input()
                 return
-
-            self._follow_chat = True
-            self._sending = True
-            self._refresh_chrome()
-            self._send_solo(merged, skill=skill)
+            self._start_turn(turn)
 
         def _handle_slash(self, line: str) -> None:
             import contextlib
@@ -2134,17 +2146,24 @@ def _build_app_class():
             else:
                 self._focus_input()
 
-        def action_quit(self) -> None:
+        async def action_quit(self) -> None:
             self._close_bridges()
             self.exit()
 
-        def action_cancel_or_clear(self) -> None:
+        def _stop_current_turn(self) -> None:
+            if not self.bridge or not self.bridge.session_id:
+                raise RuntimeError(t("send_no_session"))
+            self.bridge.send_command("stop_task", {"session_id": self.bridge.session_id})
+            self._stop_requested = self._sending
+            self.bridge.turn_done()
+
+        async def action_cancel_or_clear(self) -> None:
             """Ctrl+C: copy / clear / stop; press again quickly to quit (Claude Code style)."""
             import time
 
             now = time.monotonic()
             if self._ctrl_c_at and (now - self._ctrl_c_at) < 2.0:
-                self.action_quit()
+                await self.action_quit()
                 return
             self._ctrl_c_at = now
 
@@ -2158,25 +2177,25 @@ def _build_app_class():
                 self.notify(t("ctrl_c_copied"), timeout=2)
                 return
 
-            inp = self.query_one("#chat-input", Input)
+            inp = self.query_one("#chat-input", ChatInput)
             if inp.value:
                 inp.value = ""
                 self._hide_slash_menu()
                 self.notify(t("ctrl_c_cleared"), timeout=2)
                 return
 
-            if self.bridge and (
-                self._sending or getattr(self, "_turn_started_at", None) is not None or bool(self._send_queue)
-            ):
+            if self._queue_paused or self._hold_queue_after_stop:
+                self.notify(t("queue_paused" if self._queue_paused else "ctrl_c_stopped_held", n=len(self._send_queue)))
+                return
+            if self.bridge and (self._sending or self._turn_started_at is not None):
                 nq = len(self._send_queue)
                 try:
-                    # Agent-wide stop so parallel/tool work also aborts.
-                    self.bridge.send_command("stop_task", {"all": True})
-                    self.log_line("[system] stop requested (all)", style="system")
-                except Exception:
-                    pass
+                    self._stop_current_turn()
+                except Exception as e:
+                    self.log_line(str(e), style="error")
+                    return
                 # Keep queue for the next Enter — merge into one turn.
-                self._hold_queue_after_stop = True
+                self._hold_queue_after_stop = bool(nq)
                 if nq:
                     self.notify(
                         t("ctrl_c_stopped_held").format(n=nq),
@@ -2192,15 +2211,19 @@ def _build_app_class():
         def action_hide_slash(self) -> None:
             from textual.actions import SkipAction
 
+            self._submit_gen += 1
+
             # Cancel Connect-provider API key capture
             if getattr(self, "_await_api_key", None):
                 self._await_api_key = None
+                self._set_input_password(False)
                 self.log_line("API key capture cancelled", style="system")
                 self._refresh_chrome()
                 self._focus_input()
                 return
             if getattr(self, "_await_model_field", None):
                 self._await_model_field = None
+                self.query_one("#chat-input", ChatInput).value = ""
                 self.log_line("Parameter edit cancelled", style="system")
                 self._refresh_chrome()
                 self._focus_input()
@@ -2209,8 +2232,9 @@ def _build_app_class():
                 self._cancel_login()
                 return
             # Decision card: Esc = dismiss / deny / ignore
-            if getattr(self, "_await_custom_answer", False):
+            if self._await_custom_answer:
                 self._await_custom_answer = False
+                self.query_one("#chat-input", ChatInput).value = ""
                 self._paint_decision()
                 self._refresh_chrome()
                 self._focus_input()
@@ -2259,28 +2283,29 @@ def _build_app_class():
                 self._confirm_mention()
                 return
 
+            if self._capturing_value():
+                return
+
             # Slash palette: Tab only fills the highlighted text (never executes)
             if self._slash_items:
                 idx = max(0, min(self._slash_index, len(self._slash_items) - 1))
                 choice = (self._slash_items[idx] or "").strip()
                 if choice:
-                    inp = self.query_one("#chat-input", Input)
+                    inp = self.query_one("#chat-input", ChatInput)
                     inp.value = choice + " "
-                    inp.cursor_position = len(inp.value)
                     self._hide_slash_menu()
                     self._refresh_slash_menu(inp.value)
                     self._focus_input()
                 return
 
-            inp = self.query_one("#chat-input", Input)
+            inp = self.query_one("#chat-input", ChatInput)
             value = inp.value or ""
             # Mid-/ command without open palette: complete first match into input
-            if value.startswith(("/", "+")):
+            if "\n" not in value and value.startswith(("/", "+")):
                 matches = slash_completions(value, limit=1)
                 if matches:
                     choice = matches[0][0]
                     inp.value = choice + " "
-                    inp.cursor_position = len(inp.value)
                     self._refresh_slash_menu(inp.value)
                     self._focus_input()
                     return
@@ -2357,6 +2382,10 @@ def _build_app_class():
                 self._paint_slash_menu()
                 return
             # No menu → bash-style previous input
+            if self._capturing_value() or not self.query_one("#chat-input", ChatInput).at_history_boundary(
+                previous=True
+            ):
+                raise SkipAction()
             if self._history_up():
                 return
             raise SkipAction()
@@ -2406,6 +2435,10 @@ def _build_app_class():
                 self._paint_slash_menu()
                 return
             # No menu → bash-style next input / restore draft
+            if self._capturing_value() or not self.query_one("#chat-input", ChatInput).at_history_boundary(
+                previous=False
+            ):
+                raise SkipAction()
             if self._history_down():
                 return
             raise SkipAction()
@@ -2414,37 +2447,15 @@ def _build_app_class():
             return os.path.join(os.path.expanduser("~"), ".opensquad", "tui_input_history")
 
         def _load_input_history(self) -> None:
-            path = self._input_history_path()
-            try:
-                if os.path.isfile(path):
-                    with open(path, encoding="utf-8") as f:
-                        lines = [ln.rstrip("\n") for ln in f.readlines()]
-                    self._input_history = [ln for ln in lines if ln.strip()][-500:]
-            except Exception:
-                self._input_history = []
-
-        def _persist_input_history(self) -> None:
-            path = self._input_history_path()
-            try:
-                os.makedirs(os.path.dirname(path), exist_ok=True)
-                with open(path, "w", encoding="utf-8") as f:
-                    f.write("\n".join(self._input_history[-500:]))
-                    if self._input_history:
-                        f.write("\n")
-            except Exception:
-                pass
+            self._input_history = input_history.read_history(self._input_history_path())
 
         def _push_input_history(self, line: str) -> None:
             """Record a submitted line (bash history semantics)."""
             text = (line or "").rstrip("\n")
             if not text.strip():
                 return
-            # Never store secrets from capture modes
-            if (
-                getattr(self, "_await_api_key", None)
-                or getattr(self, "_await_model_field", None)
-                or getattr(self, "_await_login", None)
-            ):
+            # Never store secrets from capture modes.
+            if self._capturing_value():
                 return
             hist = self._input_history
             if hist and hist[-1] == text:
@@ -2452,11 +2463,11 @@ def _build_app_class():
                 self._input_hist_draft = ""
                 return
             hist.append(text)
-            if len(hist) > 500:
-                del hist[:-500]
+            if len(hist) > input_history.LIMIT:
+                del hist[: -input_history.LIMIT]
             self._input_hist_index = None
             self._input_hist_draft = ""
-            self._persist_input_history()
+            input_history.record_history(self._input_history_path(), text)
 
         def _history_up(self) -> bool:
             """↑ previous entry. Returns True if handled."""
@@ -2464,7 +2475,7 @@ def _build_app_class():
             if not hist:
                 return False
             try:
-                inp = self.query_one("#chat-input", Input)
+                inp = self.query_one("#chat-input", ChatInput)
             except Exception:
                 return False
             if self._input_hist_index is None:
@@ -2473,7 +2484,6 @@ def _build_app_class():
             else:
                 self._input_hist_index = max(0, self._input_hist_index - 1)
             inp.value = hist[self._input_hist_index]
-            inp.cursor_position = len(inp.value or "")
             return True
 
         def _history_down(self) -> bool:
@@ -2482,17 +2492,15 @@ def _build_app_class():
             if self._input_hist_index is None:
                 return False
             try:
-                inp = self.query_one("#chat-input", Input)
+                inp = self.query_one("#chat-input", ChatInput)
             except Exception:
                 return False
             if self._input_hist_index >= len(hist) - 1:
                 self._input_hist_index = None
                 inp.value = self._input_hist_draft
-                inp.cursor_position = len(inp.value or "")
                 return True
             self._input_hist_index += 1
             inp.value = hist[self._input_hist_index]
-            inp.cursor_position = len(inp.value or "")
             return True
 
         def _sync_prompt_dock_menu(self) -> None:
@@ -2684,7 +2692,7 @@ def _build_app_class():
                 self._hide_mention_menu()
                 return
             try:
-                inp = self.query_one("#chat-input", Input)
+                inp = self.query_one("#chat-input", ChatInput)
             except Exception:
                 self._hide_mention_menu()
                 return
@@ -2696,7 +2704,6 @@ def _build_app_class():
             else:
                 new_val = value.rstrip() + f" @{name} "
             inp.value = new_val
-            inp.cursor_position = len(new_val)
             self._hide_mention_menu()
             self._focus_input()
 
@@ -2770,11 +2777,15 @@ def _build_app_class():
                 self._slash_index = 0
             self._paint_slash_menu()
 
-        @on(Input.Changed, "#chat-input")
-        def on_input_changed(self, event: Input.Changed) -> None:
-            val = event.value or ""
-            if getattr(self, "_decision", None):
+        @on(ChatInput.Changed, "#chat-input")
+        def on_input_changed(self, event: ChatInput.Changed) -> None:
+            if self._decision or self._capturing_value():
                 return
+            if event.text_area.document.line_count > 1:
+                self._hide_slash_menu()
+                self._hide_mention_menu()
+                return
+            val = event.text_area.text
             if self._nav_active or self._session_pick_active:
                 if val.startswith(("/", "+")):
                     self._hide_nav()
@@ -2787,6 +2798,38 @@ def _build_app_class():
                 return
             self._hide_slash_menu()
             self._refresh_mention_menu(val)
+
+        def _reset_session_view(self) -> None:
+            """Drop output and unresolved choices that belonged to the previous session."""
+            self._submit_gen += 1
+            self._decision_queue.clear()
+            if self._decision:
+                self._hide_decision()
+            if self._live_side_open:
+                self._close_live_side()
+            self.query_one("#live-side", RichLog).clear()
+            self._side_hub = SideStreamHub()
+            self._live_side_key = None
+            self.query_one("#chat-log", RichLog).clear()
+            self._open_tools.clear()
+            self._detail_blocks.clear()
+            self._last_agent_reply = ""
+            self._committed_agent_meta = None
+            self._think_gen += 1
+            self._think_pending = False
+            self._think_buf_latest = ""
+            self._last_flushed_think = ""
+            self._stream_buf = ""
+            self._reply_flushed = False
+            self._reset_live_reply_state()
+            self._hide_live_think()
+            self._session_out_tokens = 0
+            self._turn_out_display = 0
+            self._turn_out_target = 0
+            self._last_turn_out = 0
+            self._last_turn_elapsed = None
+            self._token_used = 0
+            self._token_max = 0
 
         def action_clear_log(self) -> None:
             self.clear_chat_view(note=t("screen_cleared"))
@@ -2803,27 +2846,23 @@ def _build_app_class():
                 self._think_buf_latest = ""
                 self._think_pending = False
                 self._open_tools = {}
-                self._open_tool_keys = set()
-                self._done_tool_keys = set()
-                self._last_tool_result_key = ""
                 self._last_flushed_think = ""
                 self._detail_blocks = []
-                self._tool_detail_pending = {}
-                self._tool_args_by_key = {}
                 self._reply_flushed = False
                 self._reset_live_reply_state()
                 self._stop_shimmer_timer()
                 self._stop_turn_meter_timer()
                 self._last_agent_reply = ""
                 self._committed_agent_meta = None
-                self._turn_user_text = ""
-                self._sending = False
+                if not self._sending:
+                    self._turn_user_text = ""
                 try:
                     self._hide_live_think()
                 except Exception:
                     pass
                 try:
-                    self.end_wait()
+                    if not self._sending:
+                        self.end_wait()
                 except Exception:
                     pass
                 msg = (note or t("screen_cleared")).strip()
@@ -2905,7 +2944,7 @@ def _build_app_class():
         @staticmethod
         def _compose_skill_ws(line: str, skill: dict[str, str] | None) -> str:
             """Wire content for agent: optional <user_send_skill> prefix (same as Web)."""
-            text = (line or "").strip()
+            text = line or ""
             if not skill:
                 return text
             dir_name = str(skill.get("dir") or "").strip()
@@ -2917,7 +2956,7 @@ def _build_app_class():
         @staticmethod
         def _compose_skill_display(line: str, skill: dict[str, str] | None) -> str:
             """User-visible line: /skillName + optional text (no XML)."""
-            text = (line or "").strip()
+            text = line or ""
             if not skill:
                 return text
             dir_name = str(skill.get("dir") or "").strip()
@@ -2935,7 +2974,7 @@ def _build_app_class():
             if self.mode == "group":
                 self._send_group(line)
             else:
-                self._send_solo(line)
+                self._start_turn(PendingTurn(line, [], None))
 
         @work(thread=True, group="group-action")
         def _group_numeric_reply_work(self, line: str) -> None:
@@ -2950,14 +2989,22 @@ def _build_app_class():
             # Not a card shortcut — fall through as a normal group message
             self._send_group(line)
 
-        @work(thread=True, group="chat-send")
-        def _send_solo(self, line: str, skill: dict[str, str] | None = None) -> None:
-            from opensquad.cli.commands.chat_cmd import AgentWsError
+        def _start_turn(self, turn: PendingTurn) -> None:
+            """Claim a FIFO item and its attachments on the UI thread."""
+            self._follow_chat = True
+            self._sending = True
+            self._turn_user_text = turn.line.strip()
+            display = self._compose_skill_display(turn.line, turn.skill)
+            if turn.media:
+                display = (display + "\n" + format_pending_chips(turn.media)).strip("\n")
+            if display:
+                self.log_line(display, style="user")
+            self._refresh_chrome()
+            self._send_solo(turn)
 
-            if not self.agent:
-                self.log_line("Select an agent: /agent <name> or /start <name>", style="error")
-                self._sending = False
-                return
+        @work(thread=True, group="chat-send")
+        def _send_solo(self, turn: PendingTurn) -> None:
+            """Send one snapshot. Never consume the user's next draft from a worker."""
             self._stream_buf = ""
             self._reply_flushed = False
             self._reset_live_reply_state()
@@ -2965,112 +3012,127 @@ def _build_app_class():
             self._stop_turn_meter_timer()
             self._last_agent_reply = ""
             self._committed_agent_meta = None
-            self._turn_user_text = (line or "").strip() or getattr(self, "_turn_user_text", "")
             self._think_buf_latest = ""
             self._think_pending = False
-            self._open_tools = {}
-            self._last_tool_result_key = ""
-            self._think_gen = int(getattr(self, "_think_gen", 0) or 0) + 1
-            try:
-                self.call_from_thread(self._hide_live_think)
-            except Exception:
-                pass
-            already = bool(self.bridge and getattr(self.bridge, "is_open", False))
+            self._think_gen += 1
+            self.call_from_thread(self._hide_live_think)
+            already = bool(self.bridge and self.bridge.agent == self.agent and self.bridge.is_open)
             self._begin_turn_meter()
-            self.begin_wait(t("wait_connecting") if not already else t("wait_thinking"))
+            self.begin_wait(t("wait_thinking") if already else t("wait_connecting"))
+            sent = completed = False
             try:
-                if not already:
-                    if not self._ensure_agent_connected(self.agent):
-                        self.log_line("Agent not ready — try /start then send again", style="error")
-                        return
-                if not self.bridge:
+                if not self.agent or (not already and not self._ensure_agent_connected(self.agent)):
+                    self.log_line(t("send_not_ready"), style="error")
                     return
-                if not self._ensure_new_session():
-                    self.log_line("Session not ready — try /new or /start", style="error")
+                if not self.bridge or not self._ensure_new_session():
+                    self.log_line(t("send_no_session"), style="error")
                     return
+                bridge = self.bridge
                 images: list[str] = []
-                attachments: list[dict] = []
-                chips = []
-                for media in list(self.pending_media):
+                attachments: list[dict[str, Any]] = []
+                for media in turn.media:
+                    self.update_wait(t("send_upload", name=media.label))
                     try:
                         upload_for_agent(self.client, self.agent, media)
-                        chips.append(chip_label(media))
                         if media.kind == "image" and media.uploaded_path:
                             images.append(media.uploaded_path)
-                        else:
+                        elif media.uploaded_url:
                             attachments.append(
-                                {
-                                    "name": media.label,
-                                    "url": media.uploaded_url or "",
-                                    "size": media.size,
-                                    "type": media.kind,
-                                }
+                                {"name": media.label, "url": media.uploaded_url, "size": media.size, "type": media.kind}
                             )
+                        else:
+                            raise ValueError(t("send_no_url"))
                     except Exception as e:
-                        self.log_line(f"upload failed {media.label}: {e}", style="error")
-                self.pending_media.clear()
-                # Prefer explicit skill snap from submit/queue; fall back to pending
-                skill_snap = skill if skill is not None else (dict(self.pending_skill) if self.pending_skill else None)
-                if skill is None and self.pending_skill:
-                    self.pending_skill = None
-                ws_content = self._compose_skill_ws(line, skill_snap)
-                self.call_from_thread(self._refresh_chrome)
-                if chips:
-                    self.log_line(f"sending with: {' '.join(chips)}", style="system")
-                if skill_snap and skill_snap.get("dir"):
-                    self.log_line(f"skill /{skill_snap['dir']}", style="system")
+                        self.log_line(t("send_upload_failed", name=media.label, error=e), style="error")
+                        return
+                if self._hold_queue_after_stop or self._stop_requested:
+                    return
                 self.update_wait(t("wait_thinking"))
-                try:
-                    self.bridge.turn_reset()
-                    self.bridge.send_chat(
-                        ws_content,
-                        images=images or None,
-                        attachments=attachments or None,
-                    )
-                    self.bridge.wait_turn(timeout=600)
-                except AgentWsError as e:
-                    self.log_line(str(e), style="error")
-                except Exception as e:
-                    self.log_line(f"send failed: {e}", style="error")
+                bridge.turn_reset()
+                bridge.send_chat(
+                    self._compose_skill_ws(turn.line, turn.skill),
+                    images=images or None,
+                    attachments=attachments or None,
+                )
+                sent = True
+                if not bridge.wait_turn(timeout=600):
+                    self.log_line(t("send_timeout"), style="error")
+                elif bridge.turn_error == "agent_crash":
+                    self.log_line(t("agent_disconnected"), style="error")
+                elif bridge.turn_error:
+                    self.log_line(t("send_unconfirmed"), style="error")
+                else:
+                    completed = True
+            except Exception as e:
+                self.log_line(t("send_failed", error=e), style="error")
             finally:
                 if self._think_pending:
                     self._flush_thinking_to_log()
                 if (self._stream_buf or "").strip() and not self._reply_flushed:
                     self._flush_reply_to_log()
-                self._sending = False
                 self._stream_buf = ""
                 self._reply_flushed = False
                 self._reset_live_reply_state()
                 self._stop_shimmer_timer()
                 self._stop_turn_meter_timer()
-                # keep _last_agent_reply so a late on_line cannot reprint the same turn
                 self._end_turn_meter()
                 self.end_wait()
-                self.call_from_thread(self._focus_input)
-                self.call_from_thread(self._drain_send_queue)
+                self.call_from_thread(self._finish_send, turn, sent, completed)
+
+        def _finish_send(self, turn: PendingTurn, sent: bool, completed: bool) -> None:
+            self._finish_open_tools(stopped=self._stop_requested)
+            self._sending = False
+            if not completed and not self._stop_requested:
+                # Before handoff we can restore the original prompt. Once sent,
+                # a lost response must never cause an automatic duplicate send.
+                if not sent:
+                    inp = self.query_one("#chat-input", ChatInput)
+                    if not (
+                        inp.value
+                        or self._capturing_value()
+                        or self._decision
+                        or self._nav_active
+                        or self.pending_media
+                        or self.pending_skill
+                        or self._send_queue
+                    ):
+                        inp.value = turn.line
+                        self.pending_media = turn.media
+                        self.pending_skill = turn.skill
+                        self.log_line(t("send_restored"), style="system")
+                    else:
+                        self._send_queue.appendleft(turn)
+                self._pause_send_queue()
+            self._stop_requested = False
+            self._focus_input()
+            self._drain_send_queue()
+
+        def _pause_send_queue(self) -> None:
+            self._queue_paused = bool(self._send_queue)
+            if self._queue_paused:
+                self.log_line(t("queue_paused", n=len(self._send_queue)), style="system")
+
+        def action_resume_queue(self) -> None:
+            from textual.actions import SkipAction
+
+            if (
+                not self._queue_paused
+                or self._capturing_value()
+                or self._decision
+                or self._nav_active
+                or self._session_pick_active
+            ):
+                raise SkipAction()
+            self._queue_paused = False
+            self._drain_send_queue()
 
         def _drain_send_queue(self) -> None:
-            if self._sending or self.mode == "group":
+            if self._sending or self._booting or self.mode == "group":
                 return
-            # Ctrl+C hold: wait for the next user Enter to merge+resume.
-            if getattr(self, "_hold_queue_after_stop", False):
+            if self._hold_queue_after_stop or self._queue_paused or not self._send_queue:
                 self._refresh_chrome()
                 return
-            if not self._send_queue:
-                self._refresh_chrome()
-                return
-            item = self._send_queue.popleft()
-            if len(item) == 3:
-                line, snap, skill_snap = item
-            else:
-                line, snap = item[0], item[1]
-                skill_snap = None
-            self.pending_media = list(snap)
-            self.log_line(f"Dequeued — sending next ({len(self._send_queue)} left)", style="system")
-            self._follow_chat = True
-            self._sending = True
-            self._refresh_chrome()
-            self._send_solo(line, skill=skill_snap)
+            self._start_turn(self._send_queue.popleft())
 
         @work(thread=True)
         def _send_group(self, line: str) -> None:
@@ -3111,39 +3173,48 @@ def _build_app_class():
             self._log_verbose(f"Starting agent '{target}'…")
             self._bootstrap_agent(target, then_new=False)
 
-        @work(thread=True, exclusive=True, group="agent-boot")
+        def _busy_switching(self) -> bool:
+            if self._sending or self._booting or self._send_queue:
+                self.log_line(t("switch_busy"), style="system")
+                return True
+            return False
+
         def _bootstrap_agent(self, name: str, then_new: bool = False) -> None:
-            # begin_wait may already be set by on_mount; keep a single wait gen
-            if not getattr(self, "_wait_label", None):
+            if self._busy_switching():
+                return
+            if name != self.agent or then_new:
+                if self._session_current_id or name != self.agent:
+                    self._reset_session_view()
+                    self._welcome_posted = False
+                self._session_current_id = None
+                self._session_pick_items = []
+            self.agent = name
+            self._needs_new_session = then_new or not self._session_current_id
+            self._booting = True
+            self._bootstrap_worker(name)
+
+        @work(thread=True, exclusive=True, group="agent-boot")
+        def _bootstrap_worker(self, name: str) -> None:
+            if not self._wait_label:
                 self.begin_wait(t("wait_preparing"))
+            ready = False
             try:
-                ok = self._ensure_agent_connected(name)
-                if ok:
-                    self._log_verbose(f"Connected to agent '{name}' (solo)")
-                    if then_new:
-                        self._needs_new_session = True
-                        self._ensure_new_session()
-                else:
-                    self.log_line(
-                        f"Agent '{name}' not ready yet. Retry /start or wait and /new",
-                        style="error",
-                    )
+                ready = self._ensure_agent_connected(name) and self._ensure_new_session()
+                if not ready:
+                    self.log_line(t("send_not_ready"), style="error")
+            except Exception as exc:
+                self.log_line(t("send_failed", error=exc), style="error")
             finally:
                 self.end_wait()
+                self.call_from_thread(self._after_boot, ready)
 
-                def _after() -> None:
-                    self._sync_status_from_agent(name)
-                    self._post_welcome_card()
-                    self._refresh_chrome()
-                    self._focus_input()
-
-                try:
-                    self.call_from_thread(_after)
-                except Exception:
-                    try:
-                        _after()
-                    except Exception:
-                        pass
+        def _after_boot(self, ready: bool) -> None:
+            self._booting = False
+            self._post_welcome_card()
+            if not ready:
+                self._pause_send_queue()
+            self._focus_input()
+            self._drain_send_queue()
 
         def _lookup_agent(self, name: str) -> dict[str, Any] | None:
             try:
@@ -3151,7 +3222,7 @@ def _build_app_class():
             except Exception:
                 return None
             for a in data.get("agents") or []:
-                if a.get("dir_name") == name or a.get("agent_id") == name:
+                if name in (a.get("dir_name"), a.get("agent_id"), a.get("agent_name")):
                     return a
             return None
 
@@ -3159,18 +3230,16 @@ def _build_app_class():
             info = self._lookup_agent(name)
             return bool(info and info.get("ready"))
 
-        def _start_agent_process(self, name: str, *, force_restart: bool = False) -> None:
+        def _start_agent_process(self, name: str) -> bool:
+            self.update_wait(t("wait_boot_agent", name=name))
             try:
-                if force_restart:
-                    self.update_wait(t("wait_boot_agent", name=name) + " (restart)")
-                    self.client.admin_post(f"agents/{name}/restart")
-                else:
-                    self.update_wait(t("wait_boot_agent", name=name))
-                    self.client.admin_post(f"agents/{name}/start")
+                self.client.admin_post(f"agents/{name}/start")
             except Exception as e:
                 msg = str(e).lower()
                 if "already" not in msg and "running" not in msg:
-                    self.log_line(f"agent start: {e}", style="system")
+                    self.log_line(f"agent start: {e}", style="error")
+                    return False
+            return True
 
         def _wait_agent_ready(self, name: str, timeout: float = 90.0) -> bool:
             import time
@@ -3200,24 +3269,25 @@ def _build_app_class():
             if not self.client.token:
                 self.log_line("Login required: /login", style="error")
                 return False
+            if self.bridge and (self.bridge.agent != name or self._needs_new_session):
+                self.bridge.close()
+                self.bridge = None
             self.agent = name
-            # Session project path = cmd cwd at TUI launch (before first turn)
-            self._sync_agent_cwd_from_launch(name)
             info = self._lookup_agent(name)
-            if info and info.get("ready"):
+            if not info:
+                self.log_line(t("agent_missing", name=name), style="error")
+                return False
+            if info.get("ready"):
                 self.update_wait(t("wait_boot_ws", name=name))
                 ok = self._connect_agent_sync(name)
                 if ok:
                     remember_agent(name)
                 return ok
 
-            # Process alive but not in Gateway registry → restart so it re-registers
-            if info and info.get("process_status") == "running" and not info.get("ready"):
-                self._log_verbose(f"{name} process running but registry offline — restarting…")
-                self._start_agent_process(name, force_restart=True)
-            else:
-                self._start_agent_process(name, force_restart=False)
-
+            # A running agent may be registering or serving the Web tab.
+            # Opening a terminal must not restart that process.
+            if info.get("process_status") != "running" and not self._start_agent_process(info.get("dir_name") or name):
+                return False
             if not self._wait_agent_ready(name):
                 return False
             self.update_wait(t("wait_boot_ws", name=name))
@@ -3234,7 +3304,7 @@ def _build_app_class():
                 self.bridge = None
             self.agent = name
             self._agent_paused = False
-            self.bridge = AgentBridge(self.client, name, interactive=True)
+            self.bridge = AgentBridge(self.client, name, interactive=True, require_session=True)
             self.bridge.on_line = lambda t: self.on_agent_line(t)
             self.bridge.on_stream = lambda c: self.log_stream(c)
             self.bridge.on_thinking = lambda buf: self.log_thinking(buf)
@@ -3253,24 +3323,21 @@ def _build_app_class():
             self.bridge.on_side_chunk = lambda key, kind, title, text, fresh=False: self.call_from_thread(
                 lambda k=key, kd=kind, t=title, x=text, f=fresh: self._on_side_chunk(k, kd, t, x, fresh=f)
             )
-            self.bridge.on_side_summary = lambda s: self.call_from_thread(
-                lambda msg=s: self.log_line(msg, style="tool")
-            )
+            self.bridge.on_tool_event = lambda event: self._schedule_ui(self._on_tool_event, event)
             self.bridge.on_side_done = lambda key: self.call_from_thread(lambda k=key: self._on_side_done(k))
             self.bridge.on_decision = lambda evt, data: self.call_from_thread(
                 lambda e=evt, d=data: self._on_bridge_decision(e, d if isinstance(d, dict) else {})
             )
             self.bridge.on_file_diff = lambda lines: self.log_file_diff(lines)
             self.bridge.on_plan = lambda payload: self.log_plan_payload(payload)
-            self.bridge.on_tool_detail = lambda name, cid, text: self._on_tool_detail(name, cid, text)
             self._sync_status_from_agent(name)
             try:
                 # Longer retries: process may still be binding after ready=true
                 self.bridge.connect(retries=12, delay=0.35)
-                try:
-                    self.bridge.send_command("request_token_stats")
-                except Exception:
-                    pass
+                if self._session_current_id and not self._needs_new_session:
+                    self.bridge.watch_session(self._session_current_id)
+                else:
+                    self._needs_new_session = True
                 self.call_from_thread(self._refresh_chrome)
                 return True
             except AgentWsError as e:
@@ -3352,6 +3419,8 @@ def _build_app_class():
             self._bootstrap_agent(name, then_new=False)
 
         def join_group(self, group_ref: str) -> None:
+            if self._busy_switching():
+                return
             if not self.client.token:
                 self.log_line("Login first: /login", style="error")
                 return
@@ -3457,7 +3526,7 @@ def _build_app_class():
         def _set_input_password(self, on: bool) -> None:
             """Toggle password masking on #chat-input (login / secrets)."""
             try:
-                inp = self.query_one("#chat-input", Input)
+                inp = self.query_one("#chat-input", ChatInput)
                 inp.password = bool(on)
             except Exception:
                 pass
@@ -3478,6 +3547,7 @@ def _build_app_class():
             self._focus_input()
 
         def _cancel_login(self) -> None:
+            self.query_one("#chat-input", ChatInput).value = ""
             self._await_login = None
             self._set_input_password(False)
             self.log_line(t("login_cancelled"), style="system")

@@ -365,6 +365,10 @@ class AgentMemory:
         long_threshold=80,
         core_ratio=0.2,
         important_ratio=0.4,
+        min_relevance_share=0.0,
+        require_exact_match=False,
+        require_distinctive_term=False,
+        distinctive_share=0.1,
     ):
         """
         Multi-level memory query; returns a result ready to inject into a prompt.
@@ -433,6 +437,10 @@ class AgentMemory:
             long_threshold=long_threshold,
             core_ratio=core_ratio,
             important_ratio=important_ratio,
+            min_relevance_share=min_relevance_share,
+            require_exact_match=require_exact_match,
+            require_distinctive_term=require_distinctive_term,
+            distinctive_share=distinctive_share,
         )
 
         # Attach time parse info
@@ -1281,6 +1289,9 @@ class AgentMemory:
                 return
             try:
                 self.load(self._data_dir)
+                # One-off, marker-guarded: entries written before topic
+                # tokenisation only carry the whole-topic keyword.
+                self._store.migrate_topic_tokens()
             except Exception:
                 # Keep _loaded=False so a later call retries the load.
                 pass

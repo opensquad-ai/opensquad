@@ -7,6 +7,8 @@ import json
 import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -15,9 +17,13 @@ from opensquad.session_manager import SessionManager
 from opensquad.session_parallel import (
     MAX_PARALLEL_TURNS,
     ParallelTurnScheduler,
+    TurnLocal,
+    get_turn_local,
     is_external_channel,
     is_external_ingress,
+    reset_turn_local,
     resolve_primary_session_id,
+    set_turn_local,
 )
 
 
@@ -441,3 +447,181 @@ async def test_dispatcher_process_queue_starts_primary_turn(tmp_path: Path, monk
 
     assert started, "expected a primary turn to be scheduled"
     assert started[0][0] == primary
+
+
+@pytest.fixture
+def parallel_guard_runner(tmp_path, monkeypatch):
+    """Real turn entry/result handling; no model, gateway or live workspace I/O."""
+    from opensquad import agent_mode, event_pipeline, session_model, structured_log
+    from opensquad import runner as runner_mod
+    from opensquad._runner import _turn_loop
+
+    runner = object.__new__(runner_mod.AgentRunner)
+    runner._root_tl = TurnLocal(
+        sid="root",
+        parallel_scheduled_mode=True,
+        sched_any_tool=True,
+        sched_continue_count=99,
+        auth_fallback_used=True,
+    )
+    runner._agent_id = "test-scheduled-guard"
+    runner._agent_dir = str(tmp_path)
+    runner._plugin_manager = None
+    runner._parallel_scheduler = None
+    runner._session_chat_apis = {}
+    runner._session_agent_modes = {}
+    runner.tool_call_strategy = SimpleNamespace()
+    runner.tool_registry = SimpleNamespace(call=AsyncMock(side_effect=AssertionError("no tool expected")))
+    for name in ("_load_history", "_record_task_checkpoint", "_setup_event_dispatch"):
+        setattr(runner, name, Mock())
+    for name in ("_setup_prompt", "_emit", "_emit_busy_sessions", "_maybe_emit_idle", "_broadcast_token_stats"):
+        setattr(runner, name, AsyncMock())
+
+    sm = Mock(session_data={"messages": [], "events": []})
+    sm.get_focused_session_id.return_value = ""
+    monkeypatch.setattr(runner_mod, "_get_session_manager", lambda: sm)
+    monkeypatch.setattr(_turn_loop, "_get_session_manager", lambda: sm)
+    state = SimpleNamespace(set_state=AsyncMock())
+    monkeypatch.setattr(runner_mod, "_get_state_manager", lambda: state)
+    hub = InputHub()
+    monkeypatch.setattr(hub, "_check_session_cwd", Mock())
+    monkeypatch.setattr(runner_mod, "input_hub", hub)
+    monkeypatch.setattr(event_pipeline, "event_pipeline", Mock(drain_sync=Mock(return_value=[])))
+    monkeypatch.setattr(structured_log, "set_trace_id", Mock())
+    monkeypatch.setattr(agent_mode, "_session_modes", {})
+    monkeypatch.setattr(agent_mode, "_mode_provider", None)
+    monkeypatch.setattr(agent_mode, "_current_mode", agent_mode.MODE_PLAN)
+    # Keep the outer safety limit above the guard budget: it must not end the test.
+    monkeypatch.setattr(runner_mod, "syscfg", {"max_turns": runner_mod._SCHED_CONTINUE_MAX + 10})
+    monkeypatch.setattr(
+        session_model,
+        "bind_for_turn",
+        AsyncMock(side_effect=lambda _runner, sid, **kwargs: runner._session_chat_apis[sid]),
+    )
+
+    def add_api(sid, side_effect):
+        api = SimpleNamespace(
+            chat=AsyncMock(side_effect=side_effect),
+            req=[],
+            model="mock-model",
+            base_url="",
+            enable_repetition_check=False,
+        )
+        runner._session_chat_apis[sid] = api
+        return api
+
+    yield runner, add_api
+    runner.tool_registry.call.assert_not_awaited()
+    # The entry catches exceptions, so API call counts alone cannot prove success.
+    assert not [call for call in runner._emit.await_args_list if call.args[0] == "error"]
+
+
+def _guard_state(tl):
+    return tl.parallel_scheduled_mode, tl.sched_any_tool, tl.sched_continue_count, tl.auth_fallback_used
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scheduled", [True, False], ids=["scheduled", "ordinary"])
+@pytest.mark.parametrize("inherit_turn", [False, True], ids=["root", "old-turn"])
+async def test_parallel_turn_scheduled_guard_is_local(parallel_guard_runner, scheduled, inherit_turn):
+    from opensquad.runner import _SCHED_CONTINUE_MAX, _SCHED_CONTINUE_PROMPT
+
+    runner, add_api = parallel_guard_runner
+    previous = TurnLocal(sid="old", sched_any_tool=True, sched_continue_count=7, auth_fallback_used=True)
+    states = []
+    turns = []
+
+    async def announce_only(*args, **kwargs):
+        tl = get_turn_local()
+        turns.append(tl)
+        states.append(_guard_state(tl))
+        return {"text": "<to_user>我先启动任务监控，然后执行检查。</to_user>", "tool_data": None}
+
+    api = add_api("pane", announce_only)
+    token = set_turn_local(previous if inherit_turn else None)
+    try:
+        await runner._parallel_session_turn(
+            "pane", {"content": "检查任务", "user_id": "scheduled-task:exec-1" if scheduled else "user-1"}
+        )
+        expected_count = _SCHED_CONTINUE_MAX + 1 if scheduled else 1
+        assert api.chat.await_count == expected_count
+        assert states == [(scheduled, False, i, False) for i in range(expected_count)]
+        assert all(tl is turns[0] for tl in turns)
+        assert turns[0] is not runner._root_tl and turns[0] is not previous
+        assert [call.args[0] for call in api.chat.await_args_list] == ["检查任务"] + [_SCHED_CONTINUE_PROMPT] * (
+            expected_count - 1
+        )
+        assert _guard_state(runner._root_tl) == (True, True, 99, True)
+        assert _guard_state(previous) == (False, True, 7, True)
+        assert get_turn_local() is (previous if inherit_turn else None)
+    finally:
+        reset_turn_local(token)
+
+
+@pytest.mark.asyncio
+async def test_parallel_turn_scheduled_guards_survive_interleaving(parallel_guard_runner):
+    from opensquad.runner import _SCHED_CONTINUE_MAX
+
+    runner, add_api = parallel_guard_runner
+    paused = {sid: asyncio.Event() for sid in ("a", "b")}
+    release = asyncio.Event()
+    locals_by_sid = {}
+    counts = {sid: [] for sid in ("a", "b", "ordinary")}
+
+    async def announce_only(*args, **kwargs):
+        tl = get_turn_local()
+        locals_by_sid[tl.sid] = tl
+        counts[tl.sid].append(tl.sched_continue_count)
+        if len(counts[tl.sid]) == 1:
+            assert _guard_state(tl) == (tl.sid != "ordinary", False, 0, False)
+            # Simulate a fallback already consumed by this turn before a sibling starts.
+            tl.auth_fallback_used = True
+        if (tl.sid == "a" and tl.sched_continue_count == 1) or (tl.sid == "b" and tl.sched_continue_count == 2):
+            paused[tl.sid].set()
+            await release.wait()
+        return {"text": "<to_user>我先制定检查计划，再开始执行。</to_user>", "tool_data": None}
+
+    for sid in counts:
+        add_api(sid, announce_only)
+
+    tasks = []
+    token = set_turn_local(None)
+    try:
+        tasks.append(
+            asyncio.create_task(runner._parallel_session_turn("a", {"content": "A", "user_id": "scheduled-task:a"}))
+        )
+        await asyncio.wait_for(paused["a"].wait(), timeout=2)
+        # Tasks inherit their creator's ContextVar value. Starting B must not reset A.
+        inherited = set_turn_local(locals_by_sid["a"])
+        try:
+            tasks.append(
+                asyncio.create_task(runner._parallel_session_turn("b", {"content": "B", "user_id": "scheduled-task:b"}))
+            )
+        finally:
+            reset_turn_local(inherited)
+        await asyncio.wait_for(paused["b"].wait(), timeout=2)
+        inherited = set_turn_local(locals_by_sid["b"])
+        try:
+            await runner._parallel_session_turn("ordinary", {"content": "普通聊天", "user_id": "user"})
+            assert get_turn_local() is locals_by_sid["b"]
+        finally:
+            reset_turn_local(inherited)
+
+        assert _guard_state(locals_by_sid["a"]) == (True, False, 1, True)
+        assert _guard_state(locals_by_sid["b"]) == (True, False, 2, True)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2)
+        assert counts == {
+            "a": list(range(_SCHED_CONTINUE_MAX + 1)),
+            "b": list(range(_SCHED_CONTINUE_MAX + 1)),
+            "ordinary": [0],
+        }
+        assert _guard_state(runner._root_tl) == (True, True, 99, True)
+        assert get_turn_local() is None
+    finally:
+        release.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        reset_turn_local(token)

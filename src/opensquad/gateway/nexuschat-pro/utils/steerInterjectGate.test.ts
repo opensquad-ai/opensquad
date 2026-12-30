@@ -43,6 +43,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { nextPending } from '../components/ai-chat/usePendingQueue';
 
 const ROOT = path.resolve(__dirname, '..');
 const PAGE = fs
@@ -58,24 +59,20 @@ const fnBody = (name: string, depsTail: string) => {
   return end < 0 ? PAGE.slice(at, at + 1600) : PAGE.slice(at, end + depsTail.length);
 };
 
-const steerFnBody = fnBody('steerPendingSnapshot', '}, [deliverMessage, isTargetSessionBusy]);');
+const steerFnBody = fnBody('steerPendingSnapshot', '}, [deliverMessage, isTargetSessionBusy, setPendingMessages]);');
 const steerClickBody = fnBody(
   'handleSteerPending',
   '}, [isTargetSessionBusy, releasePending, steerPendingSnapshot]);',
 );
 const sendNextBody = fnBody('handleSendNextPending', '}, [handleSteerPending]);');
-const releaseBody = fnBody('releasePending', '}, [flushPendingMessage]);');
+const releaseBody = fnBody('releasePending', '}, [flushPendingMessage, onChatReceipt, setPendingMessages]);');
 
 const targetBusyBody = fnBody(
   'isTargetSessionBusy',
   '},\n    [isSessionBusy],\n  );',
 ) || fnBody('isTargetSessionBusy', '[isSessionBusy],');
 
-const drainBody = (() => {
-  // 注释已被剥掉，锚在 drain 自己的代码上
-  const at = PAGE.indexOf('const next = queue.find((m) => {');
-  return at < 0 ? '' : PAGE.slice(at, at + 800);
-})();
+const drainBody = PAGE.slice(PAGE.indexOf('const next = nextPending('), PAGE.indexOf('const awaiting = pendingMessages.filter'));
 
 describe('R1 — 注入前必须确认真在跑', () => {
   it('the guard exists and asks about this entry’s own session', () => {
@@ -133,29 +130,29 @@ describe('R5 — 立即发这条：忙时插话，空闲时正常发出', () => 
   });
 
   it('an already-injected entry is never re-sent', () => {
-    expect(steerClickBody).toMatch(/if \(pm\.steered\) return;/);
+    expect(steerClickBody).toContain("if (pm.steered || pm.delivery === 'sending') return;");
   });
 
   it('表头「发送下一条」走同一条路，不再自己 flush', () => {
     expect(sendNextBody).toContain('handleSteerPending(next)');
     expect(sendNextBody).not.toContain('flushPendingMessage');
     // 队首 = 第一条未注入的条目（顺序不跳）
-    expect(sendNextBody).toMatch(/find\(\(m\) => !m\.steered\)/);
+    expect(sendNextBody).toContain('m.sessionId === sid && !m.steered');
   });
 });
 
 describe('R6 — 手动与 drain 共用一条在飞路径', () => {
-  it('releasePending 占住在飞闸、出队、发包、放闸', () => {
-    expect(releaseBody).toMatch(/if \(isFlushingPendingRef\.current\) return;/);
-    expect(releaseBody).toMatch(/isFlushingPendingRef\.current = true;/);
-    expect(releaseBody).toMatch(/setPendingMessages\(\(prev\) => prev\.filter\(\(m\) => m\.id !== target\.id\)\)/);
-    expect(releaseBody).toMatch(/await flushPendingMessage\(target\)/);
-    expect(releaseBody).toMatch(/isFlushingPendingRef\.current = false;/);
+  it('先记录正在发送，等回执再从持久化队列中移除', () => {
+    const mark = releaseBody.indexOf("delivery: 'sending'");
+    expect(mark).toBeGreaterThan(-1);
+    expect(releaseBody.indexOf('await flushPendingMessage(target)')).toBeGreaterThan(mark);
+    expect(releaseBody).toContain('if (isFlushingPendingRef.current) return;');
+    expect(releaseBody).toContain('isFlushingPendingRef.current = false;');
+    expect(releaseBody).not.toContain('prev.filter');
   });
 
-  it('发不出去就放回队首（不静默丢失、不打乱顺序）', () => {
-    expect(releaseBody).toContain('[target, ...prev]');
-    expect(releaseBody).toMatch(/catch \(e\) \{/);
+  it('发送异常保留待核对状态', () => {
+    expect(releaseBody).toMatch(/catch \{\s*onChatReceipt\(\{[^}]+accepted: false/);
   });
 
   it('drain 也只经由 releasePending 发', () => {
@@ -164,26 +161,23 @@ describe('R6 — 手动与 drain 共用一条在飞路径', () => {
   });
 });
 
-describe('R4 / R7 — drain 的两道闸无条件过，未知会话不扣住', () => {
-  it('the drain skips injected entries but takes the rest', () => {
-    expect(drainBody).toMatch(/if \(m\.steered\) return false;/);
+describe('R4 / R7 — 逐会话排队和回执对账', () => {
+  it('skips steered rows and never adopts a sessionless row into the active project', () => {
+    const queue = [{id:'1'}, {id:'2', sessionId:'a', steered:true}, {id:'3', sessionId:'a'}];
+    expect(nextPending(queue, () => false)?.id).toBe('3');
+    expect(nextPending(queue, sid => sid === 'a')).toBeUndefined();
   });
 
-  it('空会话号回落到当前会话，忙 / 在飞检查不许短路', () => {
-    expect(drainBody).toMatch(
-      /const sid = \(m\.sessionId \|\| ''\)\.trim\(\) \|\| \(currentSessionIdRef\.current \|\| ''\)\.trim\(\);/,
-    );
-    expect(drainBody).toMatch(/if \(isTargetSessionBusy\(sid\)\) return false;/);
-    expect(drainBody).toMatch(/if \(isOutboundPending\(sid\)\) return false;/);
-    // `if (sid && …)` 就是那个连发漏洞
-    expect(drainBody).not.toMatch(/if \(sid &&/);
+  it('a missing receipt holds only its own session, preserving FIFO order', () => {
+    const queue = [{id:'1', sessionId:'a', delivery:'unknown' as const}, {id:'2', sessionId:'a'}, {id:'3', sessionId:'b'}];
+    expect(nextPending(queue, () => false)?.id).toBe('3');
+    expect(nextPending(queue, sid => sid === 'b')).toBeUndefined();
+    expect(nextPending(queue.slice(1), () => false)?.id).toBe('2');
   });
 
-  it('drain 的依赖里也必须是目标会话忙态（换回 isSessionBusy 就再也重算不出来）', () => {
-    const at = PAGE.indexOf('const next = queue.find((m) => {');
-    const deps = PAGE.slice(at, PAGE.indexOf(']);', at) + 3);
-    expect(deps).toMatch(/isTargetSessionBusy/);
-    expect(deps).not.toMatch(/[^t]isSessionBusy/);
+  it('checks both gates for the original session', () => {
+    expect(drainBody).toContain('isTargetSessionBusy(sid) || isOutboundPending(sid)');
+    expect(drainBody).toContain('isTargetSessionBusy, isOutboundPending]');
   });
 
   it('「目标会话未知」不得被 agent 级忙态扣住（stranding → 发送没反应）', () => {

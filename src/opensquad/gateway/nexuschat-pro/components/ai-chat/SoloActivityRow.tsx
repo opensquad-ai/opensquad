@@ -9,6 +9,9 @@
  */
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState, useRef } from 'react';
 import { useTranslation } from 'react-i18next';
+import { ToolActionCard } from './ToolActionCard';
+import { extractToolAction } from '../../utils/toolActionCard';
+import { formatToolResult } from '../../utils/toolResultBudget';
 import type { TFunction } from 'i18next';
 import {
   Globe,
@@ -47,6 +50,8 @@ import {
 import { DelegateFold } from './DelegateFold';
 import { ShellJobFold } from './ShellJobFold';
 import { Collapse, useFold } from '../Collapse';
+import { ProcessSheet } from './ProcessSheet';
+import { useIsCompactAgentWeb } from '../../hooks/useMatchMedia';
 import { steerNavAnchorDomId } from './SoloUserNavRail';
 import { usePendingSteerReveal } from '../../utils/steerReveal';
 import { parsePlanContent, PlanBlock, type PlanStep } from './PlanBlock';
@@ -128,6 +133,28 @@ interface SoloActivityRowProps {
   uiMode?: 'classic' | 'solo';
 }
 
+/**
+ * Dedicated navigation card for tools that have their own page. Kept as a tiny
+ * wrapper so the row's JSX stays declarative and the expensive extraction only
+ * runs for tool lines (React.memo below already avoids re-rendering rows).
+ */
+const ToolActionCardForLine: React.FC<{ line: any }> = ({ line }) => {
+  if (!line || line.kind !== 'tool') return null;
+  const action = extractToolAction(
+    String(line.toolName || line.primary || ''),
+    line.toolArgs,
+    line.toolResult || '',
+  );
+  if (!action) return null;
+  return (
+    <ToolActionCard
+      action={action}
+      running={!!line.running}
+      status={line.toolStatus || 'success'}
+    />
+  );
+};
+
 function toolNameOf(evt: WorkflowEvent): string {
   const data = typeof evt.content === 'object' && evt.content ? evt.content : {};
   return String(data.name || data.tool || 'Tool');
@@ -152,13 +179,50 @@ function parseArgs(raw: unknown): Record<string, unknown> | null {
 }
 
 function formatResult(result: unknown): string {
-  if (result == null) return '';
-  if (typeof result === 'string') return result;
-  try {
-    return JSON.stringify(result, null, 2);
-  } catch {
-    return String(result);
+  return formatToolResult(result);
+}
+
+/**
+ * Tool results arrive as the text the model saw — often Python's `str(dict)`,
+ * where every newline is the two characters `\n`. The Output pane used to show
+ * that escaped form verbatim (one endless line). Decode C-style escapes for
+ * DISPLAY only; `\\n` stays a literal backslash+n (e.g. `C:\\new`), so paths
+ * and regexes are not mangled.
+ */
+export function decodeResultEscapes(text: string): string {
+  if (!text.includes('\\')) return text;
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c !== '\\' || i + 1 >= text.length) {
+      out += c;
+      continue;
+    }
+    const n = text[i + 1];
+    if (n === 'n') { out += '\n'; i += 1; continue; }
+    if (n === 'r') { out += '\r'; i += 1; continue; }
+    if (n === 't') { out += '\t'; i += 1; continue; }
+    if (n === '\\' || n === "'" || n === '"') { out += n; i += 1; continue; }
+    if (n === 'u' && i + 5 < text.length) {
+      const hex = text.slice(i + 2, i + 6);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        out += String.fromCharCode(parseInt(hex, 16));
+        i += 5;
+        continue;
+      }
+    }
+    if (n === 'x' && i + 3 < text.length) {
+      const hex = text.slice(i + 2, i + 4);
+      if (/^[0-9a-fA-F]{2}$/.test(hex)) {
+        out += String.fromCharCode(parseInt(hex, 16));
+        i += 3;
+        continue;
+      }
+    }
+    // Unknown escape (\d, \w, …): keep the backslash — it is content, not encoding.
+    out += c;
   }
+  return out;
 }
 
 const PRETTY_JSON_MAX = 12_000;
@@ -936,6 +1000,26 @@ export function rollingCharsPerSec(
   return Math.max(0, (next.chars - prev.chars) / dt);
 }
 
+/**
+ * Last-resort turn start: the earliest timestamped event in the block.
+ *
+ * `turn_start` normally stamps `started_ms` onto the block and the page passes
+ * `turnStartedMs` for the focused session — but a block can be born from the
+ * first tool event (turn_start already consumed by an older fold, or the frame
+ * landed while this client watched another session). Without a start the live
+ * header silently dropped the "· 12s" tick and the turn looked stalled, which
+ * is exactly what a phone reports as "看不到进行中的状态".
+ */
+function firstEventStartedMs(block: WorkflowBlock): number | undefined {
+  let best: number | undefined;
+  for (const evt of block.events) {
+    const ts = Number(evt?.timestamp);
+    if (!Number.isFinite(ts)) continue;
+    if (best == null || ts < best) best = ts;
+  }
+  return best;
+}
+
 function outerSummary(
   block: WorkflowBlock,
   lines: ActivityLine[],
@@ -954,11 +1038,13 @@ function outerSummary(
   const hasLiveLine = lines.some((l) => l.running);
   const stillLive = !!(liveTool || livePlan || liveSummary || (hasLiveLine && !block.completed) || !block.completed);
   let elapsedMs: number | null = null;
+  // One start hint for every live path: page timer → block stamp → first event.
+  const liveStartMs = turnStartedMs
+    ?? (typeof block.started_ms === 'number' ? block.started_ms : undefined)
+    ?? firstEventStartedMs(block);
   if (stillLive) {
-    if (turnStartedMs != null) {
-      elapsedMs = Math.max(0, Date.now() - turnStartedMs);
-    } else if (typeof block.started_ms === 'number') {
-      elapsedMs = Math.max(0, Date.now() - block.started_ms);
+    if (liveStartMs != null) {
+      elapsedMs = Math.max(0, Date.now() - liveStartMs);
     } else if (typeof block.elapsed_ms === 'number') {
       elapsedMs = Math.max(0, block.elapsed_ms);
     }
@@ -1205,9 +1291,12 @@ const SoloToolExpandPanel: React.FC<{
   running?: boolean;
   /** Hide bulky html arg when the iframe is rendered below the assistant reply */
   hideHtmlArg?: boolean;
-}> = ({ toolName, args, result, running, hideHtmlArg = false }) => {
+  /** Workflow level "tools": show the call + its INPUT, but not the RESULT. */
+  showResult?: boolean;
+}> = ({ toolName, args, result, running, hideHtmlArg = false, showResult = true }) => {
   const hasArgs = !!(args && Object.keys(args).length > 0);
-  const hasResult = !!(result && result.trim());
+  const resultHidden = !showResult && !!(result && result.trim());
+  const hasResult = showResult && !!(result && result.trim());
   const displayArgs = useMemo(() => {
     if (!args || !hideHtmlArg) return args;
     const next = { ...args };
@@ -1271,11 +1360,15 @@ const SoloToolExpandPanel: React.FC<{
         <div className="text-[10px] font-medium text-textMuted/60 mb-1 uppercase tracking-wide">
           {running && !hasResult ? 'Status' : 'Output'}
         </div>
-        {running && !hasResult ? (
+        {resultHidden ? (
+          <div className="text-[11px] text-textMuted/55" data-testid="tool-result-hidden">
+            工具返回结果已隐藏 · 切到「完整」可查看
+          </div>
+        ) : running && !hasResult ? (
           <div className="text-[12px] text-textMuted/55">Running…</div>
         ) : hasResult ? (
           <pre className="text-[11px] text-textMuted/75 whitespace-pre-wrap break-words font-mono m-0 leading-relaxed max-h-[280px] overflow-y-auto">
-            {prettyJson(displayResult)}
+            {decodeResultEscapes(prettyJson(displayResult))}
           </pre>
         ) : (
           <div className="text-[12px] text-textMuted/45">No result</div>
@@ -1307,6 +1400,7 @@ const SoloEventLine = React.memo(function SoloEventLine({
   onOpenFile,
   embedVisualizations: _embedVisualizations = false,
   anchorId,
+  showToolResults = true,
 }: {
   line: ActivityLine;
   defaultOpen?: boolean;
@@ -1316,6 +1410,8 @@ const SoloEventLine = React.memo(function SoloEventLine({
   embedVisualizations?: boolean;
   /** Set on the expanded fold's steer row only — the nav rail's scroll target. */
   anchorId?: string;
+  /** Workflow level "tools" hides the tool RESULT while keeping name + input. */
+  showToolResults?: boolean;
 }) {
   void _embedVisualizations;
   const { t } = useTranslation();
@@ -1547,6 +1643,8 @@ const SoloEventLine = React.memo(function SoloEventLine({
             </div>
           )}
 
+          <ToolActionCardForLine line={line} />
+
           {isFileEdit && line.fileEdit && (
             <div className="mt-1 mb-1.5 pl-4">
               <FileDiffBlock
@@ -1576,6 +1674,7 @@ const SoloEventLine = React.memo(function SoloEventLine({
                 result={line.toolResult || ''}
                 running={line.running}
                 hideHtmlArg={hideVizHtml}
+                showResult={showToolResults}
               />
             </div>
           )}
@@ -1679,6 +1778,14 @@ export const SoloActivityRow = React.memo(function SoloActivityRow({
     toggle: toggleOuterFold,
     setOpen: setOuterOpen,
   } = useFold(isLiveTurn);
+  /**
+   * Phone: a finished turn's thought + tool lines live in a bottom 「过程」 sheet
+   * instead of expanding inline — the transcript stays a readable chat, and the
+   * detail is one tap away. Live turns still stream inline so progress is visible.
+   */
+  const compactFlow = useIsCompactAgentWeb();
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const sheetMode = compactFlow && !isLiveTurn;
   const [stepVirt, setStepVirt] = useState({ start: 0, end: 24 });
   /** User pin: 'open' | 'closed' | null (follow auto open/collapse). */
   const userOverrideRef = useRef<'open' | 'closed' | null>(null);
@@ -1969,14 +2076,17 @@ export const SoloActivityRow = React.memo(function SoloActivityRow({
     turnStartedMs ??
     (typeof block.started_ms === 'number' ? block.started_ms : undefined);
 
-  const renderOuterToggle = (opts?: { shimmer?: boolean; running?: boolean }) => {
+  const renderOuterToggle = (opts?: { shimmer?: boolean; running?: boolean; sheet?: boolean }) => {
     const running = opts?.running ?? isLiveTurn;
+    // Only the full step list renders into the sheet (`sheet: true`); the
+    // thought-only / compression-only branches stay inline even on a phone.
+    const useSheet = !!opts?.sheet && sheetMode;
     return (
       <TextChevronToggle
         primary={summary.primary}
         secondary={summary.secondary}
-        open={outerOpen}
-        onToggle={toggleOuter}
+        open={useSheet ? sheetOpen : outerOpen}
+        onToggle={useSheet ? () => setSheetOpen(true) : toggleOuter}
         running={running}
         shimmer={opts?.shimmer}
         depth={0}
@@ -2163,29 +2273,7 @@ export const SoloActivityRow = React.memo(function SoloActivityRow({
     );
   }
 
-  return (
-    <div ref={rootRef} className="my-1.5 w-full select-text">
-      {renderOuterToggle({
-        running: isLiveTurn,
-        shimmer: thinkingActive || isLiveTurn,
-      })}
-      {/* 折叠态下的插话：展开时下面 Collapse 里的同一行会按原位显示，所以这里
-          只补折叠态，避免同一行出现两次。 */}
-      {!outerOpen && steerLines.length > 0 ? (
-        <div className="mt-0.5 space-y-0.5 pl-4">
-          {steerLines.map((line) => (
-            <SoloEventLine key={`closed-${line.key}`} line={line} />
-          ))}
-        </div>
-      ) : null}
-      {/* Depth 1: event lines indented under the outer fold.
-          >10 steps → fixed-height scroll box so the page doesn't grow forever.
-          Delegate folds stay mounted (hidden when collapsed) so an open
-          SubAgentPanel keeps receiving live job_id updates after the turn seals.
-          The whole body mounts lazily via useFold().mounted and animates
-          through <Collapse> instead of display:none snapping. */}
-      {outerMounted ? (
-      <Collapse open={outerOpen}>
+  const stepsBody = (
       <div
         ref={stepsScrollRef}
         onPointerDown={markStepsUserScrolling}
@@ -2207,7 +2295,7 @@ export const SoloActivityRow = React.memo(function SoloActivityRow({
         }}
         className={
           useStepsScrollBox
-            ? `mt-0.5 pl-3 pr-1 py-1 ${SOLO_STEPS_SCROLL_MAX_CLASS} overflow-y-auto overflow-x-hidden overscroll-contain [scrollbar-gutter:stable] rounded-md border border-border/45 bg-bgLight ${
+            ? `mt-0.5 pl-3 pr-1 py-1 ${sheetMode ? 'max-h-[58vh]' : SOLO_STEPS_SCROLL_MAX_CLASS} overflow-y-auto overflow-x-hidden overscroll-contain [scrollbar-gutter:stable] rounded-md border border-border/45 bg-bgLight ${
                 virtSteps ? 'flex flex-col' : 'space-y-0.5'
               }`
             : 'mt-0.5 space-y-0.5 pl-4'
@@ -2236,6 +2324,7 @@ export const SoloActivityRow = React.memo(function SoloActivityRow({
                   shellStreamFor={shellStreamFor}
                   onOpenFile={onOpenFile}
                   embedVisualizations={embedVisualizations}
+                  showToolResults={expand.toolResults}
                   defaultOpen={
                     // Never auto-open tool panels just because they are running:
                     // each open panel pretty-prints args/results and used to stay
@@ -2259,7 +2348,38 @@ export const SoloActivityRow = React.memo(function SoloActivityRow({
           <NextPlanningPlaceholder classic={embedVisualizations} startedMs={liveStartedMs} />
         ) : null}
       </div>
-      </Collapse>
+  );
+
+  return (
+    <div ref={rootRef} className="my-1.5 w-full select-text">
+      {renderOuterToggle({
+        running: isLiveTurn,
+        shimmer: thinkingActive || isLiveTurn,
+        sheet: true,
+      })}
+      {/* 折叠态下的插话：展开时下面 Collapse 里的同一行会按原位显示，所以这里
+          只补折叠态，避免同一行出现两次。 */}
+      {!outerOpen && steerLines.length > 0 ? (
+        <div className="mt-0.5 space-y-0.5 pl-4">
+          {steerLines.map((line) => (
+            <SoloEventLine key={`closed-${line.key}`} line={line} showToolResults={expand.toolResults} />
+          ))}
+        </div>
+      ) : null}
+      {/* Depth 1: event lines indented under the outer fold.
+          >10 steps → fixed-height scroll box so the page doesn't grow forever.
+          Delegate folds stay mounted (hidden when collapsed) so an open
+          SubAgentPanel keeps receiving live job_id updates after the turn seals.
+          The whole body mounts lazily via useFold().mounted and animates
+          through <Collapse> instead of display:none snapping. */}
+      {sheetMode ? (
+        <ProcessSheet open={sheetOpen} title={summary.primary} onClose={() => setSheetOpen(false)}>
+          {stepsBody}
+        </ProcessSheet>
+      ) : outerMounted ? (
+        <Collapse open={outerOpen}>
+          {stepsBody}
+        </Collapse>
       ) : null}
     </div>
   );

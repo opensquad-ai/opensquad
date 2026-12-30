@@ -169,6 +169,11 @@ class MessageRouter:
             )
             logger.info(f"[Router] Duplicate content dropped before wake: {sender_name}: {content}")
             return result
+        from opensquad.ingress_policy import duplicate_collab_invite
+
+        if duplicate_collab_invite(queue_msg.content, "group"):
+            result.update(action="duplicate_dropped", reason="already received direct collaboration invitation")
+            return result
         self._recent_contents[content_key] = now_ts
 
         # ``put`` returns False when this id is already inside the queue's dedup

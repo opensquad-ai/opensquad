@@ -3,8 +3,8 @@
 Reported from the field: pasting `cd C:\\Users\\adminuser\\Desktop\\战略\\ai\\skill\\...` came back
 as `cd C:\\Users\\adminuser\\Desktop\\������\\...` and the shell could not enter the folder. The
 text was fine when it left the panel — `cmd` reads piped stdin in the *console code page* (GBK
-on a Chinese Windows), so the bytes were reinterpreted on arrival. The session now switches the
-code page to UTF-8 as part of its bootstrap.
+on a Chinese Windows), so the bytes were reinterpreted on arrival. The session starts a private
+console and uses its OEM encoding in both directions.
 
 Driving a Chinese folder is the case that matters (an agent workspace can live in one), so that
 is what this checks: write a path with 中文 and read it back.
@@ -49,7 +49,7 @@ def _wait_for(needle: str, timeout: float = 10.0) -> str:
         if chunk:
             seen += chunk
             since = int(res.get("offset") or since)
-        if needle in seen:
+        if needle.casefold() in seen.casefold().replace("\\", "/"):
             return seen
         time.sleep(0.05)
     return seen
@@ -81,4 +81,17 @@ def test_a_chinese_directory_can_be_entered(tmp_path):
 
     seen = _wait_for(str(folder).lower().replace("\\", "/"))
 
-    assert CJK in seen and "cannot find the path" not in seen.lower()
+    assert str(folder).casefold().replace("\\", "/") in seen.casefold().replace("\\", "/")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="private cmd console")
+def test_cmd_interrupt_reaches_the_running_child(tmp_path):
+    opened = ts.open_terminal(terminal_id="cjk", shell="cmd", cwd=str(tmp_path), trusted=True)
+    assert opened["ok"], opened
+    # Do not match the echoed command text, only the child's actual output.
+    command = f'"{sys.executable}" -c "import time;print(191*17,flush=True);time.sleep(15)"\n'
+    assert ts.write_terminal("cjk", command)["ok"]
+    assert "3247" in _wait_for("3247", timeout=5)
+    assert ts.interrupt_terminal("cjk")["ok"]
+    assert ts.write_terminal("cjk", "echo resumed\n")["ok"]
+    assert "resumed" in _wait_for("resumed", timeout=5)

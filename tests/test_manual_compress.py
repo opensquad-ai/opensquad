@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import json
 import os
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -222,6 +224,47 @@ class TestCompressSessionContext:
         assert runner.frames("summary_stream")[-1].get("error")
         assert runner.frames("compression_progress")[-1]["is_final"] is True
 
+    @pytest.mark.parametrize("failure", ["upstream_error", "empty", "partial_stream"])
+    async def test_real_summarizer_failure_preserves_history(self, use_sm, monkeypatch, tmp_path, failure):
+        sid = "pane-failed-summary"
+        _seed_session(use_sm, sid)
+        data = use_sm.ensure_session_loaded(sid)
+        data["latest_summary"] = "Previous complete summary"
+        use_sm._save_session_data(data, as_focused=False)
+        before = json.dumps(data, sort_keys=True)
+        history_path = tmp_path / "history" / f"{sid}.json"
+        disk_before = history_path.read_bytes()
+        runner = _FakeRunner()
+        runner.chat_api._latest_summary = "Previous complete summary"
+
+        async def stream():
+            if failure == "partial_stream":
+                yield SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="Partial summary"))])
+                raise RuntimeError("upstream stream interrupted")
+
+        async def create(**kwargs):
+            if failure == "upstream_error":
+                raise RuntimeError("upstream unavailable")
+            return stream()
+
+        monkeypatch.setattr(
+            "openai.AsyncOpenAI",
+            lambda **kwargs: SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=create))),
+        )
+
+        result = await _manual_compress.compress_session_context(runner, sid=sid, emit=runner._emit)
+
+        assert result["compressed"] is False
+        assert result["error"]
+        assert json.dumps(data, sort_keys=True) == before
+        assert history_path.read_bytes() == disk_before
+        assert runner.chat_api._latest_summary == "Previous complete summary"
+        assert not runner.frames("history_sync")
+        assert runner.frames("summary_stream")[-1]["done"] is True
+        assert runner.frames("summary_stream")[-1]["error"]
+        assert runner.frames("compression_progress")[-1]["is_final"] is True
+        assert {frame_sid for _, _, frame_sid in runner.emitted} == {sid}
+
     async def test_falls_back_to_focused_session_when_sid_missing(self, use_sm, monkeypatch):
         _seed_session(use_sm, use_sm.get_current_session_id())
         runner = _FakeRunner()
@@ -237,6 +280,76 @@ def _async_return(value):
         return value
 
     return _inner
+
+
+@pytest.mark.parametrize("succeeds", [True, False])
+async def test_serial_compression_uses_safe_session_compressor(use_sm, monkeypatch, succeeds):
+    from opensquad.session_parallel import TurnLocal
+
+    class StopAfterCommand(BaseException):
+        pass
+
+    sid = use_sm.get_current_session_id()
+    _seed_session(use_sm, sid)
+    before = json.dumps(use_sm.session_data, sort_keys=True)
+    runner = runner_mod.AgentRunner.__new__(runner_mod.AgentRunner)
+    api = _FakeChatAPI()
+    api._prepare_messages = Mock(return_value=[])
+    runner._root_tl = TurnLocal(chat_api=api)
+    runner._agent_id = "test-serial-compression"
+    runner._agent_dir = None
+    runner._workspace_dir = None
+    runner._injected_session_manager = use_sm
+    runner._plugin_manager = None
+    runner._config_path = None
+    runner._parallel_scheduler = _FakeScheduler()
+    runner._replay_pending = Mock()
+    runner._load_history = Mock()
+    runner._setup_prompt = AsyncMock()
+    runner._broadcast_token_stats = AsyncMock()
+    runner._context_builder = SimpleNamespace(reset_prompt_snapshot=Mock())
+    frames = []
+
+    async def emit(etype, data, *, sid=None):
+        frames.append((etype, data))
+        if etype == "turn_elapsed":
+            raise StopAfterCommand
+
+    async def summarizer(*args, on_chunk, **kwargs):
+        await on_chunk("Complete summary" if succeeds else "Incomplete summary")
+        return "Complete summary" if succeeds else ""
+
+    runner._emit = emit
+    monkeypatch.setattr(_manual_compress, "run_external_summarizer", summarizer)
+    monkeypatch.setattr(runner_mod, "_get_session_manager", lambda: use_sm)
+    monkeypatch.setattr(
+        runner_mod, "_get_state_manager", lambda: SimpleNamespace(get_state=AsyncMock(return_value="idle"))
+    )
+    monkeypatch.setattr(runner_mod, "bus", SimpleNamespace(emit=Mock(), emit_async=AsyncMock()))
+    monkeypatch.setattr(runner_mod, "sleep_controller", SimpleNamespace(_wake_reason=None))
+    monkeypatch.setattr(runner_mod, "message_queue", SimpleNamespace(size=0))
+    monkeypatch.setattr("opensquad.message_router.message_router", SimpleNamespace(awaiting_reply=False))
+    hub = Mock()
+    hub.get_user_response = AsyncMock(return_value={"content": "__COMPRESS_CONTEXT__", "source": "web"})
+    monkeypatch.setattr(runner_mod, "input_hub", hub)
+
+    with pytest.raises(StopAfterCommand):
+        await runner._run_serial()
+
+    hub.get_user_response.assert_awaited_once()
+    assert runner._load_history.call_count == int(succeeds)
+    assert api._prepare_messages.call_count == int(succeeds)
+    assert runner._setup_prompt.await_count == int(succeeds)
+    assert runner._broadcast_token_stats.await_count == int(succeeds)
+    assert sum(etype == "history_sync" for etype, _ in frames) == int(succeeds)
+    done = [data for etype, data in frames if etype == "summary_stream" and data.get("done")]
+    assert len(done) == 1
+    assert bool(done[0].get("error")) is not succeeds
+    if succeeds:
+        assert use_sm.session_data["latest_summary"] == "Complete summary"
+        assert use_sm.session_data["archived_messages"]
+    else:
+        assert json.dumps(use_sm.session_data, sort_keys=True) == before
 
 
 # ── runner wiring: the actual regression ──────────────────────────────────

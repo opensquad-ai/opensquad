@@ -91,10 +91,15 @@ html.dark .ai-markdown .ai-code-block code {
   height: auto;
 }
 /* Diagrams render at natural size (wide ones scroll horizontally);
-   JS sets explicit px width/height when zooming. */
+   JS sets explicit px width/height when zooming. `zoom-in` is the whole affordance:
+   clicking the diagram opens the fullscreen viewer, so a drag-select of the labels must
+   not hijack the gesture (2026-10-10: "点图是拖拽，而不是放大"). */
 .ai-markdown .ai-mermaid-svg {
   cursor: zoom-in;
   min-height: 3rem;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 .ai-markdown .ai-mermaid-svg svg {
   display: block;
@@ -102,6 +107,8 @@ html.dark .ai-markdown .ai-code-block code {
   width: auto;
   height: auto;
   max-width: none !important;
+  user-select: none;
+  -webkit-user-drag: none;
 }
 .ai-markdown .ai-mermaid-toolbar {
   display: flex;
@@ -518,6 +525,28 @@ html.dark .skill-md-prose pre {
 }
 .os-soft-rail.is-open .os-soft-rail-inner {
   pointer-events: auto;
+}
+
+/* 聊天（通讯录）版面的左栏。桌面固定 264px；手机上整栏铺满，
+   像微信/QQ 一样「列表 → 会话」两级切换：选中会话后 App 收起本栏
+   （`hidden md:flex`），右栏接管整屏。 */
+.os-chat-rail {
+  --os-chat-rail-w: 264px;
+}
+@media (max-width: 767px) {
+  .os-chat-rail.is-open {
+    --os-chat-rail-w: 100%;
+    margin-inline-end: 0;
+  }
+  /* 私信「详细」抽屉：手机上盖住整栏（二级页），不再和私信并排把对话挤成一条。 */
+  .os-chat-detail-drawer {
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+  }
+  .os-chat-detail-drawer > .os-chat-detail-drawer-card {
+    width: 100% !important;
+  }
 }
 
 .os-soft-overlay {
@@ -1053,6 +1082,28 @@ html[data-content-width='full'] .os-chat-column {
 
 @media (prefers-reduced-motion: reduce) {
   .os-thought-settle {
+    animation: none;
+  }
+}
+
+/* Phone bottom sheet (ProcessSheet): slide up once, fade the backdrop. */
+@keyframes os-sheet-up {
+  from { transform: translateY(100%); }
+  to { transform: translateY(0); }
+}
+@keyframes os-sheet-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.os-sheet-panel {
+  animation: os-sheet-up 220ms var(--ease-soft);
+}
+.os-sheet-backdrop {
+  animation: os-sheet-fade 180ms var(--ease-soft);
+}
+@media (prefers-reduced-motion: reduce) {
+  .os-sheet-panel,
+  .os-sheet-backdrop {
     animation: none;
   }
 }

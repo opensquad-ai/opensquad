@@ -1,26 +1,12 @@
-"""Tests for _get_current_version() — the function the web UI's
-``/version`` endpoint uses to display "vX.Y.Z 稳定版" in the footer.
-
-Regression: previously the helper read only ``opensquad.__version__``,
-which is a hand-maintained string in ``src/opensquad/__init__.py``.
-That value last tracked ``0.1.1`` while ``pyproject.toml`` and the
-release tags had already moved on to ``0.2.0`` / ``0.2.0.post0``.
-The web UI kept showing "v0.1.1 稳定版" long after the project had
-shipped newer versions.
-
-The fix routes the lookup through ``importlib.metadata.version()``,
-which reads the version field from the installed package's metadata
-— generated from ``pyproject.toml`` at ``pip install`` time and
-therefore immune to hand-edit drift.
-"""
-
-from __future__ import annotations
+"""Test the CLI resolver and the Web route in installation and checkout modes."""
 
 import os
 import sys
 from unittest.mock import patch
 
 import pytest
+
+from opensquad.utils import version_channel
 
 # The routes files use ``from app.api import get_current_user_dep`` and
 # similar absolute imports that require the gateway backend root on
@@ -60,46 +46,37 @@ def _extract_function(source_path: str, function_name: str) -> str:
     raise LookupError(f"function {function_name!r} not found in {source_path}")
 
 
-def _make_loader(filename: str):
-    """Return a function that produces a fresh module with the helper
-    in its own namespace, so each test gets a clean importlib.metadata view."""
-    routes_dir = os.path.join(
-        _BACKEND_DIR,
-        "app",
-        "ai_web",
-        "routes",
-    )
-    src = os.path.normpath(
-        os.path.join(routes_dir, filename)
-        if filename != "routes.py"
-        else os.path.join(_BACKEND_DIR, "app", "ai_web", "routes.py")
-    )
-
-    def _load():
-        if not os.path.isfile(src):
-            pytest.skip(f"{filename} is not present (legacy routes.py was split)")
-        fn_src = _extract_function(src, "_get_current_version")
-        ns = {"__name__": f"_test_{filename.replace('.py', '')}"}
-        exec(fn_src, ns)
-        return ns["_get_current_version"]
-
-    return _load
-
-
-_load_routes_fn = _make_loader("routes.py")
-_load_main_fn = _make_loader("_main.py")
+@pytest.fixture
+def routes_fn(monkeypatch):
+    """Exercise the same public resolver used by the CLI in an installed layout."""
+    monkeypatch.setattr(version_channel, "_checkout_version", lambda: None)
+    return version_channel.running_version
 
 
 @pytest.fixture
-def routes_fn():
-    """Fresh copy of _get_current_version from routes.py, isolated namespace."""
-    return _load_routes_fn()
+def main_fn(monkeypatch):
+    """Run the live split route rather than skipping on the removed routes.py file."""
+    monkeypatch.setattr(version_channel, "_checkout_version", lambda: None)
+    src = os.path.join(_BACKEND_DIR, "app", "ai_web", "routes", "_main.py")
+    ns = {}
+    exec(_extract_function(src, "_get_current_version"), ns)
+    return ns["_get_current_version"]
 
 
-@pytest.fixture
-def main_fn():
-    """Fresh copy of _get_current_version from routes/_main.py."""
-    return _load_main_fn()
+def test_editable_checkout_ignores_stale_metadata(monkeypatch):
+    monkeypatch.setattr(version_channel, "_checkout_version", lambda: "0.9.1.dev0")
+    with patch("importlib.metadata.version", return_value="0.8.1"):
+        assert version_channel.running_version() == "0.9.1.dev0"
+
+
+def test_checkout_agrees_with_pyproject():
+    from pathlib import Path
+
+    import tomllib
+
+    root = Path(__file__).resolve().parents[1]
+    project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert version_channel.running_version() == project["version"]
 
 
 # ── 1. importlib.metadata is the primary source of truth ───────────────

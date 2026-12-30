@@ -5,6 +5,7 @@ Contains AgentProcess, PluginServiceProcess, and process lifecycle utilities.
 Extracted from launcher.py to improve maintainability.
 """
 
+import functools
 import json
 import logging
 import os
@@ -18,8 +19,10 @@ import threading
 import time
 from collections import deque
 from datetime import datetime
+from typing import IO
 
 from opensquad.proc_text import native_text_kwargs, to_text, utf8_text_kwargs
+from opensquad.utils.bundle_env import sanitize_library_path
 
 _log = logging.getLogger("launcher.process_manager")
 
@@ -83,6 +86,157 @@ def _sanitize_path_for_child(path_value: str) -> str:
     return os.pathsep.join(parts)
 
 
+# ── Plugin interpreter (frozen builds) ─────────────────────────────────
+# Non-Windows bundles ship no Agent Python: the desktop package only contains
+# the backend binary, and the setup wizard's embeddable runtime is Windows-only.
+# So plugin services need a real interpreter, plus a writable place for their
+# pip deps — SteamOS mounts /usr read-only and marks the system Python
+# externally managed (PEP 668), so installing into it is not an option.
+_PLUGIN_PYTHON_MIN = (3, 11)
+_PLUGIN_SYSTEM_PYTHON_NAMES = ("python3", "python3.13", "python3.12", "python3.11")
+
+_plugin_venv_lock = threading.Lock()
+# None = not resolved yet; "" = resolved to "no usable interpreter".
+_plugin_venv_cache: str | None = None
+
+
+@functools.lru_cache(maxsize=32)
+def _python_version(exe: str) -> tuple[int, int] | None:
+    """Major/minor version of ``exe``, or None when it is not runnable Python."""
+    hidden: dict = {}
+    if sys.platform == "win32":
+        try:
+            from opensquad.cli.win_process import hidden_run_kwargs
+
+            hidden = hidden_run_kwargs()
+        except Exception:  # noqa: BLE001 - a console flash must not break the probe
+            hidden = {}
+    try:
+        r = subprocess.run(
+            [exe, "-c", "import sys; print('%d.%d' % sys.version_info[:2])"],
+            capture_output=True,
+            check=False,
+            timeout=15,
+            **utf8_text_kwargs(),
+            **hidden,
+        )
+    except Exception:  # noqa: BLE001 - a broken candidate is simply not usable
+        return None
+    if r.returncode != 0:
+        return None
+    try:
+        major, minor = to_text(r.stdout, encoding="utf-8").strip().split(".", 1)
+        return int(major), int(minor)
+    except (AttributeError, ValueError):
+        return None
+
+
+def _plugin_python_ok(exe: str) -> bool:
+    """Version gate for a plugin interpreter.
+
+    Windows stays exactly on 3.11: the bundle carries 3.11-compiled extension
+    modules, and a newer interpreter dies with "Module use of python311.dll
+    conflicts with this version of Python" when it loads them.  Linux/macOS
+    have no such coupling — the interpreter never imports the bundle — so any
+    3.11+ works.
+    """
+    version = _python_version(exe)
+    if version is None:
+        return False
+    if sys.platform == "win32":
+        return version == (3, 11)
+    return version >= _PLUGIN_PYTHON_MIN
+
+
+def _find_system_python() -> str | None:
+    for name in _PLUGIN_SYSTEM_PYTHON_NAMES:
+        found = shutil.which(name)
+        if not found or _is_pyinstaller_internal_path(found):
+            continue
+        if _plugin_python_ok(found):
+            return found
+    return None
+
+
+def _plugin_venv_dir() -> str:
+    from opensquad.system_config import syscfg
+
+    return os.path.join(syscfg.workspace_metadata_dir("runtime"), "plugin-python")
+
+
+def _plugin_venv_python_path(venv_dir: str) -> str:
+    if sys.platform == "win32":
+        return os.path.join(venv_dir, "Scripts", "python.exe")
+    return os.path.join(venv_dir, "bin", "python")
+
+
+def _plugin_venv_python() -> str | None:
+    """Interpreter for plugin services on a non-Windows frozen build.
+
+    Reuses ``<workspace>/.opensquad/runtime/plugin-python`` when it is already
+    usable, otherwise creates it once from the first supported system Python.
+    Falls back to that system Python unmodified if venv creation fails — pip
+    may then refuse on externally-managed environments, but the service at
+    least has a real interpreter and the failure is reported.
+    """
+    global _plugin_venv_cache
+    with _plugin_venv_lock:
+        if _plugin_venv_cache is not None:
+            return _plugin_venv_cache or None
+
+        venv_dir = _plugin_venv_dir()
+        venv_python = _plugin_venv_python_path(venv_dir)
+        if os.path.isfile(venv_python) and _plugin_python_ok(venv_python):
+            _plugin_venv_cache = venv_python
+            return venv_python
+
+        base = _find_system_python()
+        if base is None:
+            _log.error(
+                "[Launcher] No Python >= %d.%d found for plugin services; install python3 "
+                "(or set OPENSQUAD_PYTHON to one) and restart.",
+                *_PLUGIN_PYTHON_MIN,
+            )
+            _plugin_venv_cache = ""
+            return None
+
+        try:
+            os.makedirs(os.path.dirname(venv_dir), exist_ok=True)
+            _log.info("[Launcher] Creating plugin Python venv at %s from %s", venv_dir, base)
+            r = subprocess.run(
+                [base, "-m", "venv", venv_dir],
+                capture_output=True,
+                check=False,
+                timeout=180,
+                env=_build_child_process_env(python_exe=base),
+            )
+            if r.returncode != 0:
+                stderr = to_text(r.stderr, encoding="utf-8")[:300] if r.stderr else ""
+                _log.warning("[Launcher] Plugin venv creation failed (exit %s): %s", r.returncode, stderr)
+        except Exception as e:  # noqa: BLE001 - fall back to the system interpreter
+            _log.warning("[Launcher] Plugin venv creation failed: %s", e)
+
+        if os.path.isfile(venv_python) and _plugin_python_ok(venv_python):
+            _plugin_venv_cache = venv_python
+            return venv_python
+
+        _log.warning(
+            "[Launcher] Could not create %s; falling back to %s (pip may refuse on externally-managed environments)",
+            venv_dir,
+            base,
+        )
+        _plugin_venv_cache = base
+        return base
+
+
+def _reset_plugin_python_cache() -> None:
+    """Test hook: forget the interpreter/venv resolved earlier in this process."""
+    global _plugin_venv_cache
+    with _plugin_venv_lock:
+        _plugin_venv_cache = None
+    _python_version.cache_clear()
+
+
 def _resolve_packaged_python_executable() -> str | None:
     """Pick Python for agent/plugin child processes in frozen desktop builds."""
     from opensquad.agent_runtime import resolve_bundled_agent_python
@@ -97,10 +251,14 @@ def _resolve_packaged_python_executable() -> str | None:
         if os.path.isfile(override):
             return override
 
-    # Prefer 3.11 via py launcher — the PyInstaller bundle is 3.11-compiled,
-    # so only 3.11 is safe. 3.12/3.13+ will crash with
-    # "Module use of python311.dll conflicts with this version of Python"
-    # if they fall back to importing _internal/ loose copies.
+    # Non-Windows bundles have no Agent Python at all, so this is the only path
+    # that can make plugin services runnable on Linux/macOS.
+    if getattr(sys, "frozen", False) and sys.platform != "win32":
+        return _plugin_venv_python()
+
+    # Windows: prefer 3.11 — the bundle is 3.11-compiled, so only 3.11 is safe.
+    # 3.12/3.13+ crash with "Module use of python311.dll conflicts with this
+    # version of Python" if they load _internal/ extension modules.
     if sys.platform == "win32":
         py_launcher = shutil.which("py")
         if py_launcher:
@@ -134,7 +292,7 @@ def _resolve_packaged_python_executable() -> str | None:
 
     for name in ("python3.11", "python311"):
         found = shutil.which(name)
-        if found:
+        if found and _plugin_python_ok(found):
             return found
     return None
 
@@ -194,6 +352,11 @@ def _build_child_process_env(
         if child_env.get("PATH"):
             child_env["PATH"] = _sanitize_path_for_child(child_env["PATH"])
         child_env.pop("PYTHONHOME", None)
+
+    # PyInstaller's Linux bootloader prepends the bundle dir to LD_LIBRARY_PATH
+    # and does not restore it, so every child inherits a search path that
+    # resolves libssl/libcrypto to the old copies under _internal/.
+    sanitize_library_path(child_env)
 
     install_dir = syscfg.get_builtin_root()
     if getattr(sys, "frozen", False):
@@ -268,6 +431,31 @@ def _plugin_python_executable() -> str:
     if packaged:
         return packaged
     return _child_python_executable() or sys.executable
+
+
+def _plugin_python_failure_reason() -> str:
+    """Non-empty when plugin services have no interpreter of their own.
+
+    In a frozen build ``sys.executable`` is the bundle binary.  Handing it a
+    service script does not run Python: the bundle entry point ignores unknown
+    arguments and falls through to gateway startup, so the "service" either
+    fights the gateway for :9555 or exits — with no plugin log and nothing
+    listening on its port.  Callers must refuse to spawn in that case instead
+    of producing that silent failure.
+    """
+    if not getattr(sys, "frozen", False):
+        return ""
+    exe = _plugin_python_executable()
+    try:
+        if os.path.normcase(os.path.abspath(exe)) != os.path.normcase(os.path.abspath(sys.executable)):
+            return ""
+    except OSError:
+        return ""
+    return (
+        "No Python 3.11+ interpreter for plugin services. Install python3 "
+        "(3.11 or newer) or set OPENSQUAD_PYTHON to one, then restart; the "
+        "bundled application binary cannot execute plugin service scripts."
+    )
 
 
 from opensquad._storage.json_io import read_json as _read_json
@@ -616,7 +804,7 @@ def _read_runtime_registry() -> list[dict]:
     return items
 
 
-def _cleanup_runtime_registry(force_kill: bool = False) -> dict:
+def _cleanup_runtime_registry(force_kill: bool = False, *, preview: bool = False) -> dict:
     cleaned = 0
     killed = 0
     remaining = []
@@ -634,33 +822,14 @@ def _cleanup_runtime_registry(force_kill: bool = False) -> dict:
             managed = identifier in _plugin_services
 
         if not alive:
-            _remove_runtime_registry(kind, identifier)
+            if not preview:
+                _remove_runtime_registry(kind, identifier)
             cleaned += 1
             continue
 
-        # PID is alive but NOT managed by current launcher instance — this is a
-        # stale process from a previous launcher run that wasn't cleaned up on exit
-        # (e.g. Launcher was force-killed, crashed, or user closed terminal).
-        # Kill it and clean up the registry to avoid port conflicts.
-        if alive and not managed:
-            _log.info(
-                f"[Launcher] Found stale {kind} process (identifier={identifier}, pid={pid}) from previous run, terminating..."
-            )
-            if _terminate_pid_tree(int(pid)):
-                _remove_runtime_registry(kind, identifier)
-                cleaned += 1
-                killed += 1
-                _log.info(f"[Launcher] Stale {kind} process (pid={pid}) terminated and cleaned up.")
-            else:
-                _log.warning(
-                    f"[Launcher] WARNING: Could not terminate stale {kind} process (pid={pid}), may cause port conflicts."
-                )
-                entry["alive"] = True
-                entry["managed"] = False
-                remaining.append(entry)
-            continue
-
-        if force_kill and not managed and _terminate_pid_tree(int(pid)):
+        # A different launcher can own a live process. Periodic list calls and
+        # ordinary cleanup may prune only dead registry entries.
+        if force_kill and not preview and not managed and _terminate_pid_tree(int(pid)):
             killed += 1
             _remove_runtime_registry(kind, identifier)
             cleaned += 1
@@ -1102,7 +1271,7 @@ class PluginServiceProcess:
 
         # Log file persistence
         self._log_file_path: str | None = None
-        self._log_file_handle: object | None = None
+        self._log_file_handle: IO[str] | None = None
 
         # Plugin metadata (populated after discover)
         self.display_name: str | None = None
@@ -1279,7 +1448,9 @@ class PluginServiceProcess:
         # The interpreter this service will actually run on. Plugin services are
         # spawned with the Agent Python runtime, which is usually a *different*
         # interpreter than this launcher (see _plugin_python_executable).
-        plugin_python = _plugin_python_executable()
+        # Shell-command services (npx/node) need no Python, so don't pay for
+        # interpreter resolution (a first-run venv creation on Linux) for them.
+        plugin_python = sys.executable if cmd_str else _plugin_python_executable()
 
         if cmd_str:
             # Shell command mode: supports npx / node / any executable command
@@ -1297,6 +1468,21 @@ class PluginServiceProcess:
             _log.info(f"[Launcher] Plugin service {self.plugin_id}: neither 'cmd' nor 'entry' defined")
             self.state = "error"
             return False
+
+        # A script-based service needs a real interpreter. Refuse before the
+        # 300s dependency wait when the only "Python" is the frozen bundle
+        # itself — otherwise spawning it starts a second gateway and the
+        # service dies with no log and no port (the silent-death report).
+        if entry:
+            reason = _plugin_python_failure_reason()
+            if reason:
+                _log.error(f"[Launcher] {self.plugin_id}: {reason}")
+                self._record_start_failure(reason)
+                # Installing a Python is a user action; retrying in a loop only
+                # spawns gateways. Manual "Start" still works after the install.
+                self._circuit_trip(reason, permanent=True)
+                self.state = "error"
+                return False
 
         # Wait for the *light* dependency batch only when this service needs
         # packages from that batch. Heavy-only services (whisper/torch) skip
@@ -1328,11 +1514,13 @@ class PluginServiceProcess:
         # spawn the service in that case (it would crash immediately with
         # ModuleNotFoundError and trigger the circuit breaker restart loop).
         if not self._install_dependencies():
+            reason = self._circuit_last_failure_reason or "dependencies not installed"
             _log.error(
                 f"[Launcher] {self.plugin_id}: dependencies not available, refusing to start "
-                "(would crash with ModuleNotFoundError). Check Agent Python pip install logs."
+                "(would crash with ModuleNotFoundError). Reason: " + reason
             )
-            self._circuit_trip("dependencies not installed", permanent=False)
+            self._record_start_failure(reason)
+            self._circuit_trip(reason, permanent=False)
             self.state = "error"
             return False
 
@@ -1726,6 +1914,25 @@ class PluginServiceProcess:
                 self._log_file_handle.close()
             self._log_file_handle = None
 
+    def _record_start_failure(self, reason: str) -> None:
+        """Persist a start failure even though no process was spawned.
+
+        The log file used to be opened only right before ``Popen()``, so a
+        service that failed dependency checks left no ``<id>_service.log`` at
+        all — indistinguishable from "the launcher ignored me".
+        """
+        self._open_log_file()
+        if not self._log_file_handle:
+            return
+        try:
+            stamp = datetime.now().isoformat(timespec="seconds")
+            self._log_file_handle.write(f"[{stamp}] [launcher] start failed: {reason}\n")
+            self._log_file_handle.flush()
+        except Exception as e:  # noqa: BLE001 - diagnostics must never break start()
+            _log.warning(f"[Launcher] Could not write start-failure log for {self.plugin_id}: {e}")
+        finally:
+            self._close_log_file()
+
 
 def _resolve_discovery_port(info: dict) -> int:
     """Resolve port for a discovered but not-yet-registered service."""
@@ -1782,9 +1989,6 @@ def _pip_deps_need_light_batch(pip_deps: list) -> bool:
 
 def _schedule_playwright_browser_download() -> None:
     """Kick off Chromium download in the background — never block service start."""
-    sentinel = os.path.join(syscfg.workspace_metadata_dir("runtime"), "playwright_chromium_installed")
-    if os.path.isfile(sentinel):
-        return
     if getattr(_schedule_playwright_browser_download, "_started", False):
         return
     _schedule_playwright_browser_download._started = True  # type: ignore[attr-defined]
@@ -1826,6 +2030,11 @@ def _ensure_pip_and_install_unlocked(packages: list, label: str = "") -> bool:
     """Inner install implementation — caller must hold ``_pip_install_lock``."""
     label_prefix = f"[{label}] " if label else ""
     target_python = _plugin_python_executable()
+
+    reason = _plugin_python_failure_reason()
+    if reason:
+        _log.error(f"[Launcher] {label_prefix}Refusing pip install: {reason}")
+        return False
 
     # If the target Python differs from sys.executable (frozen-bundle mode),
     # log it so the operator can see where deps are going.
@@ -2210,7 +2419,7 @@ def _ensure_playwright_browser() -> bool:
     This is a ~150MB download, so we skip it in the batch install and only
     run it when a plugin that depends on playwright is actually started.
 
-    Uses a sentinel file to avoid re-downloading on every service start.
+    Check the executable for this specific interpreter and Playwright revision.
 
     **Frozen-mode fix**: When no system Python 3.11 is available, plugin
     services fall back to running on the frozen ``run.exe``, which uses the
@@ -2223,14 +2432,40 @@ def _ensure_playwright_browser() -> bool:
     revision matches the bundled playwright version.
     """
     target_python = _plugin_python_executable()
-    sentinel = os.path.join(syscfg.workspace_metadata_dir("runtime"), "playwright_chromium_installed")
-    if os.path.isfile(sentinel):
-        _log.info("[Launcher] Playwright Chromium already downloaded (sentinel exists)")
-        return True
-
     # Detect frozen mode: if target_python is sys.executable (run.exe), we
     # must use --service playwright-install instead of -m playwright.
     is_frozen_exe = getattr(sys, "frozen", False) and os.path.abspath(target_python) == os.path.abspath(sys.executable)
+
+    # A timestamp can outlive a browser cache or an interpreter upgrade.
+    # Never attempt a download on a driver, permission or environment error.
+    try:
+        if is_frozen_exe:
+            from playwright.sync_api import sync_playwright
+
+            with sync_playwright() as pw:
+                installed = os.path.isfile(pw.chromium.executable_path)
+        else:
+            result = subprocess.run(
+                [
+                    target_python,
+                    "-c",
+                    "import os, sys\nfrom playwright.sync_api import sync_playwright\n"
+                    "with sync_playwright() as pw:\n"
+                    "    sys.exit(0 if os.path.isfile(pw.chromium.executable_path) else 42)",
+                ],
+                capture_output=True,
+                timeout=15,
+                env=_build_child_process_env(python_exe=target_python),
+            )
+            if result.returncode not in (0, 42):
+                _log.warning("[Launcher] Cannot check Playwright (exit %d). Run opensquad doctor.", result.returncode)
+                return False
+            installed = result.returncode == 0
+        if installed:
+            return True
+    except Exception as exc:
+        _log.warning("[Launcher] Cannot check Chromium (%s). Run opensquad doctor.", type(exc).__name__)
+        return False
 
     if is_frozen_exe:
         cmd = [target_python, "--service", "playwright-install", "chromium"]
@@ -2248,10 +2483,6 @@ def _ensure_playwright_browser() -> bool:
             env=_build_child_process_env(python_exe=target_python),
         )
         if r.returncode == 0:
-            # Write sentinel so we don't re-download on next start
-            os.makedirs(os.path.dirname(sentinel), exist_ok=True)
-            with open(sentinel, "w") as f:
-                f.write(time.strftime("%Y-%m-%dT%H:%M:%S"))
             _log.info("[Launcher] Playwright Chromium downloaded successfully")
             return True
         stderr = to_text(r.stderr, encoding="utf-8")[:500] if r.stderr else ""
@@ -2280,6 +2511,14 @@ def _install_builtin_plugin_deps(svc_infos: list[dict]):
     ``PluginServiceProcess.start()`` can stop waiting and proceed.
     """
     try:
+        reason = _plugin_python_failure_reason()
+        if reason:
+            # Probing/installing through the bundle binary would spawn gateway
+            # processes for every dependency. Report once and let the per-plugin
+            # start path surface the reason on the service card.
+            _log.error("[Launcher] Skipping plugin dependency bootstrap: %s", reason)
+            return
+
         all_deps: set = set()
         skipped: list[str] = []
         for info in svc_infos:

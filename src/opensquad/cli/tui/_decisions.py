@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from textual import work
-from textual.widgets import Input, Static
+from textual.widgets import Static
 
 from opensquad.cli.tui._host import TuiHost
+from opensquad.cli.tui.chat_input import ChatInput
 from opensquad.cli.tui.decision_picker import (
     PendingDecision,
     from_group_approval,
@@ -54,13 +55,19 @@ class DecisionsMixin(TuiHost):
             self._paint_decision()
             self._focus_input()
             return
-        if self._decision is None:
+        if self._capturing_value():
+            self._decision_queue.append(d)
+        elif self._decision is None:
             self._open_decision(d)
         else:
             self._decision_queue.append(d)
             self.log_line(f"[decision] queued: {d.prompt.splitlines()[0][:60]}", style="system")
 
     def _open_decision(self, d: PendingDecision) -> None:
+        inp = self.query_one("#chat-input", ChatInput)
+        if inp.value and not inp.password:
+            self._decision_draft = inp.value
+            inp.value = ""
         self._hide_slash_menu()
         self._hide_nav()
         self._hide_session_picker()
@@ -110,11 +117,17 @@ class DecisionsMixin(TuiHost):
         except Exception:
             pass
         self._sync_prompt_dock_menu()
-        # Show next queued decision
+        # Each picker has its own input. Restore the interrupted editor only
+        # once the last queued decision has been resolved.
+        inp = self.query_one("#chat-input", ChatInput)
+        inp.value = ""
         if self._decision_queue:
             nxt = self._decision_queue.pop(0)
             self._open_decision(nxt)
         else:
+            if self._decision_draft:
+                inp.value = self._decision_draft
+                self._decision_draft = ""
             self._refresh_chrome()
             self._focus_input()
 
@@ -137,7 +150,7 @@ class DecisionsMixin(TuiHost):
         if opt.id == d.custom_row_id:
             self._await_custom_answer = True
             try:
-                inp = self.query_one("#chat-input", Input)
+                inp = self.query_one("#chat-input", ChatInput)
                 inp.placeholder = t("placeholder_custom")
             except Exception:
                 pass
@@ -187,7 +200,7 @@ class DecisionsMixin(TuiHost):
         if not d or not d.allow_multiple or self._await_custom_answer:
             raise SkipAction()
         try:
-            inp = self.query_one("#chat-input", Input)
+            inp = self.query_one("#chat-input", ChatInput)
             if (inp.value or "").strip():
                 raise SkipAction()
         except SkipAction:
@@ -402,8 +415,9 @@ class DecisionsMixin(TuiHost):
     def _command_palette_open(self) -> bool:
         """True while Textual's Ctrl+P command palette owns navigation keys."""
         try:
+            from textual.app import App
             from textual.command import CommandPalette
 
-            return bool(CommandPalette.is_open(self))
+            return isinstance(self, App) and CommandPalette.is_open(self)
         except Exception:
             return False

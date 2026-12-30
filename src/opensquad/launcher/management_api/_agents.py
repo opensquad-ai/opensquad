@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from typing import TYPE_CHECKING
 
 from opensquad.agent_config_schema import apply_config_defaults, validate_agent_config
 from opensquad.launcher.process_manager import AgentProcess, _read_json, check_port_conflict
@@ -37,6 +38,10 @@ _agents_list_cache_result: dict | None = None
 
 class AgentsMixin:
     """Agent lifecycle plus per-agent config / role / working-directory."""
+
+    if TYPE_CHECKING:
+        # Provided by BaseHandlerMixin on the composed management handler.
+        def _send_json(self, data: dict, status: int = 200) -> None: ...
 
     def _handle_list_agents(self):
         """Return all discovered agents and their process status.
@@ -225,7 +230,12 @@ class AgentsMixin:
 
     def _handle_get_config(self, name: str):
         """Read agent config.json — redact sensitive fields"""
-        config_path = os.path.join(AGENTS_DIR, name, "config.json")
+        # The API accepts either the on-disk dir name or the registered agent_id
+        # ("agent305" vs "agent305-001"); only the former is a directory name.
+        # Skipping the resolution made the config pane 404 for every agent whose
+        # id differs from its folder.
+        dir_name = self._resolve_agent_dir_name(name) or name
+        config_path = os.path.join(AGENTS_DIR, dir_name, "config.json")
         if not os.path.isfile(config_path):
             return self._send_json({"error": "Config not found"}, 404)
         config = _read_json(config_path)
@@ -315,18 +325,23 @@ class AgentsMixin:
         Optional *root_override* (absolute path) lets the UI browse a
         per-session project folder that may differ from the live session_cwd.
         """
+
+        def reject(message: str, status: int) -> tuple[None, dict]:
+            # _send_json writes the response and returns None. Callers need a
+            # separate non-null stop signal before touching the filesystem.
+            error = {"error": message}
+            self._send_json(error, status)
+            return None, error
+
         dir_name = self._resolve_agent_dir_name(name)
         if not dir_name:
-            return None, self._send_json({"error": "Agent directory not found"}, 404)
+            return reject("Agent directory not found", 404)
 
         override = (root_override or "").strip()
         if override:
             abs_override = os.path.normcase(os.path.abspath(override))
             if not os.path.isdir(abs_override):
-                return None, self._send_json(
-                    {"error": f"Root not found: {override}"},
-                    404,
-                )
+                return reject(f"Root not found: {override}", 404)
             return abs_override, None
 
         agent_dir = os.path.join(syscfg.workspace_agents_dir(), dir_name)
@@ -339,10 +354,7 @@ class AgentsMixin:
 
         root = resolve_agent_root(agent_dir, workspace_root or "")
         if not root or not os.path.isdir(root):
-            return None, self._send_json(
-                {"error": "No project directory set. Choose a folder in the chat footer first."},
-                400,
-            )
+            return reject("No project directory set. Choose a folder in the chat footer first.", 400)
         return root, None
 
     def _handle_set_working_directory(self, name: str, body: dict):
@@ -370,7 +382,7 @@ class AgentsMixin:
         if not os.path.isdir(agent_dir):
             return self._send_json({"error": "Agent directory not found"}, 404)
 
-        path = body.get("path", "").strip() if body else ""
+        path = str((body or {}).get("path") or "").strip()
         sid = str((body or {}).get("session_id") or "").strip()
 
         if not path:
@@ -408,6 +420,7 @@ class AgentsMixin:
                 "status": "success",
                 "message": f"Working directory set to: {path}",
                 "path": payload.get("path") or os.path.abspath(path),
+                "session_id": sid,
             }
         )
 
@@ -539,8 +552,10 @@ class AgentsMixin:
 
     def _handle_put_config(self, name: str, body: dict):
         """Write agent config.json"""
-        config_path = os.path.join(AGENTS_DIR, name, "config.json")
-        agent_dir = os.path.join(AGENTS_DIR, name)
+        # Same dir_name vs agent_id split as _handle_get_config.
+        dir_name = self._resolve_agent_dir_name(name) or name
+        config_path = os.path.join(AGENTS_DIR, dir_name, "config.json")
+        agent_dir = os.path.join(AGENTS_DIR, dir_name)
         if not os.path.isdir(agent_dir):
             return self._send_json({"error": "Agent directory not found"}, 404)
         config_data = body.get("config")

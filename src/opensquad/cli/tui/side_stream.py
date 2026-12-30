@@ -18,6 +18,18 @@ class SideStream:
     active: bool = True
     # True when the last line is an incomplete stream (more tokens may follow)
     _tail_open: bool = False
+    _chars: int = 0
+
+    def _push_line(self, part: str) -> None:
+        # A long single-line JSON result should not turn every live repaint
+        # into a multi-megabyte operation. Keep the prefix of an oversized
+        # line, including any credential labels needed for redaction.
+        if len(part) > 16384:
+            part = part[:16383] + "…"
+        while self.lines and (len(self.lines) == self.lines.maxlen or self._chars + len(part) > 131072):
+            self._chars -= len(self.lines.popleft())
+        self.lines.append(part)
+        self._chars += len(part)
 
     def append(self, text: str, *, fresh: bool = False) -> None:
         """Append streaming text.
@@ -37,18 +49,20 @@ class SideStream:
 
         # Resume an incomplete line so "你"+"好" → "你好" instead of two rows
         if self._tail_open and self.lines:
-            s = self.lines.pop() + s
+            last = self.lines.pop()
+            self._chars -= len(last)
+            s = last + s
             self._tail_open = False
 
         parts = s.split("\n")
         for part in parts[:-1]:
-            self.lines.append(part)
+            self._push_line(part)
 
         if s.endswith("\n"):
             # Trailing newline closed the line; empty last part is not kept open
             self._tail_open = False
         else:
-            self.lines.append(parts[-1])
+            self._push_line(parts[-1])
             self._tail_open = True
 
     def dump(self) -> str:
@@ -67,8 +81,10 @@ class SideStreamHub:
         if s is None:
             s = SideStream(key=key, kind=kind, title=title)
             self.streams[key] = s
+            self._trim_finished()
         else:
-            s.title = title or s.title
+            if title and (title not in ("Shell", "sub-agent", key) or not s.title):
+                s.title = title
             s.kind = kind or s.kind
             s.active = True
         self.active_key = key
@@ -91,6 +107,18 @@ class SideStreamHub:
         if s:
             s.active = False
             s._tail_open = False
+            self._trim_finished()
+
+    def _trim_finished(self) -> None:
+        # Each command has its own channel now. Bound completed scrollback
+        # without evicting any of the currently running jobs.
+        if len(self.streams) <= 32:
+            return
+        for key in list(self.streams):
+            if len(self.streams) <= 32:
+                break
+            if not self.streams[key].active and key != self.active_key:
+                del self.streams[key]
 
     def list_keys(self) -> list[str]:
         # active first, then by key
@@ -129,6 +157,9 @@ def side_key_from_payload(payload: Any, default: str = "sub") -> tuple[str, str]
     label = str(payload.get("sub_task_label") or payload.get("label") or "").strip()
     if job:
         return f"job:{job}", label or f"job {job[:12]}"
+    if default == "shell":
+        call_id = str(payload.get("call_id") or payload.get("tool_call_id") or payload.get("id") or "").strip()
+        return (f"shell:{call_id}" if call_id else "shell"), label or "Shell"
     if label:
         return f"sub:{label[:48]}", label[:60]
     return default, "sub-agent"
@@ -141,7 +172,7 @@ def is_delegate_tool(name: str) -> bool:
 
 def is_shell_tool(name: str) -> bool:
     n = (name or "").lower()
-    if n in ("shell", "terminal", "cmd", "bash", "powershell", "执行命令"):
+    if n in ("shell", "run_shell", "terminal", "cmd", "bash", "powershell", "执行命令"):
         return True
     needles = (
         "run_session_job",

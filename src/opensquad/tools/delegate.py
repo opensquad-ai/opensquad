@@ -40,6 +40,11 @@ _parent_sid: str = ""
 # delegation reads (dict(_chat_api_cfg)) never observe a torn dict.
 _chat_api_cfg_lock = threading.Lock()
 
+# Injected once at boot and never re-applied: the built-in tool hot-reload
+# (opensquad.agent_boot_phases) must carry them across, or every delegation
+# after a config change fails with "delegate_task tool not properly initialized".
+__reload_preserve__ = ("_chat_api_cfg", "_tool_registry", "_parent_sid", "_chat_api_cfg_lock")
+
 
 def init_delegate_tool(chat_api_cfg: dict, tool_registry, sid: str = "") -> None:
     """

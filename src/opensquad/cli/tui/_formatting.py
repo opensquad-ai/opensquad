@@ -47,24 +47,6 @@ class FormattingMixin(TuiHost):
         """OpenCode-style Thinking label: muted tan, lower chroma than warning amber."""
         return "#a6926a"
 
-    @staticmethod
-    def _tool_line_failed(text: str) -> bool:
-        low = (text or "").lower()
-        return any(
-            k in low
-            for k in (
-                "fail",
-                "error",
-                "exception",
-                "traceback",
-                "denied",
-                "timeout",
-                "timed out",
-                "✗",
-                "❌",
-            )
-        )
-
     def _escape_markup(self, text: str) -> str:
         return text.replace("[", "\\[")
 

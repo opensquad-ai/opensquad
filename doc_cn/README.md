@@ -10,6 +10,8 @@
 | 文档 | 说明 |
 |------|------|
 | [getting_started.md](getting_started.md) | 从零搭建 Agent，完成第一个任务 |
+| [shared_browser.md](shared_browser.md) | 在共享浏览器里接手、登录、切换标签和交还智能体 |
+| [cli_code.md](cli_code.md) | 终端对话、中文输入、工具反馈和断线恢复 |
 
 ---
 

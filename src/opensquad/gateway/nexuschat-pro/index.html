@@ -19,25 +19,25 @@
            invalid and every `bg-bgLight` / overlay goes transparent. */
         --color-primary: 58 107 82;
         --color-on-primary: 255 255 255;
-        --color-bg: 246 243 236;
-        --color-rail: 239 235 227;
-        --color-nest: 232 227 218;
-        --color-stage: 246 243 236;
-        --color-panel: 255 254 251;
-        --color-border: 230 223 210;
+        --color-bg: 242 245 242;
+        --color-rail: 245 247 244;
+        --color-nest: 238 242 239;
+        --color-stage: 242 245 242;
+        --color-panel: 254 255 254;
+        --color-border: 221 227 222;
         /* Floating-surface stroke. Light appearance keeps the same value as
            --color-border (the dark-mode contrast floor is applied at runtime
            by the theme engine), so the first paint matches the settled
            theme and the composer is outlined from the very first frame. */
-        --color-boundary: 230 223 210;
+        --color-boundary: 221 227 222;
         --color-bubble-self: 232 237 232;
-        --color-bubble-other: 255 254 251;
+        --color-bubble-other: 254 255 254;
         --color-text-main: 31 42 36;
         --color-text-muted: 107 115 108;
-        --boot-bg: #F6F3EC;
+        --boot-bg: #F2F5F2;
         --chat-font-size: 1;
-        --font-chat: "DM Sans", "Noto Sans SC", system-ui, sans-serif;
-        --font-ui: "DM Sans", "Noto Sans SC", system-ui, sans-serif;
+        --font-chat: "DM Sans", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+        --font-ui: "DM Sans", "Noto Sans SC", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
       }
 
       /* Boot-loader only: interpolate a real <color> while themeStore writes
@@ -45,7 +45,7 @@
       @property --boot-bg {
         syntax: '<color>';
         inherits: true;
-        initial-value: #F6F3EC;
+        initial-value: #F2F5F2;
       }
 
       body {
@@ -452,7 +452,7 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        background: var(--boot-bg, #F6F3EC);
+        background: var(--boot-bg, #F2F5F2);
         /* initTheme() 会在 React 挂载前同步把 --boot-bg 切到用户主题色。
            若瞬间切换，背景对比度突变会让 logo 看起来"缩了一圈"。
            加过渡让背景平滑渐变到主题色，logo 视觉尺寸保持恒定。 */
@@ -469,7 +469,7 @@
         position: fixed;
         inset: 0;
         z-index: 2147483000;
-        background: var(--boot-bg, #F6F3EC);
+        background: var(--boot-bg, #F2F5F2);
         opacity: 1;
         transition: opacity 320ms ease;
       }

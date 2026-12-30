@@ -5,6 +5,39 @@
 import type { TimelineEntry } from './aiChatTimeline';
 
 const CACHE_MAX = 48;
+// Relative retention budget, not an estimate of the browser's heap size.
+// Charge each row/event plus an extra unit for every 1 Ki characters of text.
+const MAX_WEIGHT = 12_000;
+const textWeight = (value: unknown) => typeof value === 'string' ? Math.floor(value.length / 1024) : 0;
+
+function timelineWeight(entries: TimelineEntry[]): number {
+  let weight = entries.length;
+  for (const entry of entries) {
+    if (weight > MAX_WEIGHT) break;
+    switch (entry.kind) {
+      case 'archived_section':
+      case 'task_fold':
+        weight += timelineWeight(entry.data.entries);
+        break;
+      case 'message':
+        weight += textWeight(entry.data.content);
+        for (const image of entry.data.images ?? []) weight += textWeight(image);
+        break;
+      case 'prompt':
+        weight += textWeight(entry.data.system_prompt) + textWeight(entry.data.dynamic_prefix);
+        break;
+      case 'workflow':
+        weight += entry.data.events.length;
+        for (const event of entry.data.events) {
+          if (weight > MAX_WEIGHT) break;
+          weight += textWeight(event.content) + textWeight(event.result)
+            + textWeight(event.diffOld) + textWeight(event.diffNew);
+        }
+        break;
+    }
+  }
+  return weight;
+}
 
 /** Default page size for first-paint / prefetch session history. */
 export const SESSION_HISTORY_PAGE_SIZE = 80;
@@ -27,34 +60,40 @@ export type SessionTimelineCacheMeta = {
   at: number;
 };
 
-const cache = new Map<string, SessionTimelineCacheMeta>();
+type CachedTimeline = { meta: SessionTimelineCacheMeta; weight: number };
+const cache = new Map<string, CachedTimeline>();
+let totalWeight = 0;
+
+function remove(key: string) {
+  const previous = cache.get(key);
+  if (!previous) return;
+  totalWeight -= previous.weight;
+  cache.delete(key);
+}
 
 export function sessionTimelineKey(agentId: string, sessionId: string): string {
   return `${agentId}::${sessionId}`;
-}
-
-function touch(hit: SessionTimelineCacheMeta): void {
-  hit.at = Date.now();
 }
 
 export function getCachedSessionTimeline(
   agentId: string,
   sessionId: string,
 ): TimelineEntry[] | null {
-  const hit = cache.get(sessionTimelineKey(agentId, sessionId));
-  if (!hit) return null;
-  touch(hit);
-  return hit.entries;
+  return getCachedSessionTimelineMeta(agentId, sessionId)?.entries ?? null;
 }
 
 export function getCachedSessionTimelineMeta(
   agentId: string,
   sessionId: string,
 ): SessionTimelineCacheMeta | null {
-  const hit = cache.get(sessionTimelineKey(agentId, sessionId));
+  const key = sessionTimelineKey(agentId, sessionId);
+  const hit = cache.get(key);
   if (!hit) return null;
-  touch(hit);
-  return hit;
+  // Map insertion order also resolves multiple reads within one millisecond.
+  cache.delete(key);
+  cache.set(key, hit);
+  hit.meta.at = Date.now();
+  return hit.meta;
 }
 
 export type PutCachedSessionTimelineOpts = {
@@ -71,16 +110,21 @@ export function putCachedSessionTimeline(
   opts?: PutCachedSessionTimelineOpts,
 ): void {
   const key = sessionTimelineKey(agentId, sessionId);
-  const prev = cache.get(key);
+  const prev = cache.get(key)?.meta;
+  remove(key);
+  const weight = timelineWeight(entries);
+  // The open pane owns its full timeline. Never truncate a cached page or keep
+  // a stale anchor for a timeline that no longer fits.
+  if (weight > MAX_WEIGHT) return;
   const messageCount =
     opts?.messageCount ??
-    entries.filter((e) => e.kind === 'message').length;
+    entries.reduce((count, e) => count + Number(e.kind === 'message'), 0);
   const complete =
     opts?.complete ??
     (opts?.totalMessages != null
       ? messageCount >= opts.totalMessages
       : prev?.complete ?? false);
-  cache.set(key, {
+  const meta: SessionTimelineCacheMeta = {
     entries,
     complete,
     messageCount,
@@ -90,11 +134,14 @@ export function putCachedSessionTimeline(
     // scroll-up back onto the drift-prone offset path.
     oldestMessageId: opts?.oldestMessageId ?? prev?.oldestMessageId,
     at: Date.now(),
-  });
-  if (cache.size <= CACHE_MAX) return;
-  const oldest = [...cache.entries()].sort((a, b) => a[1].at - b[1].at);
-  const drop = cache.size - CACHE_MAX;
-  for (let i = 0; i < drop; i++) cache.delete(oldest[i][0]);
+  };
+  cache.set(key, { meta, weight });
+  totalWeight += weight;
+  while (cache.size > CACHE_MAX || totalWeight > MAX_WEIGHT) {
+    const oldest = cache.keys().next();
+    if (oldest.done) break;
+    remove(oldest.value);
+  }
 }
 
 export function invalidateCachedSessionTimeline(
@@ -102,11 +149,11 @@ export function invalidateCachedSessionTimeline(
   sessionId?: string | null,
 ): void {
   if (sessionId) {
-    cache.delete(sessionTimelineKey(agentId, sessionId));
+    remove(sessionTimelineKey(agentId, sessionId));
     return;
   }
   const prefix = `${agentId}::`;
-  for (const key of [...cache.keys()]) {
-    if (key.startsWith(prefix)) cache.delete(key);
+  for (const key of cache.keys()) {
+    if (key.startsWith(prefix)) remove(key);
   }
 }

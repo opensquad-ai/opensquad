@@ -191,8 +191,11 @@ class WaitTimersMixin(TuiHost):
         if not self._wait_label:
             self._static_set("#wait-banner", "")
             return
-        # Win CMD: static title only — shimmer next to bordered #prompt-frame ghosts the dock
-        if sys.platform == "win32":
+        if self._open_tools:
+            # Only the banner clock changes. Rewriting every open RichLog row
+            # several times per second used to stall typing during parallel calls.
+            self._static_set("#wait-banner", f" {self._escape_markup(self._tool_wait_label())}")
+        elif sys.platform == "win32":
             muted = self._theme_hex("text-muted", "#8b949e")
             label_mk = f"[dim {muted}]{self._escape_markup(str(self._wait_label))}[/]"
             self._static_set("#wait-banner", f" {label_mk}")
@@ -203,9 +206,10 @@ class WaitTimersMixin(TuiHost):
             self._ensure_shimmer_timer()
 
     def _shimmer_active(self) -> bool:
-        # Chat-area animation (thinking / open tools)
-        if getattr(self, "_think_pending", False) or (getattr(self, "_open_tools", None) or {}):
+        if getattr(self, "_think_pending", False):
             return True
+        if self._open_tools:
+            return False
         # Wait-banner shimmer only off Win (dock ghosting beside #prompt-frame)
         if sys.platform != "win32" and getattr(self, "_wait_label", None):
             return True
@@ -243,29 +247,6 @@ class WaitTimersMixin(TuiHost):
             pass
         self._shimmer_timer = None
 
-    def _repaint_open_tools_shimmer(self) -> None:
-        """Rewrite in-progress tool title rows so the sweep keeps moving."""
-        tools = getattr(self, "_open_tools", None)
-        if not isinstance(tools, dict) or not tools:
-            return
-        # High→low start so strip-index shifts stay correct
-        for _key, meta in sorted(
-            tools.items(),
-            key=lambda kv: int(kv[1].get("start", -1)),
-            reverse=True,
-        ):
-            if int(meta.get("strips", 0) or 0) <= 0:
-                continue
-            label = str(meta.get("name") or "tool")
-            detail = str(meta.get("detail") or "")
-            mk = self._tool_markup_parts("call", label, detail, "progress")
-            if mk is None:
-                continue
-            updated = self._chat_replace_open(meta, mk, follow=False)
-            if updated:
-                meta["start"] = int(updated.get("start", meta.get("start", 0)))
-                meta["strips"] = int(updated.get("strips", meta.get("strips", 0)))
-
     def _tick_shimmer(self) -> None:
         if not self._shimmer_active():
             self._stop_shimmer_timer()
@@ -273,19 +254,12 @@ class WaitTimersMixin(TuiHost):
         if self._is_selecting():
             return
         self._shimmer_tick = int(getattr(self, "_shimmer_tick", 0) or 0) + 1
-        tick = self._shimmer_tick
         # Win: never repaint #wait-banner here (static title only in _paint_wait)
         if getattr(self, "_wait_label", None) and sys.platform != "win32":
             self._paint_wait()
         if getattr(self, "_think_pending", False):
             self._paint_cache.pop("live-think", None)
             self._paint_live_think()
-        # RichLog splice is expensive — every 2nd frame keeps motion, cuts hitch
-        if getattr(self, "_open_tools", None) and (tick % 2 == 0):
-            try:
-                self._repaint_open_tools_shimmer()
-            except Exception:
-                pass
 
     def _schedule_meter_paint(self) -> None:
         """Target rose from stream — keep the smooth ↓ odometer ticking."""

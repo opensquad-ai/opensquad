@@ -88,7 +88,9 @@ EXPECTED_METHODS_PER_MODULE = {
     # 17 = 16 + ``_handle_put_agent_profile`` (PUT /api/agents/{name}/profile),
     # which backs the custom-agent-avatar upload.
     "_agents": 17,
-    "_filesystem": 36,
+    # 38 includes the shared browser dispatch for control, input, plugin and
+    # the additional navigation tools, alongside cookie import.
+    "_filesystem": 38,
     # 18 = the repo status/branch/changes/sync handlers + ``_handle_git_worktree``
     # (the mode-switch prepare).  ``_git_send`` is the one non-``_handle_*``
     # helper: every git reply goes out as HTTP 200 with an ``{ok, code}`` body,
@@ -102,7 +104,7 @@ EXPECTED_METHODS_PER_MODULE = {
     # action result), ``_watch_download_then_restart`` (polls the status file)
     # and ``_restart_service_if_running``. A service that resolved its model at
     # boot cannot see weights fetched later, so the launcher restarts it.
-    "_plugin_services": 14,
+    "_plugin_services": 15,
     "_sessions": 10,
     "_mcp": 6,
     "_skills": 2,
@@ -115,7 +117,7 @@ EXPECTED_METHODS_PER_MODULE = {
     "_cards": 18,
     "_workspace": 6,
 }
-EXPECTED_TOTAL_MIXIN_METHODS = 161
+EXPECTED_TOTAL_MIXIN_METHODS = 164
 
 # ``_do_*_impl`` if/elif chain lengths -- the URL surface of each verb.
 EXPECTED_DISPATCH_BRANCHES = {
@@ -124,7 +126,8 @@ EXPECTED_DISPATCH_BRANCHES = {
     # 44 = 31 + the thirteen ``/git/*`` POSTs (init, checkout, delete, stage,
     # unstage, discard, commit, undo-commit, merge/abort, fetch, pull, push,
     # worktree).
-    "_do_post_impl": 60,
+    # 62 adds a single dispatch branch for the shared browser actions.
+    "_do_post_impl": 62,
     # 18 = 17 + the ``/api/agents/{name}/profile`` PUT branch.
     "_do_put_impl": 18,
     "_do_delete_impl": 7,
@@ -135,26 +138,7 @@ EXPECTED_DISPATCH_BRANCHES = {
 # work.  Empty is the goal; the list is a debt marker, not an allowance --
 # ``test_every_dispatch_branch_delegates_to_a_handler`` fails both when a new
 # broken target appears AND when a listed one starts resolving again.
-KNOWN_UNRESOLVABLE_DISPATCH_TARGETS = {
-    # POST /api/runtime/cleanup.
-    # PRE-EXISTING, not introduced by the mixin split: at HEAD (before this
-    # split) the route and its handler were already out of sync.  Commit
-    # 3c5ebb9 ("perf: compact tool schemas ... Drop the unwired _launcher_api
-    # package so launcher_main is the only HTTP API") deleted
-    # ``_launcher_api/_system_handler.py``, the only place
-    # ``_handle_runtime_cleanup`` was ever defined, while re-adding the route to
-    # ``_do_post_impl`` without its body.  The v0.4.0 implementation was::
-    #
-    #     def _handle_runtime_cleanup(self, body: dict):
-    #         """POST /api/runtime/cleanup -- clean up runtime registry."""
-    #         force_kill = body.get("force_kill", False) if isinstance(body, dict) else False
-    #         result = self.state.cln_reg(force_kill=force_kill)
-    #         return self._send_json(result)
-    #
-    # Observed live: 500 {"error": "Internal server error: 'ManagementHandler'
-    # object has no attribute '_handle_runtime_cleanup'"}.
-    "_handle_runtime_cleanup",
-}
+KNOWN_UNRESOLVABLE_DISPATCH_TARGETS: set[str] = set()
 
 TEST_TOKEN = "test-launcher-token"
 
@@ -380,22 +364,30 @@ def test_every_dispatch_branch_delegates_to_a_handler():
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="pre-existing: POST /api/runtime/cleanup lost its handler in 3c5ebb9",
-)
-def test_runtime_cleanup_route_is_wired_before_its_handler_was_lost(live_server, _no_launcher_token):
-    """Documents the one broken route: dispatch *reaches* it, but it 500s.
+def test_runtime_cleanup_removes_only_inactive_entries(live_server, _no_launcher_token, monkeypatch):
+    from opensquad.launcher import process_manager as pm
 
-    A 404 here would mean the route itself was dropped (fine); a 200 would mean
-    the handler came back.  Either one makes this strict xfail fail, which is
-    the point -- the outcome changes only when someone touches the route.
-    """
+    removed = []
+    entries = [{"pid": 42, "_kind": "agent", "agent_id": "active"}, {"pid": 43, "_kind": "agent", "agent_id": "gone"}]
+    monkeypatch.setattr(pm, "_read_runtime_registry", lambda: entries)
+    monkeypatch.setattr(pm, "_pid_exists", lambda pid: pid == 42)
+    monkeypatch.setattr(pm, "_remove_runtime_registry", lambda kind, identifier: removed.append(identifier))
+    monkeypatch.setattr(pm, "_terminate_pid_tree", lambda *_: pytest.fail("must not terminate a process"))
+    url = f"http://127.0.0.1:{live_server}/api/runtime/cleanup"
+    headers = {"Content-Type": "application/json"}
+    with open_local(url, timeout=5, method="POST", data=b'{"preview": true}', headers=headers) as resp:
+        assert json.loads(resp.read())["cleaned"] == 1
+    assert not removed
+    with pytest.raises(urllib.error.HTTPError) as exc:
+        open_local(url, timeout=5, method="POST", data=b'{"force_kill": true}', headers=headers)
+    assert exc.value.code == 400
     url = f"http://127.0.0.1:{live_server}/api/runtime/cleanup"
     with open_local(
         url, timeout=5, method="POST", data=b'{"force_kill": false}', headers={"Content-Type": "application/json"}
     ) as resp:
         assert resp.status == 200
+        assert json.loads(resp.read())["killed"] == 0
+    assert removed == ["gone"]
 
 
 # ── 4. live request/response ──
@@ -484,3 +476,46 @@ def test_runtime_list_cache_globals_live_in_mixin_module(live_server, _no_launch
         body = json.loads(ok.read().decode("utf-8"))
     assert "runtime_registry" in body
     assert "managed" in body
+
+
+def test_shared_browser_actions_go_through_auth_and_preserve_handoff_errors(
+    live_server, _fixed_launcher_token, monkeypatch
+):
+    from opensquad import browser_session
+
+    root = f"http://127.0.0.1:{live_server}/api/agents/demo/browser/"
+    request = {"session_id": "agent-demo", "owner": "panel" * 6, "op": "take"}
+    monkeypatch.setattr(
+        browser_session,
+        "panel_control",
+        lambda sid, op, owner: {"ok": True, "session_id": sid, "op": op, "owner_seen": owner == request["owner"]},
+    )
+    monkeypatch.setattr(
+        browser_session,
+        "panel_input",
+        lambda sid, body: {"ok": False, "code": "stale_document", "error": "Page changed"},
+    )
+
+    def post(action, token, body):
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        with open_local(
+            root + action, method="POST", data=json.dumps(body).encode(), headers=headers, timeout=5
+        ) as res:
+            return json.loads(res.read())
+
+    for op in ("control", "input", "plugin", "scroll", "wait", "tabs", "select"):
+        with pytest.raises(urllib.error.HTTPError) as missing:
+            post(op, None, request)
+        assert missing.value.code == 401
+    assert post("control", TEST_TOKEN, request) == {
+        "ok": True,
+        "session_id": "agent-demo",
+        "op": "take",
+        "owner_seen": True,
+    }
+    assert post("input", TEST_TOKEN, request)["code"] == "stale_document"
+    with pytest.raises(urllib.error.HTTPError) as mismatched:
+        post("control", TEST_TOKEN, {**request, "session_id": "agent-other"})
+    assert mismatched.value.code == 400

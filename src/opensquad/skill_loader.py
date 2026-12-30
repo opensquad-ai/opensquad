@@ -245,6 +245,13 @@ def load_skills_from_config(
         List of successfully loaded Skill objects (private first, then public)
     """
     skills_cfg = config.get("skills", {})
+    # A shorthand list represents private skill names. An explicit empty set
+    # should not enable auto-discovery or abort the rest of agent startup.
+    if isinstance(skills_cfg, list):
+        skills_cfg = {"enabled": bool(skills_cfg), "active": skills_cfg}
+    if not isinstance(skills_cfg, dict):
+        logger.warning("[SkillLoader] Ignoring non-object skills config")
+        return []
     # Public skill library is enabled by default; disable explicitly with "skills": {"enabled": false}
     if not skills_cfg.get("enabled", True):
         return []
@@ -253,14 +260,19 @@ def load_skills_from_config(
     private_names = set()
 
     # -- 1. Load private skills (agent_dir/skills/; determined by config "active" field, with "private" as legacy fallback) --
-    private_list = skills_cfg.get("active", None)
+    private_list = skills_cfg.get("active")
     if private_list is None:
         private_list = skills_cfg.get("private", [])
+    if not isinstance(private_list, list):
+        logger.warning("[SkillLoader] Ignoring non-list private skills")
+        private_list = []
     if private_list:
         agent_skills_dir = os.path.join(agent_dir, "skills")
         if os.path.isdir(agent_skills_dir):
             logger.info(f"[SkillLoader] Private skills dir: {agent_skills_dir}")
             for skill_name in private_list:
+                if not isinstance(skill_name, str) or not skill_name.strip():
+                    continue
                 skill_dir = os.path.join(agent_skills_dir, skill_name)
                 if not os.path.isdir(skill_dir):
                     logger.warning(f"[SkillLoader] Private skill dir not found: {skill_dir}")

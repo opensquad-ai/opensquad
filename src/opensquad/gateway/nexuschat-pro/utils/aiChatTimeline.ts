@@ -30,23 +30,54 @@ const PROTOCOL_SILENT_TAG_ALT =
   'system_reminder|task_start|task_complete|task_failed|invoke|parameter|' +
   'function_calls|calls|dots_function_call';
 
-/** `<system.run_session_job>cmd</…>` — tool-name-as-tag XML, not user chat. */
+const SILENT_PAIRED_RE = new RegExp(`<(${PROTOCOL_SILENT_TAG_ALT})\\b[^>]*>[\\s\\S]*?</\\1\\s*>`, 'gi');
+const SILENT_SELF_CLOSING_RE = new RegExp(`<(${PROTOCOL_SILENT_TAG_ALT})\\b[^>]*/>`, 'gi');
+const SILENT_OPEN_TAIL_RE = new RegExp(`<(${PROTOCOL_SILENT_TAG_ALT})\\b[^>]*>[\\s\\S]*$`, 'gi');
+const SILENT_ORPHAN_TAG_RE = new RegExp(`</?(?:${PROTOCOL_SILENT_TAG_ALT})\\b[^>]*>`, 'gi');
+
+/**
+ * `<ns.tool>…</ns.tool>` — tool-name-as-tag XML, not user chat.
+ *
+ * Two shapes must be covered:
+ *   - the dotted one some models emit (`<system.run_session_job>`), and
+ *   - THIS project's own tool names, `{namespace}__{function}`
+ *     (`<filesystem__replace_in_file>`) — see opensquad/registry.py.
+ *
+ * The dotted form keeps its whitelist, because a dotted tag in prose is
+ * plausible. The double-underscore form is unambiguous (that spelling is how
+ * this codebase names tools), so it matches ANY namespace: a hard-coded list
+ * of them missed every tool added later, and the leaked tag then rendered as
+ * plain text in the chat (reported 2026-10-31: 「有时工具调用还变为纯文本的」).
+ */
 const NAMESPACED_TOOL_TAG =
-  '(?:system|filesystem|websearch|browser|mcp|anysearch|bocha|sequential_think)(?:\\.[A-Za-z_][\\w]*)+';
+  '(?:(?:system|filesystem|websearch|browser|mcp|anysearch|bocha|sequential_think)(?:\\.[A-Za-z_][\\w]*)+' +
+  '|[A-Za-z_][\\w]*__[A-Za-z_][\\w]*)';
+
+// Precompiled: these run on every render of the streaming bubble, and building
+// a RegExp per call showed up as pure overhead (12 compilations per keystroke).
+const NAMESPACED_GREEDY_RE = new RegExp(`<(${NAMESPACED_TOOL_TAG})\\b[^>]*>[\\s\\S]*</\\1\\s*>`, 'gi');
+// An unclosed open tag takes its own LINE with it, not the rest of the
+// message: the greedy variant swallowed the operator's reply after a leaked
+// tag (reported 2026-10-31).
+const NAMESPACED_OPEN_TAIL_RE = new RegExp(
+  `^[^\\S\\n]*<(${NAMESPACED_TOOL_TAG})\\b[^>]*>[^\\n]*\\n?`,
+  'gim',
+);
+const NAMESPACED_ORPHAN_TAG_RE = new RegExp(`</?(?:${NAMESPACED_TOOL_TAG})\\b[^>]*>`, 'gi');
 
 /** Drop `<ns.tool>…</ns.tool>` including inner command text (refresh leak). */
 export function stripNamespacedToolXml(content: string): string {
   if (!content || typeof content !== 'string') return content;
-  const tag = NAMESPACED_TOOL_TAG;
   let out = content;
   // Greedy: first open through last same-name close (mismatched extra closers).
-  const greedy = new RegExp(`<(${tag})\\b[^>]*>[\\s\\S]*</\\1\\s*>`, 'gi');
+  const greedy = NAMESPACED_GREEDY_RE;
   for (let i = 0; i < 8 && greedy.test(out); i += 1) {
     greedy.lastIndex = 0;
     out = out.replace(greedy, '\n');
   }
-  out = out.replace(new RegExp(`<(${tag})\\b[^>]*>[\\s\\S]*$`, 'gi'), '\n');
-  out = out.replace(new RegExp(`</?(?:${tag})\\b[^>]*>`, 'gi'), '');
+  greedy.lastIndex = 0;
+  out = out.replace(NAMESPACED_OPEN_TAIL_RE, '');
+  out = out.replace(NAMESPACED_ORPHAN_TAG_RE, '');
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 
@@ -130,16 +161,16 @@ function mapOutsideMarkdownFences(content: string, fn: (chunk: string) => string
 /** Remove protocol XML including inner text so Markdown cannot show the leftovers. */
 export function stripSilentProtocolBlocks(content: string): string {
   if (!content || typeof content !== 'string') return content;
-  const names = PROTOCOL_SILENT_TAG_ALT;
   let out = stripPromptedThoughtBlocks(stripNamespacedToolXml(content));
-  const paired = new RegExp(`<(${names})\\b[^>]*>[\\s\\S]*?</\\1\\s*>`, 'gi');
+  const paired = SILENT_PAIRED_RE;
   for (let i = 0; i < 8 && paired.test(out); i += 1) {
     paired.lastIndex = 0;
     out = out.replace(paired, '\n');
   }
-  out = out.replace(new RegExp(`<(${names})\\b[^>]*/>`, 'gi'), '');
-  out = out.replace(new RegExp(`<(${names})\\b[^>]*>[\\s\\S]*$`, 'gi'), '\n');
-  out = out.replace(new RegExp(`</?(?:${names})\\b[^>]*>`, 'gi'), '');
+  paired.lastIndex = 0;
+  out = out.replace(SILENT_SELF_CLOSING_RE, '');
+  out = out.replace(SILENT_OPEN_TAIL_RE, '\n');
+  out = out.replace(SILENT_ORPHAN_TAG_RE, '');
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
 
@@ -208,6 +239,17 @@ function absorbPlanFromAssistantMessage(m: { content?: unknown; timestamp?: stri
  * `<to_user>` plus a short coda inside. Live UI only shows the coda; on
  * refresh we must recompose preamble + tag body so the report is visible.
  */
+const TO_USER_TAGS = ['to_user_end_task', 'to_user_reply', 'to_user'] as const;
+
+// Precompiled per tag: `composeAssistantDisplayContent` runs on every render of
+// the streaming bubble, and these used to be rebuilt on every call.
+const TO_USER_FIRST_RE = new Map<string, RegExp>(
+  TO_USER_TAGS.map((tag) => [tag, new RegExp(`<(${tag})\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i')]),
+);
+const TO_USER_STRIP_RE = new Map<string, RegExp>(
+  TO_USER_TAGS.map((tag) => [tag, new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, 'gi')]),
+);
+
 export function composeAssistantDisplayContent(content: string): string {
   if (!content || typeof content !== 'string') return content;
   // Strip DSML / native tool-call blocks that some models echo into the
@@ -216,11 +258,10 @@ export function composeAssistantDisplayContent(content: string): string {
   // would otherwise leak as raw XML into the chat bubble.
   const stripped = stripSilentProtocolBlocks(stripPlanBlocks(stripToolCallMarkup(content)));
   const body = stripped;
-  const tagNames = ['to_user_end_task', 'to_user_reply', 'to_user'] as const;
+  const tagNames = TO_USER_TAGS;
   let chosen: { tag: string; inner: string; index: number; full: string } | null = null;
   for (const tag of tagNames) {
-    const re = new RegExp(`<(${tag})\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, 'i');
-    const m = body.match(re);
+    const m = body.match(TO_USER_FIRST_RE.get(tag) as RegExp);
     if (m && typeof m.index === 'number') {
       chosen = { tag, inner: m[2] || '', index: m.index, full: m[0] };
       break;
@@ -236,10 +277,7 @@ export function composeAssistantDisplayContent(content: string): string {
 
   let preamble = body;
   for (const tag of tagNames) {
-    preamble = preamble.replace(
-      new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?<\\/${tag}>`, 'gi'),
-      '',
-    );
+    preamble = preamble.replace(TO_USER_STRIP_RE.get(tag) as RegExp, '');
   }
   preamble = dropPlanChecklistDump(
     stripSilentProtocolBlocks(preamble)
@@ -266,32 +304,37 @@ export function composeAssistantDisplayContent(content: string): string {
  * plus plain `<tool_calls>` / `<tool_call>` / `<invoke>` / `<parameter>` wrappers.
  * Unclosed blocks (stream truncated mid-call) are stripped through end-of-string.
  */
+// DSML delimiters: one or two fullwidth `｜` (U+FF5C) or halfwidth `|`,
+// optional `DSML`/`mcp` token, optional space before the tag name.
+// Also covers `<｜｜DSML｜｜ calls>` (short wrapper) and `<｜｜invoke>`.
+const DSML_BAR = '(?:\uFF5C{1,2}|\\|{1,2})';
+const DSML_PREFIX = `(?:${DSML_BAR}(?:(?:DSML|mcp)${DSML_BAR})?\\s*)`;
+const DSML_NAMES = '(?:tool_calls|function_calls|calls|invoke|parameter)';
+
+const DSML_BLOCK_RE = new RegExp(
+  `<${DSML_PREFIX}${DSML_NAMES}\\b[^>]*>[\\s\\S]*?</${DSML_PREFIX}${DSML_NAMES}\\s*>`,
+  'gi',
+);
+const DSML_OPEN_TAIL_RE = new RegExp(`<${DSML_PREFIX}${DSML_NAMES}\\b[^>]*>[\\s\\S]*$`, 'gi');
+const DSML_ORPHAN_TAG_RE = new RegExp(`</?${DSML_PREFIX}${DSML_NAMES}\\b[^>]*>`, 'gi');
+
 export function stripToolCallMarkup(content: string): string {
   if (!content || typeof content !== 'string') return content;
-  // DSML delimiters: one or two fullwidth `｜` (U+FF5C) or halfwidth `|`,
-  // optional `DSML`/`mcp` token, optional space before the tag name.
-  // Also covers `<｜｜DSML｜｜ calls>` (short wrapper) and `<｜｜invoke>`.
-  const bar = '(?:\uFF5C{1,2}|\\|{1,2})';
-  const prefix = `(?:${bar}(?:(?:DSML|mcp)${bar})?\\s*)`;
-  const names = '(?:tool_calls|function_calls|calls|invoke|parameter)';
   let out = content;
-  out = out.replace(
-    new RegExp(`<${prefix}${names}\\b[^>]*>[\\s\\S]*?</${prefix}${names}\\s*>`, 'gi'),
-    '',
-  );
+  out = out.replace(DSML_BLOCK_RE, '');
   // Plain (halfwidth) tool-call wrappers (plural and singular).
   out = out.replace(/<tool_calls>[\s\S]*?<\/tool_calls>/gi, '');
   out = out.replace(/<tool_call\b[^>]*>[\s\S]*?<\/tool_call>/gi, '');
   out = out.replace(/<invoke\b[^>]*>[\s\S]*?<\/invoke>/gi, '');
   out = out.replace(/<(?:func|function|parameter)\b[^>]*>[\s\S]*?<\/(?:func|function|parameter)>/gi, '');
   // Truncated / unclosed blocks — the stream hung before </tool_call>.
-  out = out.replace(new RegExp(`<${prefix}${names}\\b[^>]*>[\\s\\S]*$`, 'gi'), '');
+  out = out.replace(DSML_OPEN_TAIL_RE, '');
   out = out.replace(/<tool_calls?\b[^>]*>[\s\S]*$/gi, '');
   out = out.replace(/<invoke\b[^>]*>[\s\S]*$/gi, '');
   // Orphan closers / openers left after a mismatched DSML wrapper
   // (`</||DSML||calls>`). Markdown treats `|` as a table delimiter and
   // renders this as `</ | | DSML | | calls>`, which splits the tool stream.
-  out = out.replace(new RegExp(`</?${prefix}${names}\\b[^>]*>`, 'gi'), '');
+  out = out.replace(DSML_ORPHAN_TAG_RE, '');
   out = out.replace(
     /<\/?(?:tool_calls?|function_calls|invoke|parameter|func|arguments)\b[^>]*>/gi,
     '',
@@ -1823,9 +1866,25 @@ export function timelineRichness(entries: TimelineEntry[]): number {
   return n;
 }
 
-/** Lifecycle-only info text that never paints in the workflow UI. */
-function isLifecycleInfoText(text: string): boolean {
-  return /^New session started$/i.test(text) || /^Workflow started$/i.test(text);
+/**
+ * Lifecycle-only info text that never paints in the workflow UI.
+ *
+ * SINGLE SOURCE OF TRUTH: the timeline empty-detection (`timelineHasVisibleChatContent`
+ * → `isEmptySessionDraft`) and AIChatPage's "lone agent name" guard both read this.
+ * Whenever the runner adds an `_emit("info", …)` lifecycle line, add it here —
+ * otherwise that one line counts as chat content, an otherwise-empty session stops
+ * being a draft, and 「新建」 / the landing-vs-docked composer silently go wrong.
+ */
+export function isLifecycleInfoText(text: string): boolean {
+  return /^New session started$/i.test(text)
+    || /^Workflow started$/i.test(text)
+    // `__ABANDON_CURRENT_DRAFT__` writes this into the brand-new session.
+    || /^Current session abandoned$/i.test(text)
+    // Emitted when a history session is loaded, and when the user withdraws a turn.
+    // Both leave the transcript semantically empty; as "content" they kept an empty
+    // session from being treated as a draft (dead 「新建」) and painted a stray row.
+    || /^Session loaded: /i.test(text)
+    || /^Turn withdrawn$/i.test(text);
 }
 
 /**
@@ -2112,6 +2171,26 @@ function findLastIncompleteWorkflowIdx(timeline: TimelineEntry[]): number {
     break;
   }
   return -1;
+}
+
+/**
+ * Does this timeline END inside a turn that is still running?
+ *
+ * The composer's Stop button used to hang on two per-session sources only: the
+ * agent's ``busy_sessions`` snapshot (~5s broadcast) and this client's own
+ * stream markers. A turn started from another surface — a group message, the
+ * other device, a scheduled job — appears in neither, so the operator watched a
+ * tool card still saying ``STATUS Running…`` while the composer offered a Send
+ * arrow and no way to stop it (reported 2026-10-31).
+ *
+ * The rendered timeline is evidence that exists on every surface, and it is
+ * about THIS session only — the same restriction the busy check needs. Only the
+ * tail counts (``findLastIncompleteWorkflowIdx``): a finished workflow further
+ * up must not light the button up again.
+ */
+export function timelineHasOpenTurn(entries: TimelineEntry[]): boolean {
+  if (!entries || entries.length === 0) return false;
+  return findLastIncompleteWorkflowIdx(entries) >= 0;
 }
 
 /**
@@ -2440,6 +2519,77 @@ export function mergeToolResultIntoTimeline(
   return null;
 }
 
+/**
+ * A frame that was *received* before the trailing answer must not render after
+ * it.
+ *
+ * Live workflow frames are rAF-batched (`enqueueLiveWorkflowEvent`), so the
+ * last frame of a round — typically the final `thought` chunk — can still be in
+ * the buffer when `to_user_final` synchronously commits the reply. The deferred
+ * flush then runs against a timeline whose tail is the assistant bubble, and the
+ * generic path appends a brand-new block *below* it: the fold draws “深度思考”
+ * under its own answer, and `turn_elapsed` (which stamps the last block) either
+ * seals that stray block with the turn’s whole duration — a finished “深度思考
+ * 20s” that never ran — or leaves it spinning forever when the seal already
+ * happened.
+ *
+ * The frame’s own timestamp is the discriminator: earlier than the answer means
+ * it belonged to the round that produced that answer. Append it to that turn’s
+ * block (a sealed block keeps its stamp; only the open one takes the new
+ * status) or, if the turn somehow never had one, splice a block in above the
+ * answer. Frames that genuinely arrive *after* the answer are new work and keep
+ * the old append-below behaviour, which is what mid-turn progress reports need.
+ */
+function attachBeforeTrailingAnswer(
+  updated: TimelineEntry[],
+  event: WorkflowEvent,
+  status: string | null,
+): TimelineEntry[] | null {
+  let tail = updated.length - 1;
+  while (tail >= 0 && (updated[tail].kind === 'prompt' || updated[tail].kind === 'status_hint')) {
+    tail -= 1;
+  }
+  if (tail < 0 || updated[tail].kind !== 'message') return null;
+  const answer = updated[tail].data as ChatMessage;
+  if (answer.role !== 'assistant') return null;
+  const answerTs = answer.timestamp ? new Date(answer.timestamp).getTime() : NaN;
+  if (Number.isNaN(answerTs) || event.timestamp > answerTs) return null;
+
+  // The block of that same turn — never reach across a user message.
+  for (let i = tail - 1; i >= 0; i -= 1) {
+    const entry = updated[i];
+    if (entry.kind === 'message' && (entry.data as ChatMessage).role === 'user') break;
+    if (entry.kind !== 'workflow') continue;
+    const wf = entry.data;
+    const out = [...updated];
+    out[i] = {
+      ...entry,
+      data: {
+        ...wf,
+        events: appendEventIntoWorkflowBlock(wf, event),
+        // Never unseal a finished round here: reopening would restart the
+        // clock on a turn that is already delivered.
+        status: wf.completed ? wf.status : status,
+      },
+    } as TimelineEntry;
+    return out;
+  }
+
+  const out = [...updated];
+  out.splice(tail, 0, {
+    kind: 'workflow',
+    data: {
+      events: [{ ...event, _uid: genTimelineUID() }],
+      status,
+      // The answer below proves the round is over; a live block here would
+      // never be sealed by a `turn_elapsed` that has already been handled.
+      completed: true,
+    },
+    _uid: genTimelineUID(),
+  });
+  return sealStaleWorkflowBlocks(out);
+}
+
 export function appendWorkflowEvent(
   prev: TimelineEntry[],
   event: WorkflowEvent,
@@ -2557,7 +2707,8 @@ export function appendWorkflowEvent(
     }
 
     // No matching tool_call found anywhere — create new workflow block as fallback
-    return appendNewIncompleteWorkflow(updated, event, status);
+    return attachBeforeTrailingAnswer(updated, event, status)
+      ?? appendNewIncompleteWorkflow(updated, event, status);
   }
 
   if (targetIdx >= 0) {
@@ -2572,7 +2723,8 @@ export function appendWorkflowEvent(
     // 目标块之前的未完成块已不会再收到事件 — 封口防止块尾思考永久计时。
     return sealStaleWorkflowBlocks(updated);
   } else {
-    return appendNewIncompleteWorkflow(updated, event, status);
+    return attachBeforeTrailingAnswer(updated, event, status)
+      ?? appendNewIncompleteWorkflow(updated, event, status);
   }
 }
 
@@ -2939,6 +3091,181 @@ export function dropEntriesAlreadyPresent(
     kept.push(entry);
   }
   return kept;
+}
+
+/** Newest timestamp inside one entry (message stamps and workflow events). */
+export function entryTimestampRange(entry: TimelineEntry): { first: number; last: number } | null {
+  if (entry.kind === 'message') {
+    const raw = (entry.data as { timestamp?: unknown })?.timestamp;
+    const ms = typeof raw === 'number' ? raw : typeof raw === 'string' ? Date.parse(raw) : NaN;
+    return Number.isFinite(ms) ? { first: ms, last: ms } : null;
+  }
+  if (entry.kind === 'workflow') {
+    const stamps = (entry.data.events || [])
+      .map((e) => Number(e?.timestamp))
+      .filter((n) => Number.isFinite(n));
+    if (stamps.length) return { first: Math.min(...stamps), last: Math.max(...stamps) };
+    const started = Number(entry.data.started_ms);
+    return Number.isFinite(started) ? { first: started, last: started } : null;
+  }
+  return null;
+}
+
+/**
+ * Identity of a chat message, used to recognise "the same message" across
+ * the disk snapshot and the live bucket.
+ *
+ * Lives here (not in agentWebChatHelpers) so the reconciliation below and the
+ * helpers that use it share ONE definition — two copies drifted before, which
+ * is how the same message could be "already on disk" and "new from live" at
+ * the same time.
+ */
+export function messageIdentityKey(msg: Partial<ChatMessage>): string {
+  if (msg.message_id && String(msg.message_id).trim()) {
+    return `mid:${String(msg.message_id).trim()}`;
+  }
+  const role = msg.role || '';
+  const rawContent = typeof msg.content === 'string' ? msg.content : '';
+  const normalized = rawContent
+    .replace(/\[File:.*?\]\([^)]*\)/g, '')
+    .replace(/<image>.*?<\/image>/gis, '')
+    .trim()
+    .slice(0, 200);
+  if (role && normalized) {
+    return `rc:${role}:${normalized}`;
+  }
+  return '';
+}
+
+/** Expand any legacy archived_section folds into a flat timeline. */
+export function flattenArchivedSections(entries: TimelineEntry[]): TimelineEntry[] {
+  // Almost all live timelines are already flat. Preserve identity for pane memos.
+  if (!entries.some(e => e.kind === 'archived_section')) return entries;
+  const out: TimelineEntry[] = [];
+  for (const e of entries) {
+    if (e.kind === 'archived_section') {
+      out.push(...flattenArchivedSections(e.data.entries));
+    } else {
+      out.push(e);
+    }
+  }
+  return out;
+}
+
+/** Earliest timestamp inside a list of entries (Infinity when unknown). */
+function earliestTimestamp(entries: TimelineEntry[]): number {
+  let first = Infinity;
+  for (const e of entries) {
+    const range = entryTimestampRange(e);
+    if (range && range.first < first) first = range.first;
+  }
+  return first;
+}
+
+/**
+ * THE rule for showing a session: the disk snapshot is authoritative, and the
+ * live bucket may only contribute what the snapshot does NOT already carry.
+ *
+ * Two failure modes came from the opposite rule ("keep whatever the client
+ * has, the disk is optional"):
+ *
+ *   - After a compression the snapshot holds the folded transcript (the old
+ *     turns now sit inside an archived section) while the live bucket still
+ *     holds those same turns unfolded. Rendering both showed the whole
+ *     conversation twice, and every session switch replayed it once more
+ *     (reported 2026-10-31: 「切换下别的再切回来，疯狂重复上下文」 — a page
+ *     refresh looked fine, because it starts from disk).
+ *   - Switching agents mid-turn showed only the frames that arrived after the
+ *     switch, because the live bucket replaced the disk head instead of
+ *     joining it (same day: 「只能看到刚切换时才展示出来的」).
+ *
+ * So rows the snapshot already knows — the folded ones included — are dropped,
+ * and only the genuinely new ones survive. The disk rows the live tail does
+ * not reach are prepended, so the head of the conversation is never lost.
+ */
+export function reconcileLiveWithSnapshot(
+  live: TimelineEntry[],
+  snapshot: TimelineEntry[],
+): TimelineEntry[] {
+  if (snapshot.length === 0) return live;
+  if (live.length === 0) return snapshot;
+
+  const snapFlat = flattenArchivedSections(snapshot);
+  const liveFlat = flattenArchivedSections(live);
+
+  // The snapshot keeps its STRUCTURE: an archived section is the folded
+  // 「上下文已压缩」 block and must stay folded. Flattening it away made the
+  // pre-compression turns reappear as ordinary rows — that is what the
+  // operator saw as "the whole conversation again" (2026-10-31).
+  const archivedParts = snapshot.filter((e) => e.kind === 'archived_section');
+  const plainSnapshot = snapshot.filter((e) => e.kind !== 'archived_section');
+
+  // What the snapshot already carries — the archived turns included.
+  const snapKeys = new Set<string>();
+  for (const e of snapFlat) {
+    if (e.kind !== 'message') continue;
+    const k = messageIdentityKey(e.data as ChatMessage);
+    if (k) snapKeys.add(k);
+  }
+
+  // The live rows that survive: anything the snapshot does not know yet.
+  const keptLive: TimelineEntry[] = [];
+  for (const e of liveFlat) {
+    if (e.kind === 'message') {
+      const k = messageIdentityKey(e.data as ChatMessage);
+      if (k && snapKeys.has(k)) continue; // already shown (or folded away)
+      keptLive.push(e);
+      if (k) snapKeys.add(k);
+      continue;
+    }
+    if (e.kind === 'workflow') {
+      // Keep only the events the snapshot does not carry: that preserves a
+      // turn still in flight AND drops the blocks the snapshot already has.
+      const filtered = e.data.events.filter((evt) => !timelineHasWorkflowEvent(snapFlat, evt));
+      if (filtered.length === 0) continue;
+      keptLive.push({
+        kind: 'workflow',
+        data: { ...e.data, events: filtered },
+        _uid: e._uid || genTimelineUID(),
+      });
+      continue;
+    }
+    // Anything else (prompts, status hints) belongs to the snapshot.
+  }
+
+  // The disk head the live tail does not reach stays in front of it.
+  const liveStart = earliestTimestamp(liveFlat);
+  const prefix = Number.isFinite(liveStart)
+    ? plainSnapshot.filter((entry) => {
+        const range = entryTimestampRange(entry);
+        return range ? range.last < liveStart : true;
+      })
+    : plainSnapshot;
+  const overlap = plainSnapshot.slice(prefix.length);
+  const seam = dropEntriesAlreadyPresent(overlap, keptLive);
+  return mergeAdjacentWorkflowEntries([...archivedParts, ...prefix, ...seam, ...keptLive]);
+}
+
+/**
+ * Disk history + the live tail of a turn this client joined halfway through.
+ *
+ * WHY: the pane used to render *whichever* of the two it had — and "live" won as
+ * soon as one frame arrived, which also cancelled the in-flight history fetch.
+ * So switching agents (or opening the app) in the middle of a turn painted only
+ * the frames that arrived after the switch: 「只能看到刚切换时才展示出来的，
+ * 之前的都看不见」. The head of that turn was on disk the whole time.
+ *
+ * Disk rows that end before the first live row are prepended as-is; rows that
+ * overlap the live window are kept only when live does not already show them,
+ * and adjacent folds are stitched so one turn stays one fold.
+ */
+export function mergeDiskHistoryWithLiveTail(
+  disk: TimelineEntry[],
+  live: TimelineEntry[],
+): TimelineEntry[] {
+  // One implementation, shared with the compression hydration: "the snapshot
+  // wins, the live bucket only adds what it does not know".
+  return reconcileLiveWithSnapshot(live, disk);
 }
 
 export function buildTimelineFromSession(

@@ -8,6 +8,9 @@ Web UI traffic keeps its pane ``session_id``; external always binds primary.
 from __future__ import annotations
 
 import logging
+import threading
+import time
+from collections import OrderedDict
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -42,6 +45,51 @@ EXTERNAL_CHANNELS = frozenset(
 _SYSTEM_SOURCES = frozenset({"system", "cli", "task_watch", "task_supervisor", "collaboration"})
 _WEB_SOURCES = frozenset({"gateway", "web", "voice"})
 _WEB_CHANNELS = frozenset({"web", "cli", "gateway", "voice", ""})
+_collab_lock = threading.Lock()
+_recent_invites: OrderedDict[str, tuple[str, float]] = OrderedDict()
+_collab_sessions: OrderedDict[str, str] = OrderedDict()
+
+
+def duplicate_collab_invite(content: str, transport: str) -> bool:
+    """Coalesce the group card and direct wake for one invitation, in either order.
+
+    Each agent runs in its own process. Compare only the generated invitation body;
+    the group copy has a card prefix, but retry messages and ordinary chat stay live.
+    """
+    if not isinstance(content, str) or "[Collaboration Started]" not in content:
+        return False
+    if transport == "group" and "[[COLLAB_TASK]]" not in content:
+        return False
+    body = content.partition("[Collaboration Started]")[2].strip()
+    if "Task ID:" not in body or "join_collaboration(" not in body:
+        return False
+    now = time.monotonic()
+    with _collab_lock:
+        while _recent_invites and now - next(iter(_recent_invites.values()))[1] > 30:
+            _recent_invites.popitem(last=False)
+        if body in _recent_invites and _recent_invites[body][0] != transport:
+            _recent_invites.pop(body)
+            return True
+        _recent_invites[body] = (transport, now)
+        _recent_invites.move_to_end(body)
+        if len(_recent_invites) > 64:
+            _recent_invites.popitem(last=False)
+        return False
+
+
+def bind_collaboration_session(collab_id: str, session_id: str) -> None:
+    """Route a task's callbacks to its initiating pane without moving focus."""
+    if not collab_id or not session_id or session_id == "unknown":
+        return
+    with _collab_lock:
+        _collab_sessions.setdefault(collab_id, session_id)
+        if len(_collab_sessions) > 128:
+            _collab_sessions.popitem(last=False)
+
+
+def collaboration_session(collab_id: str) -> str:
+    with _collab_lock:
+        return _collab_sessions.get(collab_id, "")
 
 
 def is_external_channel(channel: str | None) -> bool:
@@ -180,6 +228,9 @@ def resolve_session_id(
         return resolve_primary_session_id(sm)
     if given and given != "unknown":
         return given
+    if (channel or "").strip().lower() == "task":
+        # Unaddressed collaboration events are not new web conversations.
+        return resolve_primary_session_id(sm)
     focused = _focused_session_id(sm)
     if kind == "web":
         if focused and _is_fresh_session(focused, sm):

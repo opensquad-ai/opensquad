@@ -15,10 +15,71 @@ See also: Textualize/textual win32 EventMonitor key filter.
 
 from __future__ import annotations
 
+import codecs
 import sys
+from collections.abc import Iterable
 from typing import Any
 
 _PATCHED = False
+
+
+def _key_text(event: Any) -> str:
+    """Convert a Win32 KEY_EVENT_RECORD, including VK=0 IME commits."""
+    char = event.uChar.UnicodeChar
+    if not event.bKeyDown or not char or char == "\0":
+        return ""
+    if char == "\r" and event.dwControlKeyState & 0x0010:  # SHIFT_PRESSED
+        return "\n"  # Textual's Ctrl+J binding, even in classic conhost.
+    return char * max(1, event.wRepeatCount)
+
+
+class _ConsoleDecoder:
+    """A UTF-16 surrogate pair may straddle two ReadConsoleInputW calls."""
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-16-le")(errors="replace")
+        self.reset_burst()
+
+    def reset_burst(self) -> None:
+        """A quiet console separates native pastes from standalone keystrokes."""
+        self._skip_lf = False
+        self._raw_burst = False
+
+    def feed(self, units: str) -> str:
+        return self._decoder.decode(units.encode("utf-16-le", errors="surrogatepass"))
+
+    def events(self, parser: Any, units: str, *, text_only: bool) -> Iterable[Any]:
+        """Keep native multiline inserts out of Enter and Tab action handlers."""
+        from textual import events
+
+        text = self.feed(units)
+        if not text:
+            return
+        if self._skip_lf and text_only:
+            text = text.removeprefix("\n")
+        self._skip_lf = False
+        if not text:
+            return
+        # Some console hosts supply raw Unicode records for pasted lines
+        # without bracketed-paste delimiters. Physical keys have a VK code.
+        # Let the xterm parser consume every unit first: an intermediate chunk
+        # of a long bracketed paste produces no events until the closing tag.
+        # A single trailing CR or tab may be the entire next console read
+        # when the previous read hit the 1024-record boundary. Coalesce long
+        # printable chunks as well so a paste doesn't flood the UI with keys.
+        self._raw_burst = text_only and "\x1b" not in text and (len(text) > 1 or self._raw_burst)
+        if self._raw_burst and (len(text) >= 16 or any(c in text for c in "\r\n\t")):
+            decoded = list(parser.feed(text))
+            if len(decoded) == len(text) and all(
+                isinstance(event, events.Key) and (event.is_printable or event.key in {"enter", "tab", "ctrl+j"})
+                for event in decoded
+            ):
+                self._skip_lf = text.endswith("\r")
+                yield events.Paste(text)
+            else:
+                yield from decoded
+        else:
+            yield from parser.feed(text)
 
 
 def apply_win_ime_patch() -> bool:
@@ -31,8 +92,8 @@ def apply_win_ime_patch() -> bool:
     except ImportError:
         return False
 
-    # Replace only the key-filter branch by wrapping run() with a fixed copy.
-    # Keep behavior otherwise identical to textual.drivers.win32.EventMonitor.run.
+    # Keep the Textual event pump and parser. Normalize the Windows key
+    # records before feeding the parser, including across console reads.
     from ctypes import byref, wintypes
 
     from textual import constants
@@ -61,19 +122,21 @@ def apply_win_ime_patch() -> bool:
             input_records = arrtype()
             ReadConsoleInputW = KERNEL32.ReadConsoleInputW
             keys: list[str] = []
-            append_key = keys.append
+            decoder = _ConsoleDecoder()
 
             while not exit_requested():
                 for event in parser.tick():
                     self.process_event(event)
 
                 if wait_for_handles([hIn], 100) is None:
+                    decoder.reset_burst()
                     continue
 
                 ReadConsoleInputW(hIn, byref(input_records), MAX_EVENTS, byref(read_count))
                 read_input_records = input_records[: read_count.value]
 
                 del keys[:]
+                text_only = True
                 new_size: tuple[int, int] | None = None
 
                 for input_record in read_input_records:
@@ -81,20 +144,22 @@ def apply_win_ime_patch() -> bool:
 
                     if event_type == KEY_EVENT:
                         key_event = input_record.Event.KeyEvent
-                        key = key_event.uChar.UnicodeChar
-                        if not key_event.bKeyDown:
-                            continue
-                        # Skip NUL only. Do NOT drop VK==0 + NumLock/CapsLock —
-                        # that is how Windows delivers IME-committed CJK.
-                        if not key:
-                            continue
-                        append_key(key)
+                        if text := _key_text(key_event):
+                            # Keep real keys separate even when Windows coalesces
+                            # typing and a native paste in the same console read.
+                            raw = key_event.wVirtualKeyCode in (0, 0xE7)  # Unicode / VK_PACKET
+                            if keys and raw != text_only:
+                                for event in decoder.events(parser, "".join(keys), text_only=text_only):
+                                    self.process_event(event)
+                                keys.clear()
+                            text_only = raw
+                            keys.append(text)
                     elif event_type == WINDOW_BUFFER_SIZE_EVENT:
                         size = input_record.Event.WindowBufferSizeEvent.dwSize
                         new_size = (size.X, size.Y)
 
                 if keys:
-                    for event in parser.feed("".join(keys).encode("utf-16", "surrogatepass").decode("utf-16")):
+                    for event in decoder.events(parser, "".join(keys), text_only=text_only):
                         self.process_event(event)
                 if new_size is not None:
                     self.on_size_change(*new_size)

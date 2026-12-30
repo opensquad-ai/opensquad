@@ -20,7 +20,20 @@ contextBridge.exposeInMainWorld('electronEnv', {
   isMaximized: () => ipcRenderer.invoke('electron:is-maximized') as Promise<boolean>,
   pickWorkspaceFolder: () =>
     ipcRenderer.invoke('electron:pick-workspace-folder') as Promise<string | null>,
+  /** Pick a cookies export (.txt / .json) from disk; null when the user cancels. */
+  pickCookieFile: () => ipcRenderer.invoke('electron:pick-cookie-file') as Promise<string | null>,
+  /** Mirror an imported cookie list into this window's own browser partition. */
+  importBrowserCookies: (cookies: Array<Record<string, unknown>>) =>
+    ipcRenderer.invoke('electron:import-browser-cookies', cookies) as Promise<{
+      ok: boolean
+      stored: number
+      failed: string[]
+    }>,
   restartApp: () => ipcRenderer.invoke('electron:restart-app') as Promise<void>,
+  /** Whether OpenSquad starts with the OS login (the OS's own answer, not the file). */
+  getStartupPrefs: () => ipcRenderer.invoke('electron:get-startup-prefs') as Promise<{ openAtLogin: boolean }>,
+  setStartupPrefs: (prefs: { openAtLogin?: boolean }) =>
+    ipcRenderer.invoke('electron:set-startup-prefs', prefs) as Promise<{ openAtLogin: boolean }>,
   /** Manual update check; defaults to stable (beta reserved for future UI). */
   checkForUpdates: (channel: 'stable' | 'beta' = 'stable') =>
     ipcRenderer.invoke('electron:check-for-updates', channel),

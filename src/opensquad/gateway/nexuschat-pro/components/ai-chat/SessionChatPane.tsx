@@ -12,6 +12,7 @@ import {
   demoteIntermediateAssistantMessages,
   dropEntriesAlreadyPresent,
   mergeAdjacentWorkflowEntries,
+  mergeDiskHistoryWithLiveTail,
   previousRenderedEntryKind,
   rebaseTimelineUids,
   sessionMessageIdentity,
@@ -121,6 +122,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
    */
   const [hasMoreEarlier, setHasMoreEarlier] = useState(false);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const earlierRequestRef = useRef<symbol | null>(null);
   const earlierOffsetRef = useRef(0);
   const earlierAnchorRef = useRef<string | null>(null);
   /** In-flight page belongs to this session — a switch must drop its result. */
@@ -134,8 +136,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
   const liveOrFetched = useMemo(() => {
     if (!useLive) return fetched;
     const live = liveTimeline as TimelineEntry[];
-    if (!pollIntervalMs || pollIntervalMs <= 0 || fetched.length === 0) return live;
-    return timelineRichness(fetched) > timelineRichness(live) ? fetched : live;
+    if (fetched.length === 0) return live;
+    // Soft-polling (scheduled exec) only needs the richer side; a joined turn
+    // needs both — disk holds the head, the bucket holds what streamed since.
+    if (pollIntervalMs && pollIntervalMs > 0) {
+      return timelineRichness(fetched) > timelineRichness(live) ? fetched : live;
+    }
+    return mergeDiskHistoryWithLiveTail(fetched, live);
   }, [useLive, liveTimeline, fetched, pollIntervalMs]);
   const {
     displayValue: timeline,
@@ -157,10 +164,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
    */
   const loadEarlier = useCallback(async () => {
     if (useLive || loadingEarlier || !hasMoreEarlier) return;
+    if (earlierRequestRef.current) return;
+    const request = Symbol();
+    earlierRequestRef.current = request;
     const sid = sessionId;
     setLoadingEarlier(true);
     const el = listRef.current;
-    const prevScrollHeight = el ? el.scrollHeight : 0;
+    let prevScrollHeight: number | undefined;
     try {
       const resp = await agentSessionAPI.getSessionHistoryPaged(
         agentId,
@@ -171,10 +181,12 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
       );
       // Switched away while the page was in flight — its rows belong elsewhere.
       if (sessionIdRef.current !== sid) return;
+      if (earlierRequestRef.current !== request) return;
       const session = resp.session;
       const messages = session?.messages || [];
       if (session && (messages.length > 0 || (session.events || []).length > 0)) {
         const older = buildTimelineFromSession(messages, session.events || []);
+        prevScrollHeight = el?.scrollHeight;
         earlierOffsetRef.current += messages.length;
         earlierAnchorRef.current = sessionMessageIdentity(messages[0]) || earlierAnchorRef.current;
         setFetched((prev) => {
@@ -199,11 +211,18 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
     } catch (err: any) {
       console.warn('[SessionChatPane] load earlier failed:', err?.message || err);
     } finally {
-      setLoadingEarlier(false);
-      // Keep the reader on the message they were looking at.
-      requestAnimationFrame(() => {
-        if (el) el.scrollTop = el.scrollHeight - prevScrollHeight;
-      });
+      if (earlierRequestRef.current === request) {
+        earlierRequestRef.current = null;
+        setLoadingEarlier(false);
+        if (el && prevScrollHeight !== undefined) {
+          const height = prevScrollHeight;
+          requestAnimationFrame(() => {
+            if (listRef.current === el && sessionIdRef.current === sid) {
+              el.scrollTop += el.scrollHeight - height;
+            }
+          });
+        }
+      }
     }
   }, [
     agentId,
@@ -250,11 +269,13 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
   }, [loading, timeline.length]);
 
   useEffect(() => {
-    if (useLive) {
-      setLoading(false);
-      setError(null);
-      return;
-    }
+    earlierRequestRef.current = null;
+    setLoadingEarlier(false);
+    // Do NOT bail out when the pane is already "live". That early return is what
+    // painted only the frames that arrived after an agent switch: the first live
+    // frame flipped this pane to live, cancelled the in-flight history fetch and
+    // the head of the running turn — which was on disk the whole time — never
+    // appeared. Fetch once per session; the render merges head + tail.
     let cancelled = false;
     const meta = getCachedSessionTimelineMeta(agentId, sessionId);
     if (meta?.entries?.length) {
@@ -361,7 +382,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [agentId, sessionId, useLive]);
+  }, [agentId, sessionId]);
 
   // Soft poll: refresh timeline in place (no loading spinner, no remount).
   // Runs even alongside liveTimeline when pollIntervalMs is set (scheduled
@@ -546,7 +567,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
                     anchorId: entryKey,
                   };
                   return (
-                    <TimelineRow key={entryKey} lockLayout={lockLayout} style={revealStyle}>
+                    <TimelineRow key={entryKey} index={i} lockLayout={lockLayout} style={revealStyle}>
                       <MessageBubble {...msgProps} />
                     </TimelineRow>
                   );
@@ -572,7 +593,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
                     && typeof (nextAfterGroup.data as ChatMessage).content === 'string'
                     && !!(nextAfterGroup.data as ChatMessage).content.trim();
                   return (
-                    <TimelineRow key={entryKey} lockLayout={lockLayout} style={revealStyle}>
+                    <TimelineRow key={entryKey} index={i} lockLayout={lockLayout} style={revealStyle}>
                       <div className="w-full min-w-0">
                         {agentName && (
                           <div className="text-[11px] font-medium text-textMuted/70 mb-2">{agentName}</div>
@@ -596,7 +617,7 @@ export const SessionChatPane: React.FC<SessionChatPaneProps> = ({
                     ? t('aiChat.modelSwitched', { model: sw.model })
                     : sw.text;
                   return (
-                    <TimelineRow key={entryKey} style={revealStyle}>
+                    <TimelineRow key={entryKey} index={i} style={revealStyle}>
                       <div className="flex items-center gap-1.5 py-0.5 my-0.5 mx-0">
                         <div className="flex-1 h-px bg-border/25" />
                         <span className="text-[10px] text-textMuted/45 font-mono shrink-0">{label}</span>

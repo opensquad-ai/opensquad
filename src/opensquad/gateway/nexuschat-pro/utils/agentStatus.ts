@@ -44,3 +44,20 @@ export function agentLabel(a: AdminAgent): string {
 export function agentAvatar(a: AdminAgent): string | null {
   return resolveChatAvatar(a.chat_profile);
 }
+
+
+/** Resolve the active chat to its canonical ID. Never guess between ready agents. */
+export function workspaceAgentId(
+  agents: Pick<AdminAgent, 'agent_id' | 'dir_name' | 'ready'>[],
+  preferred?: string,
+): string {
+  const key = preferred?.trim();
+  if (key) {
+    const selected = agents.find((a) => a.agent_id === key || a.dir_name === key);
+    if (selected) return selected.agent_id || selected.dir_name;
+    // A previous contact was removed. Let the user choose a replacement.
+    return '';
+  }
+  const ready = agents.filter((a) => a.ready);
+  return ready.length === 1 ? ready[0].agent_id || ready[0].dir_name : '';
+}

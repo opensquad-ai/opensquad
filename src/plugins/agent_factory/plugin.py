@@ -249,7 +249,8 @@ class AgentFactoryPlugin(Plugin):
         if you have an ongoing task that needs to continue after restart, FIRST register a
         restart-gated reminder using reminder.set_on_next_restart():
           reminder.set_on_next_restart(message="Continue the previous task")
-        This survives restarts — the message fires immediately after the agent boots up.
+        This survives restarts — the message fires immediately after the agent boots up, in
+        the same session you registered it from.
 
         Args:
             dir_name: Agent directory name.

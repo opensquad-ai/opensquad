@@ -205,7 +205,7 @@ def test_is_failure_result(result, expected):
 
 
 def test_turn_loop_never_collapses_a_result_to_message_alone():
-    assert "format_result_for_llm(result)" in TURN_LOOP_SRC, "the collapse helper is no longer called"
+    assert re.search(r"format_result_for_llm\(\s*result\s*[,)]", TURN_LOOP_SRC), "tool results bypass the formatter"
     assert not re.search(r"_display\s*=\s*result\.get\(\"message\"\)", TURN_LOOP_SRC), (
         "the message-only collapse is back: partial_data / reason / return_code get dropped again"
     )

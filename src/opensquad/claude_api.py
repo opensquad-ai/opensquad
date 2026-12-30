@@ -214,6 +214,7 @@ class ClaudeAPI(ProviderAPIBase):
         logger.info(f"[ClaudeAPI] Model hot-reloaded: {old_model} -> {self.model}")
 
     def update_system_prompt(self, new_prompt: str):
+        self.invalidate_token_cache()
         if self.req and self.req[0]["role"] == "system":
             self.req[0]["content"] = new_prompt
         else:
@@ -716,7 +717,10 @@ class ClaudeAPI(ProviderAPIBase):
             self.add_user_message(
                 user_message, image_path, image_b64_list=image_b64_list, audio_path=audio_path, video_path=video_path
             )
+        self._last_tools = tools
         all_msgs = self._prepare_messages()
+        if skip_add_user and image_b64_list and self.is_img_model:
+            all_msgs = self._with_tool_images(all_msgs, image_b64_list)
 
         # -- Separate system message from conversation messages
         system_content = ""

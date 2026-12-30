@@ -61,6 +61,72 @@ class ContextRuntimeArtifacts:
     hooks: dict[str, Any]
 
 
+# ---------------------------------------------------------------------------
+# Hot reload: refresh CODE, keep declared STATE.
+#
+# ``importlib.reload`` re-executes a module body **in its existing namespace
+# dict**, so every module-level binding is rebound. That is what we want for
+# code, and data loss for state — and this is not hypothetical. Measured on
+# this tree, one re-registration of the built-in tools (config change / plugin
+# reload) silently reset:
+#
+#   * ``opensquad.tools.system``          ``_JOBS`` / ``_SESSIONS`` / ``_JOB_UI_META``
+#                                         → live jobs and shells orphaned; and a
+#                                         fresh ``_tool_call_ctx`` ContextVar, which
+#                                         invalidated the token held by
+#                                         ``_runner/_turn_loop.py``. Its
+#                                         ``finally: reset_tool_call_context(token)``
+#                                         then raised
+#                                         ``ValueError: <Token ...> was created by a
+#                                         different ContextVar``, surfacing to the
+#                                         user as ``Task failed: <Token ...>``.
+#   * ``opensquad.tools.delegate``        boot-injected ``_chat_api_cfg`` /
+#                                         ``_tool_registry`` / ``_parent_sid`` → None
+#   * ``opensquad.tools.long_memory``     injected ``_memory_manager`` → None
+#   * ``opensquad.tools.scheduled_tasks`` injected ``_agent_id`` → ""
+#   * ``opensquad.tools.im``              ``_last_send_at`` duplicate-send window
+#
+# ``opensquad.tools.filesystem`` is NOT in the preserve list on purpose: its
+# state is wiped by the reload but immediately re-applied from config by
+# ``_configure_filesystem_module`` in the same pass, so a declaration here would
+# be dead weight. (That re-apply drops *runtime*-added session dirs — a separate
+# re-configure issue, not a reload one.)
+#
+# Reloading is still wanted — a newly added ``@tool`` function should appear
+# without restarting the agent — so rather than skipping it we preserve the
+# state it would clobber. A module that owns such state declares the names in
+# ``__reload_preserve__`` (a tuple); those bindings are snapshotted and restored
+# around the reload. Everything else, constants and regexes included, comes
+# fresh from disk. A module with no declaration reloads exactly as before.
+#
+# Declaring is the contract, so it is locked by
+# ``tests/test_tool_reload_state.py``.
+# ---------------------------------------------------------------------------
+
+_RELOAD_PRESERVE_ATTR = "__reload_preserve__"
+
+
+def _reload_preserving_state(module_path: str) -> None:
+    """``importlib.reload`` *module_path* while keeping its declared state."""
+    module = sys.modules.get(module_path)
+    if module is None:
+        return
+    declared = tuple(getattr(module, _RELOAD_PRESERVE_ATTR, ()) or ())
+    preserved: dict[str, Any] = {}
+    for name in declared:
+        if hasattr(module, name):
+            preserved[name] = getattr(module, name)
+        else:
+            logging.warning(
+                "[Boot] %s.__reload_preserve__ names missing binding %r — ignored",
+                module_path,
+                name,
+            )
+    importlib.reload(module)
+    for name, value in preserved.items():
+        setattr(module, name, value)
+
+
 class AgentBootPhases:
     """Explicit boot phases for `agents_boot.py`."""
 
@@ -90,10 +156,11 @@ class AgentBootPhases:
             level = tool_levels.get(name, default_level)
             # Hot-reload: if the module was already imported (plugin reload /
             # config change), refresh from disk so new tool functions appear
-            # without requiring a full agent process restart.
+            # without requiring a full agent process restart. State is preserved
+            # across the reload — see _reload_preserving_state.
             if module_path in sys.modules:
                 try:
-                    importlib.reload(sys.modules[module_path])
+                    _reload_preserving_state(module_path)
                 except Exception as exc:
                     logging.warning(f"[Boot] reload failed for built-in '{name}' ({module_path}): {exc}")
             # Lazy registration: import deferred until first use (tool call /
@@ -1048,6 +1115,7 @@ class AgentBootPhases:
                 agent_name=agent_name,
                 config={
                     "token_budget": int(plugin_cfg.get("token_budget", 3000)),
+                    "auto_recall_token_budget": int(plugin_cfg.get("auto_recall_token_budget", 600)),
                     "window_size": int(plugin_cfg.get("window_size", 5)),
                     "context_depth": int(plugin_cfg.get("context_depth", 4)),
                     "cache_ttl": int(plugin_cfg.get("cache_ttl", 8)),
